@@ -157,6 +157,17 @@ struct ntasi_agx_uat_prot {
     uint8_t ng;      /* 0 or 1 */
 };
 
+/*
+ * Canonical user-VM protection class used by Linux Asahi and AppleAgxGpu.
+ * AGX's AP/UXN/PXN fields form a combined GPU/firmware permission matrix;
+ * they are not the conventional ARM execute-never controls their names might
+ * suggest. User mappings are host-owned, ASID-local, Shared/uncached memory
+ * (AttrIndex 2), and deliberately inaccessible to firmware. A caller that
+ * asks for neither read nor write retains Asahi's read-only default.
+ */
+int ntasi_agx_uat_user_protection(bool read, bool write,
+                                  struct ntasi_agx_uat_prot *prot_out);
+
 /* Current Linux Asahi mmu.rs firmware-shared layouts. These are plain
  * volatile fields here; the OS wrapper supplies atomic ordering. There are
  * 65 flush slots (contexts 0..64 inclusive) even though the TTBAT has 64
@@ -248,18 +259,66 @@ unsigned ntasi_agx_uat_ttbr_sel(const struct ntasi_agx_uat_params *p, uint64_t v
  * little-endian u64 at physical address `pa`. Returns 0 on success. */
 typedef int (*ntasi_agx_read64_fn)(void *ctx, uint64_t pa, uint64_t *out);
 
+/*
+ * Walk cache for scanning a contiguous VA range.
+ *
+ * ntasi_agx_uat_walk() costs four physical reads per page: TTBAT, L1, L2 and
+ * the L3 leaf. Every page inside one L3 table repeats the first three for no
+ * reason -- an L3 table covers everything sharing `va >> NTASI_AGX_UAT_L2_BIT`.
+ * A read-set sync that walks ~9,900 pages a submit therefore issues ~39,600
+ * reads where ~9,900 plus a handful would do.
+ *
+ * Zero-initialise before the first call and pass the same cache for every page
+ * of the scan. Its bounded direct-mapped entries cache only L3 table bases and
+ * the exact context/TTBAT/window each base is valid for, so a hit still reads
+ * the real leaf entry and nothing about the result is inferred. A colliding
+ * context, TTBAT base, or L3 window replaces that one entry. The cache holds no
+ * reference to memory that could be freed under it; callers must still hold
+ * whatever lock keeps the tables stable, the same as for the uncached walk.
+ */
+#define NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT 16u
+
+struct ntasi_agx_uat_walk_cache_entry {
+    uint64_t ttbat_base;
+    uint64_t l3_base;
+    uint64_t window;   /* va >> NTASI_AGX_UAT_L2_BIT for the cached L3 table */
+    uint32_t vm_ctx;
+    unsigned sel;
+    int valid;
+};
+
+struct ntasi_agx_uat_walk_cache {
+    struct ntasi_agx_uat_walk_cache_entry
+        entries[NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT];
+    uint64_t hits;
+    uint64_t misses;
+};
+
+/* Same contract and return codes as ntasi_agx_uat_walk(), plus the cache.
+ * Passing cache == NULL is legal and behaves exactly like the uncached walk. */
+int ntasi_agx_uat_walk_cached(const struct ntasi_agx_uat_params *p,
+                              ntasi_agx_read64_fn rd, void *ctx,
+                              uint64_t ttbat_base, uint32_t vm_ctx,
+                              uint64_t va, struct ntasi_agx_uat_walk_cache *cache,
+                              uint64_t *pa_out, uint64_t *leaf_pte_out);
+
 /* Mutable page-table backend. alloc_page must return a zeroed, physically
  * 16-KiB-aligned page. free_page is called only for pages allocated through
  * this interface and only after their parent descriptor has been cleared. */
 typedef int (*ntasi_agx_write64_fn)(void *ctx, uint64_t pa, uint64_t value);
 typedef int (*ntasi_agx_alloc_pt_page_fn)(void *ctx, unsigned level, uint64_t *pa_out);
 typedef void (*ntasi_agx_free_pt_page_fn)(void *ctx, uint64_t pa);
+typedef bool (*ntasi_agx_owns_pt_page_fn)(void *ctx, uint64_t pa);
 
 struct ntasi_agx_uat_pt_ops {
     ntasi_agx_read64_fn read64;
     ntasi_agx_write64_fn write64;
     ntasi_agx_alloc_pt_page_fn alloc_page;
     ntasi_agx_free_pt_page_fn free_page;
+    /* Optional for trees shared with an external page-table owner. NULL
+     * retains the original contract that every lower-level page is owned by
+     * this backend. A false result preserves the borrowed table itself. */
+    ntasi_agx_owns_pt_page_fn owns_page;
 };
 
 /* Raw descriptor-path journal used to make a caller's multi-page operation
@@ -289,8 +348,9 @@ int ntasi_agx_uat_restore_path(const struct ntasi_agx_uat_pt_ops *ops, void *ctx
  * page-table memory only; the caller must perform the architecture-specific
  * barrier/TLBI and firmware handoff protocol before reporting completion.
  * map_page allocates L2/L3 tables on demand and rolls new tables back on any
- * failure. unmap_page is idempotent for an absent leaf and reclaims empty
- * L3/L2 tables. */
+ * failure. unmap_page is idempotent for an absent leaf, reclaims empty owned
+ * L3/L2 tables even when the leaf was already cleared, and preserves empty
+ * borrowed tables when owns_page reports false. */
 int ntasi_agx_uat_map_page(const struct ntasi_agx_uat_params *p,
                            const struct ntasi_agx_uat_pt_ops *ops, void *ctx,
                            const uint64_t ttbr[2], uint64_t va, uint64_t pa,
@@ -313,5 +373,18 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
 int ntasi_agx_uat_walk(const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn rd, void *ctx,
                        uint64_t ttbat_base, uint32_t vm_ctx, uint64_t va, uint64_t *pa_out,
                        uint64_t *leaf_pte_out);
+
+/*
+ * Same walk, but starting from an explicit L1 (root) table physical address
+ * instead of reading the TTBR for `va`'s half out of the TTBAT.  Callers that
+ * hold a page-table root directly -- a paging context that owns page tables but
+ * has no TTBAT/VM-context slot -- use this; the L1 -> L2 -> L3 descent and every
+ * validation rule are byte-for-byte the ones ntasi_agx_uat_walk() applies.
+ * `root_l1_base` must be page-aligned and nonzero.
+ */
+int ntasi_agx_uat_walk_root(const struct ntasi_agx_uat_params *p,
+                            ntasi_agx_read64_fn rd, void *ctx,
+                            uint64_t root_l1_base, uint64_t va,
+                            uint64_t *pa_out, uint64_t *leaf_pte_out);
 
 #endif

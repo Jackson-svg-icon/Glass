@@ -1,0 +1,97 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAgxWddm, J813 (Mac17,3, M5) combined display+GPU adapter: the one-tree
+; package $VERSION$ (kernel image, AuroraD3D11Triton.dll, DXVK, vulkan_asahi.dll
+; and the Vulkan ICD JSON, all built by tools/one-tree/build-package.py from one
+; commit; the version comes from core/agxw_agreement.h).
+;
+; Binds only ACPI\AURA8171, which the merged firmware publishes only when the
+; boot-profile key is on. Display class. AgxwStartMode 2 routes StartDevice to
+; the unified preflight; with no one-shot arm present the start refuses closed,
+; so BasicDisplay keeps the panel.
+;
+; NO SWITCH IS SET HERE (agxw_agreement.h, section 5): AgxwJ813FirstDrawLift,
+; AgxwFirstDrawUmd, AgxwFirstDrawPresent and AgxwFirstDrawTest are absent, so
+; installed as is the DLL gives no process a device and the kernel refuses GPU
+; submits on the combined adapter. A boot turns on one switch at a time by
+; writing the driver key. Index 0 (D3D9) keeps the absent stub name; no D3D12
+; entry; nothing outside HKR and DirID 13. Derived from package K1's INF
+; (0.20.2.4) by removing AgxwFirstDrawUmd and changing the version.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = $DRIVERVER$
+CatalogFile = AppleAgxWddmJ813Unified.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+AuroraD3D11Triton.dll = 1,,
+dxvk_d3d11.dll = 1,,
+dxvk_dxgi.dll = 1,,
+vulkan_asahi.dll = 1,,
+j813-icd.json = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NTarm64.10.0...26100
+
+[Standard.NTarm64.10.0...26100]
+%AppleAgxWddmJ813Unified.DeviceDesc% = AppleAgxWddmJ813Unified_Device, ACPI\AURA8171
+
+[AppleAgxWddmJ813Unified_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddmJ813Unified_Driver
+AddReg       = AppleAgxWddmJ813Unified_Mode
+
+[AppleAgxWddmJ813Unified_Driver]
+AppleAgxWddm.sys
+AuroraD3D11Triton.dll
+dxvk_d3d11.dll
+dxvk_dxgi.dll
+vulkan_asahi.dll
+j813-icd.json
+
+[AppleAgxWddmJ813Unified_Mode]
+HKR,,AgxwStartMode,%REG_DWORD%,2
+HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,1
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwG17NoUmd,AuroraD3D11Triton,AuroraD3D11Triton
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwG17NoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll"
+HKR,,VulkanDriverName,%REG_SZ%,"%13%\j813-icd.json"
+; Disabled in production installs to avoid synchronous NTFS logging from dwm.exe:
+; HKR,,AgxwFirstDrawLog,%REG_SZ%,"C:\ProgramData\AuroraFirstDraw\triton-umd.log"
+HKR,,AgxwJ813SnapshotSlotCache,%REG_DWORD%,1
+
+[AppleAgxWddmJ813Unified_Device.NT.Services]
+AddService = AppleAgxUnifiedJ813, 0x00000002, AppleAgxWddmJ813Unified_Service_Inst
+
+[AppleAgxWddmJ813Unified_Service_Inst]
+DisplayName   = %AppleAgxWddmJ813Unified.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[AppleAgxWddmJ813Unified_Device.NT.HW]
+AddReg = AppleAgxWddmJ813Unified_Security
+
+[AppleAgxWddmJ813Unified_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Strings]
+ProviderString                       = "Aurora Silicon"
+StdMfg                               = "Aurora Silicon"
+DiskName                             = "Aurora Silicon AGX WDDM J813 Unified Disk"
+AppleAgxWddmJ813Unified.DeviceDesc   = "Apple M5 display and GPU (J813 unified, $VERSION$)"
+AppleAgxWddmJ813Unified.SVCDESC      = "Apple AGX WDDM Miniport (J813 unified display+GPU)"
+REG_DWORD                            = 0x00010001
+REG_MULTI_SZ                         = 0x00010000
+REG_SZ                               = 0x00000000

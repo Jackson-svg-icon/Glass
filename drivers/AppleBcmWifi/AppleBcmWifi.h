@@ -27,6 +27,29 @@
 #define APPLE_BCM_WIFI_POOL_TAG 'fWmB' /* "BmWf" */
 
 /*
+ * Poll-fallback intervals, value-for-value the measured Bluetooth pair
+ * (APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS / _IDLE_): 32 ms while MSI is
+ * unproven, 512 ms as the missed-interrupt safety net once it proves itself.
+ * Floor and cap bound what the registry can ask for; an EXPLICIT 0 is
+ * refused at the read site, not here -- see AppleBcmWifiCreatePollTimer.
+ */
+#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 32u
+#define APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS 512u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 8u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
+
+/*
+ * Deferred WiFiCx peer-registration op codes (0.104.0.0). WifiAdapterAddPeer /
+ * WifiAdapterRemovePeer are PASSIVE_LEVEL-only, but the link-state edge that
+ * decides which to apply is taken on the firmware-event path that can run at
+ * DISPATCH_LEVEL, so the edge records one of these and the passive poll timer
+ * applies it. See PendingPeerOp in the device context.
+ */
+#define APPLE_BCM_WIFI_PEER_OP_NONE 0
+#define APPLE_BCM_WIFI_PEER_OP_ADD 1
+#define APPLE_BCM_WIFI_PEER_OP_REMOVE 2
+
+/*
  * Staging FIFO between the completion DPC and the NetAdapterCx RX queue.
  *
  * The DPC cannot write into a NET_RING directly: NetAdapterCx owns the ring's
@@ -43,11 +66,18 @@
  */
 #define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
+#define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 
 typedef struct _APPLE_BCM_WIFI_RX_STAGE_ENTRY {
     ULONG Length;
     UCHAR Frame[APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE];
 } APPLE_BCM_WIFI_RX_STAGE_ENTRY, *PAPPLE_BCM_WIFI_RX_STAGE_ENTRY;
+
+typedef struct _APPLE_BCM_WIFI_PENDING_EAPOL_FRAME {
+    ULONG Length;
+    UCHAR Frame[APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE];
+} APPLE_BCM_WIFI_PENDING_EAPOL_FRAME,
+  *PAPPLE_BCM_WIFI_PENDING_EAPOL_FRAME;
 
 #define APPLE_BCM_WIFI_TEST_DOORBELL_OFFSET 0x7f04u
 #define APPLE_BCM_WIFI_TEST_REQUEST_LO      0x7f08u
@@ -190,15 +220,107 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN InterruptPhaseEligible;
     BOOLEAN InterruptPhaseComplete;
 
-    /* Permanent MAC address, from the manifest's captured ADT link address.
-     * Never invented for the physical path. */
+    /*
+     * The PASSIVE-LEVEL completion-ring poll fallback, mirrored from the
+     * MEASURED AppleBcmBluetooth design (AppleBcmBtCreatePollTimer /
+     * AppleBcmBtEvtPollTimer): on this platform MSI has never delivered --
+     * Bluetooth's live record reads InterruptCount=0, DrainFromTimer=4514 --
+     * so without a timer every unsolicited completion (scan results, events,
+     * RX) sits in the ring until an IOCTL wait happens to poll it.
+     *
+     * Differences from Bluetooth, both forced by the backplane TCM backend:
+     * the callback runs at PASSIVE_LEVEL (ring-index access is a config-space
+     * window move there), and KMDF refuses periodic passive timers, so the
+     * timer is one-shot and re-arms itself; PollStopping closes the
+     * stop-vs-re-arm race that a periodic timer never has.
+     *
+     * Bluetooth's two hard-won registry lessons are carried over verbatim in
+     * AppleBcmWifiCreatePollTimer: an EXPLICIT PollIntervalMs=0 is refused
+     * (measured 2026-08-03 killing the BT radio post-start), and the idle
+     * default is NOT routed through the active clamp (which silently demoted
+     * 512 to 32 in the BT record).
+     */
+    WDFTIMER PollTimer;
+    ULONG PollIntervalMs;
+    ULONG PollIdleIntervalMs;
+    BOOLEAN PollTimerBackedOff;
+    BOOLEAN PollStopping;
+    volatile LONG PollTicks;
+
+    /*
+     * Three distinct MAC identities (0.139.0.0) -- do NOT collapse them:
+     *
+     *   PermanentMac       the firmware/OTP link address read once at adapter
+     *                      create (cur_etheraddr). It is the NetAdapterCx
+     *                      PERMANENT address and is NEVER rewritten by a reset.
+     *   AdapterConfiguredMac  the optional MAC from SET_ADAPTER_CONFIGURATION.
+     *                      That OID normally arrives before any port exists, so
+     *                      it is cached here and consumed at EvtCreateAdapter.
+     *   MacAddress         Port.CurrentMac -- the authoritative ACTIVE address
+     *                      used for firmware traffic (cur_etheraddr), the
+     *                      NetAdapterCx CURRENT address, and LINK_INFO's
+     *                      LocalLinkMAC. Precedence when choosing it:
+     *                      permanent < SET_ADAPTER_CONFIGURATION < DOT11_RESET.
+     *
+     * Never invented for the physical path.
+     */
     UCHAR MacAddress[6];
     BOOLEAN MacAddressValid;
+    UCHAR PermanentMac[6];
+    BOOLEAN PermanentMacValid;
+    /*
+     * Exact-machine address provisioned from Apple's ADT by the deployment
+     * tooling. The Apple BCM4388 NVRAM board file intentionally carries no
+     * macaddr= record; without this value firmware invents a new locally
+     * administered address on each load.
+     */
+    UCHAR ProvisionedMac[6];
+    BOOLEAN ProvisionedMacValid;
+    UCHAR AdapterConfiguredMac[6];
+    BOOLEAN AdapterConfiguredMacValid;
 
     /* NDIS datapath. */
     NETPACKETQUEUE RxQueue;
     NETPACKETQUEUE TxQueue;
+    /* Current NDIS receive packet filter (OID_GEN_CURRENT_PACKET_FILTER),
+     * stored from EvtSetReceiveFilter. Declaring the receive-filter capability
+     * is mandatory for RX to flow -- see AppleBcmWifiEvtSetReceiveFilter. */
+    volatile LONG PacketFilter;
     BOOLEAN LinkUp;
+
+    /*
+     * Deferred WiFiCx peer registration (0.104.0.0). The WiFiCx station data
+     * path stays STOPPED -- no RX buffers posted, no TX polling -- until the
+     * driver registers the associated AP as a peer via WifiAdapterAddPeer; that
+     * call is what installs the active per-peer TX handler and signals the port
+     * monitor to start the NET queues. WifiAdapterRemovePeer tears it down on
+     * link loss. Both are PASSIVE_LEVEL-only, but the link-state edge that
+     * decides add/remove is taken on the firmware-event/completion path, which
+     * can run at DISPATCH_LEVEL. The edge records the desired op here and the
+     * passive poll timer applies it. PeerActive is touched only by that timer
+     * (single consumer), so add/remove are idempotent without a lock; the
+     * 6-byte address is published under WdiLock. PendingPeerOp is one of
+     * APPLE_BCM_WIFI_PEER_OP_*.
+     */
+    volatile LONG PendingPeerOp;
+    UCHAR PendingPeerAddr[6];
+    BOOLEAN PeerActive;
+
+    /*
+     * NetAdapterCx notification gates. The framework calls
+     * EvtSetNotificationEnabled(queue, TRUE) when it wants to be woken by
+     * NetRx/TxQueueNotifyMore...Available, and (FALSE) around running the
+     * advance callback. The producer side (AppleBcmWifiIndicateReceive) must
+     * wake the framework only while RX notifications are enabled, or it breaks
+     * the edge-triggered contract. TX completes synchronously inside the
+     * advance callback (no deferred completion), so its flag is informational.
+     */
+    volatile LONG TxNotificationEnabled;
+    volatile LONG RxNotificationEnabled;
+
+    /* Set by the WDI dispatch (any IRQL) when the v52 WDI trace fields change;
+     * the passive poll timer persists them to the registry and clears this. */
+    volatile LONG WdiTraceDirty;
 
     /*
      * The fragment virtual-address extension. NetAdapterCx does not put buffer
@@ -217,7 +339,27 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     volatile LONG RxIndicated;
     volatile LONG TxSubmitted;
     volatile LONG TxDropped;
+    volatile LONG RxDot11Sequence;
     KSPIN_LOCK RxStageLock;
+
+    /*
+     * Bounded pre-authorization EAPOL queue (0.142.0.0). The firmware can
+     * deliver M1 immediately after association, before the NetAdapter media
+     * transition and CONNECT_COMPLETE have made NDIS ready to accept it. All
+     * fields are protected by RxStageLock, shared with the normal RX FIFO so
+     * release into that FIFO is atomic with respect to firmware RX.
+     */
+    APPLE_BCM_WIFI_PENDING_EAPOL_FRAME
+        PendingEapol[APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH];
+    ULONG PendingEapolHead;
+    ULONG PendingEapolTail;
+    ULONG PendingEapolCount;
+    BOOLEAN EapolBufferingActive;
+    BOOLEAN EapolReleaseReady;
+
+    /* Client-owned NetAdapter media state. */
+    ULONG OperationalMediaState; /* NET_IF_MEDIA_CONNECT_STATE value */
+    volatile LONG64 DatapathEventSequence;
 
     /*
      * WDI command surface (AppleBcmWifiWdi.c). WdiLock guards the task slots,
@@ -226,10 +368,65 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     APPLE_BCM_WIFI_WDI_STATE Wdi;
     KSPIN_LOCK WdiLock;
+
+    /*
+     * Backing store for the band/PHY capability publication
+     * (AppleBcmWifiWdiPublishRadioCapabilities, 0.74.0.0). WiFiCx's
+     * WifiDeviceSet*Capabilities calls STORE the embedded pointers rather
+     * than deep-copying the lists -- the same property the station
+     * capabilities' static algorithm arrays already work around -- so these
+     * arrays must live exactly as long as the device does: here, not on a
+     * stack and not in a pool block anyone frees. Indices 0/1/2 are the
+     * 2.4/5/6 GHz bands. Sixty-four channel slots cover the largest real
+     * band list (6 GHz defines 59 20-MHz channels); entries beyond the
+     * measured count are simply never referenced.
+     */
+    WDI_CHANNEL_MAPPING_ENTRY BandChannels[3][64];
+    UINT32 BandChannelWidths[3][8];
+    WDI_PHY_TYPE BandPhyTypes[3][8];
+    WIFI_BAND_INFO BandInfo[3];
+    WIFI_PHY_INFO PhyInfo[8];
 } APPLE_BCM_WIFI_DEVICE_CONTEXT, *PAPPLE_BCM_WIFI_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_DEVICE_CONTEXT,
                                    AppleBcmWifiGetContext)
+
+/*
+ * Live-diagnostics root (0.115.0.0). The m1n1 hypervisor can read arbitrary
+ * guest kernel VAs but cannot trap EL1 breakpoints, so to SEE inside WiFiCx's
+ * per-port state we hand the reader a rooted pointer chain from a fixed
+ * AppleBcmWifi.sys .data location. Magic marks the block once populated (scan
+ * AppleBcmWifi's .data for it, or resolve g_AppleBcmWifiDiag from the PDB).
+ * NetAdapter is our NETADAPTER handle; NetAdapterObjCtx is a real kernel
+ * pointer INTO that adapter object (our WDF typed context), which the WiFiCx
+ * port context neighbours. LastLinkSpeed is the exact, distinctive value we
+ * last placed in WDI_INDICATION_LINK_STATE_CHANGE (2400000 + nonce) -- finding
+ * it in the WiFiCx port's speed cache PROVES the LSC handler ran; not finding
+ * it proves the indication was never routed to the handler. PeerBssid is the
+ * AP MAC we AddPeer'd (also stored in WiFiCx's peer collection at PORT+0x420).
+ */
+typedef struct _APPLE_BCM_WIFI_DIAG {
+    volatile ULONG64 Magic;          /* APPLE_BCM_WIFI_DIAG_MAGIC when valid    */
+    PVOID   DeviceContext;           /* PAPPLE_BCM_WIFI_DEVICE_CONTEXT          */
+    PVOID   NetAdapter;              /* Context->Adapter (WDFOBJECT handle)     */
+    PVOID   NetAdapterObjCtx;        /* AppleBcmWifiGetObjectContext(Adapter)   */
+    PVOID   WdfDevice;               /* Context->Device                         */
+    volatile ULONG LastLinkSpeed;    /* exact Tx/RxLinkSpeed last put in LSC    */
+    volatile ULONG LinkStateIndSent; /* LSC indications generated + sent        */
+    UCHAR   LocalMac[6];             /* our adapter MAC                         */
+    UCHAR   PeerBssid[6];            /* AP BSSID last AddPeer'd / reported       */
+    volatile ULONG ConnectPortId;    /* task.PortId used for the connect LSC     */
+    volatile ULONG LastLinkSpeedPort0; /* speed of the PortId-0 probe LSC (0.116) */
+    volatile ULONG WifiCxAdapterType;  /* WifiAdapterGetType() (0.117 diag)        */
+    volatile ULONG WifiCxPortId;       /* WifiAdapterGetPortId() (0.117 diag)      */
+    volatile ULONG ApReqLen;           /* generated id-55 wire length (0.120 diag)  */
+    UCHAR   ApReqRaw[80];              /* generated id-55 wire bytes (0.120 diag)   */
+} APPLE_BCM_WIFI_DIAG, *PAPPLE_BCM_WIFI_DIAG;
+
+/* "ABWDIAG1" as a little-endian 64-bit tag. */
+#define APPLE_BCM_WIFI_DIAG_MAGIC 0x3147414944574241ULL
+
+extern APPLE_BCM_WIFI_DIAG g_AppleBcmWifiDiag;
 
 /*
  * This WDK's NetAdapterCx exposes no NetAdapterGetDevice() and no
@@ -254,16 +451,39 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleBcmWifiEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleBcmWifiEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmWifiEvtReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY AppleBcmWifiEvtD0Entry;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
 EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER AppleBcmWifiEvtCreateAdapter;
 EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE AppleBcmWifiEvtCreateRxQueue;
+EVT_NET_ADAPTER_SET_RECEIVE_FILTER AppleBcmWifiEvtSetReceiveFilter;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceTxQueue;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceRxQueue;
-EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelQueue;
+EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetTxQueueNotification;
+EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetRxQueueNotification;
+EVT_PACKET_QUEUE_START AppleBcmWifiEvtStartTxQueue;
+EVT_PACKET_QUEUE_START AppleBcmWifiEvtStartRxQueue;
+EVT_PACKET_QUEUE_STOP AppleBcmWifiEvtStopTxQueue;
+EVT_PACKET_QUEUE_STOP AppleBcmWifiEvtStopRxQueue;
+EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelTxQueue;
+EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelRxQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
+EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;
+
+VOID AppleBcmWifiSetOperationalMedia(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    NET_IF_MEDIA_CONNECT_STATE MediaState,
+    enum apple_bcm_wifi_media_set_stage Stage,
+    BOOLEAN Force);
+VOID AppleBcmWifiBeginEapolBuffering(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiReleaseBufferedEapol(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiClearBufferedEapol(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    BOOLEAN CountAsEpochChange);
 
 #endif

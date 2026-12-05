@@ -28,6 +28,10 @@ AppleBcmBtTelemetryInit(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->Size = (uint16_t)sizeof(*Record);
     Record->TransportKind = TransportKind;
     Record->Stage = AppleBcmBtStageNotStarted;
+    /* Keep historical unread sentinels stable for persisted-record ABI. */
+    Record->TeardownRtiStatus = UINT32_MAX;
+    Record->ResetCapFlrAdvertised = 0xffu;
+    Record->ResetCapPmNoSoftReset = 0xffu;
 }
 
 void
@@ -401,6 +405,120 @@ AppleBcmBtTelemetrySetPollCost(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->PollTimerBackedOff = BackedOff ? 1u : 0u;
 }
 
+void
+AppleBcmBtTelemetrySetInboundSources(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     uint32_t ScoInboundFrames,
+                                     uint32_t ScoRefused,
+                                     uint32_t PayloadMapped,
+                                     uint32_t ExtendedInquiry, uint32_t LeMeta,
+                                     uint8_t LastFlags, uint8_t LastRingBiased)
+{
+    if (Record == NULL)
+        return;
+    Record->ScoInboundFrames = ScoInboundFrames;
+    Record->ScoInboundDropped = ScoRefused;
+    Record->EventPayloadMappedCount = PayloadMapped;
+    Record->ExtendedInquiryResults = ExtendedInquiry;
+    Record->LeMetaEvents = LeMeta;
+    Record->EventLastCompletionFlags = LastFlags;
+    Record->EventLastCompletionRing = LastRingBiased;
+}
+
+void
+AppleBcmBtTelemetrySetHostCommandLatency(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                         uint32_t Samples, uint32_t MaxUs,
+                                         uint64_t SumUs,
+                                         const uint32_t *Buckets,
+                                         uint32_t Unmatched,
+                                         uint32_t SlotExhausted)
+{
+    size_t index;
+
+    if (Record == NULL)
+        return;
+    Record->HostCommandLatencySamples = Samples;
+    Record->HostCommandLatencyMaxUs = MaxUs;
+    Record->HostCommandLatencySumUs = SumUs;
+    Record->HostCommandsUnmatched = Unmatched;
+    Record->HostCommandSlotExhausted = SlotExhausted;
+    if (Buckets == NULL)
+        return;
+    for (index = 0; index < APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS; index++)
+        Record->HostCommandLatencyBuckets[index] = Buckets[index];
+}
+
+void
+AppleBcmBtTelemetrySetLeExtAdv(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                               uint32_t Reports, uint32_t PhyFixups)
+{
+    if (Record == NULL)
+        return;
+    Record->LeExtAdvReports = Reports;
+    Record->LeExtAdvPhyFixups = PhyFixups;
+}
+
+void
+AppleBcmBtTelemetrySetFeatureMasking(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     uint32_t LeFeaturesReplies,
+                                     uint32_t LeCodedStripped,
+                                     uint32_t LocalCommandsReplies,
+                                     uint32_t MwsStripped,
+                                     uint32_t OldestEvicted)
+{
+    if (Record == NULL)
+        return;
+    Record->LeFeaturesReplies = LeFeaturesReplies;
+    Record->LeCodedPhyStripped = LeCodedStripped;
+    Record->LocalCommandsReplies = LocalCommandsReplies;
+    Record->MwsSupportStripped = MwsStripped;
+    Record->EventOldestEvicted = OldestEvicted;
+}
+
+void
+AppleBcmBtTelemetrySetHostOpcodeRing(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     const uint16_t *Ring, uint32_t Counter)
+{
+    if (Record == NULL || Ring == NULL)
+        return;
+    memcpy(Record->HostOpcodeRing, Ring, sizeof(Record->HostOpcodeRing));
+    Record->HostOpcodeRingCounter = Counter;
+}
+
+void
+AppleBcmBtTelemetrySetLeScanCommands(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     uint32_t ExtParams, uint32_t ExtEnable,
+                                     uint32_t LegacyParams,
+                                     uint32_t LegacyEnable,
+                                     uint16_t LastCompletedOpcode,
+                                     uint8_t LastStatusBiased,
+                                     uint8_t LastExtPhys,
+                                     uint8_t LastEnableBiased)
+{
+    if (Record == NULL)
+        return;
+    Record->LeExtScanParamCmds = ExtParams;
+    Record->LeExtScanEnableCmds = ExtEnable;
+    Record->LeLegacyScanParamCmds = LegacyParams;
+    Record->LeLegacyScanEnableCmds = LegacyEnable;
+    Record->LeScanLastCompletedOpcode = LastCompletedOpcode;
+    Record->LeScanLastCompletionStatus = LastStatusBiased;
+    Record->LeExtScanLastPhys = LastExtPhys;
+    Record->LeScanLastEnable = LastEnableBiased;
+}
+
+void
+AppleBcmBtTelemetrySetPersistConfig(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                    int FastMode, uint32_t IntervalMs)
+{
+    if (Record == NULL)
+        return;
+    Record->PersistFastMode = FastMode ? 1u : 0u;
+    /* Saturate rather than wrap: 0x10000 must not echo as 0, which would
+     * decode as "re-persist disabled" -- the opposite of what is in force. */
+    Record->PersistIntervalMsEcho =
+        IntervalMs > 0xffffu ? (uint16_t)0xffffu : (uint16_t)IntervalMs;
+}
+
 const char *
 AppleBcmBtTelemetryFrameKindName(uint8_t Kind)
 {
@@ -522,6 +640,74 @@ AppleBcmBtTelemetrySetResetAllowed(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->ResetAllowed = Allowed ? 1u : 0u;
 }
 
+void
+AppleBcmBtTelemetrySetTeardownRings(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                    uint8_t Attempted, uint8_t Destroyed,
+                                    uint32_t Status)
+{
+    if (Record == NULL)
+        return;
+    Record->TeardownRingsAttempted = Attempted;
+    Record->TeardownRingsDestroyed = Destroyed;
+    Record->TeardownDestroyStatus = Status;
+}
+
+void
+AppleBcmBtTelemetrySetTeardownRtiStatus(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                        uint32_t RtiStatus)
+{
+    if (Record == NULL)
+        return;
+    Record->TeardownRtiStatus = RtiStatus;
+}
+
+void
+AppleBcmBtTelemetrySetWarmRecovery(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                   uint8_t Outcome)
+{
+    if (Record == NULL)
+        return;
+    /* Marking any outcome marks the attempt; outcomes are progress-ordered
+     * and the caller reports them in order, so last write is furthest. */
+    Record->WarmRecoveryAttempted = 1u;
+    Record->WarmRecoveryOutcome = Outcome;
+}
+
+void
+AppleBcmBtTelemetrySetResetCaps(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                uint8_t FlrAdvertised, uint8_t PmNoSoftReset)
+{
+    if (Record == NULL)
+        return;
+    Record->ResetCapFlrAdvertised = FlrAdvertised;
+    Record->ResetCapPmNoSoftReset = PmNoSoftReset;
+}
+
+const char *
+AppleBcmBtTelemetryWarmRecoveryName(uint8_t Outcome)
+{
+    switch (Outcome) {
+    case AppleBcmBtWarmRecoveryNone:
+        return "none";
+    case AppleBcmBtWarmRecoveryAttempted:
+        return "attempted";
+    case AppleBcmBtWarmRecoveryContextValidated:
+        return "context-validated";
+    case AppleBcmBtWarmRecoveryHostWindowProgrammed:
+        return "host-window-programmed";
+    case AppleBcmBtWarmRecoveryRingsReady:
+        return "rings-ready";
+    case AppleBcmBtWarmRecoveryRtiStopped:
+        return "rti-stopped";
+    case AppleBcmBtWarmRecoveryFreshContext:
+        return "fresh-context";
+    case AppleBcmBtWarmRecoveryFreshRingsReady:
+        return "fresh-rings-ready";
+    default:
+        return "unknown";
+    }
+}
+
 const char *
 AppleBcmBtTelemetryFailPhaseName(uint8_t Phase)
 {
@@ -545,8 +731,8 @@ AppleBcmBtTelemetryStartPathName(uint8_t Path)
         return "not-probed";
     case AppleBcmBtTelemetryStartPathCold:
         return "cold";
-    case AppleBcmBtTelemetryStartPathWarmQuiesced:
-        return "warm-quiesced";
+    case AppleBcmBtTelemetryStartPathWarmRunning:
+        return "warm-running";
     case AppleBcmBtTelemetryStartPathWarmUnconfirmed:
         return "warm-unconfirmed";
     default:
@@ -572,8 +758,8 @@ AppleBcmBtTelemetryPreconditionName(uint8_t Precondition)
         return "decode-off";
     case AppleBcmBtPreconditionDecodeRepairFailed:
         return "decode-repair-failed";
-    case AppleBcmBtPreconditionWarmStartNeedsReset:
-        return "warm-start-needs-reset";
+    case AppleBcmBtPreconditionWarmStateNotRetained:
+        return "warm-state-not-retained";
     case AppleBcmBtPreconditionQuiesceFailed:
         return "quiesce-failed";
     case AppleBcmBtPreconditionConfigAccessShort:
@@ -718,7 +904,7 @@ AppleBcmBtTelemetryResetPathName(uint8_t Path)
     case AppleBcmBtResetPathNotReached:
         return "not-reached";
     case AppleBcmBtResetPathSkippedByPolicy:
-        return "skipped: AllowFunctionLevelReset is not set (the default)";
+        return "historical: function reset skipped";
     case AppleBcmBtResetPathBusDriverUnavailable:
         return "requested, but the bus driver's reset interface refused";
     case AppleBcmBtResetPathBusDriver:
@@ -882,8 +1068,90 @@ AppleBcmBtTelemetryValidate(const APPLE_BCM_BT_TELEMETRY_RECORD *Record)
     return 1;
 }
 
-_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 516,
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtAdvReports) == 596,
+               "LeExtAdvReports moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtAdvPhyFixups) == 600,
+               "LeExtAdvPhyFixups moved");
+_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 724,
                "AppleBcmBluetooth telemetry record ABI changed");
+/* v15 appends the two remaining BCM4388 quirk counters (LE Coded PHY and MWS
+ * transport config) and the event-queue eviction counter after the frozen
+ * 604-byte v14 prefix; every prior offset is unchanged and pinned above. */
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeFeaturesReplies) == 604,
+               "v15 fields must be appended after the frozen v14 prefix");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeCodedPhyStripped) == 608,
+               "LeCodedPhyStripped moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LocalCommandsReplies) ==
+                   612, "LocalCommandsReplies moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, MwsSupportStripped) == 616,
+               "MwsSupportStripped moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, EventOldestEvicted) == 620,
+               "EventOldestEvicted moved");
+/* v16 appends the warm-restart block (teardown ring destroys, the post-quiesce
+ * RTI readback, the RTI-recovery attempt and the two reset-capability facts)
+ * after the frozen 624-byte v15 prefix; every prior offset is unchanged and
+ * pinned above. */
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        TeardownRingsAttempted) ==
+                   APPLE_BCM_BT_TELEMETRY_V15_SIZE,
+               "v16 fields must be appended after the frozen v15 prefix");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TeardownRingsDestroyed)
+                   == 625, "TeardownRingsDestroyed moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, WarmRecoveryAttempted)
+                   == 626, "WarmRecoveryAttempted moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, WarmRecoveryOutcome) ==
+                   627, "WarmRecoveryOutcome moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TeardownDestroyStatus)
+                   == 628, "TeardownDestroyStatus moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TeardownRtiStatus) ==
+                   632, "TeardownRtiStatus moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ResetCapFlrAdvertised)
+                   == 636, "ResetCapFlrAdvertised moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ResetCapPmNoSoftReset)
+                   == 637, "ResetCapPmNoSoftReset moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ReservedV16) == 638,
+               "ReservedV16 moved");
+/* v17 appends the click-visibility block (the host-opcode ring, the four LE
+ * scan-command counters with the last-seen scan shape, the fast-persist echo
+ * and the legacy-scan-force lever) after the frozen 640-byte v16 prefix;
+ * every prior offset is unchanged and pinned above. */
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostOpcodeRingCounter)
+                   == APPLE_BCM_BT_TELEMETRY_V16_SIZE,
+               "v17 fields must be appended after the frozen v16 prefix");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostOpcodeRing) == 644,
+               "HostOpcodeRing moved");
+_Static_assert(sizeof(((APPLE_BCM_BT_TELEMETRY_RECORD *)0)->HostOpcodeRing) ==
+                   2u * APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH,
+               "HostOpcodeRing depth or stride changed");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtScanParamCmds) ==
+                   692, "LeExtScanParamCmds moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtScanEnableCmds) ==
+                   696, "LeExtScanEnableCmds moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeLegacyScanParamCmds)
+                   == 700, "LeLegacyScanParamCmds moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeLegacyScanEnableCmds)
+                   == 704, "LeLegacyScanEnableCmds moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        LeScanLastCompletedOpcode) == 708,
+               "LeScanLastCompletedOpcode moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        LeScanLastCompletionStatus) == 710,
+               "LeScanLastCompletionStatus moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtScanLastPhys) ==
+                   711, "LeExtScanLastPhys moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeScanLastEnable) ==
+                   712, "LeScanLastEnable moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PersistFastMode) ==
+                   713, "PersistFastMode moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PersistIntervalMsEcho)
+                   == 714, "PersistIntervalMsEcho moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        LeExtCapabilityStripped) == 716,
+               "LeExtCapabilityStripped moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeForceLegacyScanMode)
+                   == 720, "LeForceLegacyScanMode moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ReservedV17) == 721,
+               "ReservedV17 moved");
 /* The v1 prefix is frozen: an offline reader that only knows v1 must still
  * find every field it knew at the offset it knew. */
 _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TimestampQpc) +
@@ -1225,3 +1493,43 @@ _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollIdleIntervalMs) ==
                    512, "PollIdleIntervalMs moved");
 _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollTimerBackedOff) ==
                    514, "PollTimerBackedOff moved");
+/* And the v13 prefix: v14's inbound-source block appends, it does not
+ * rearrange. Every offline decode of a v13 record must keep working. */
+_Static_assert(APPLE_BCM_BT_TELEMETRY_V13_SIZE == 516,
+               "the frozen v13 telemetry prefix moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ScoInboundFrames) ==
+                   APPLE_BCM_BT_TELEMETRY_V13_SIZE,
+               "v14 fields must be appended after the v13 prefix, never "
+               "inserted");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ScoInboundDropped) ==
+                   520, "ScoInboundDropped moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        EventPayloadMappedCount) == 524,
+               "EventPayloadMappedCount moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        ExtendedInquiryResults) == 528,
+               "ExtendedInquiryResults moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeMetaEvents) == 532,
+               "LeMetaEvents moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        EventLastCompletionFlags) == 536,
+               "EventLastCompletionFlags moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        EventLastCompletionRing) == 537,
+               "EventLastCompletionRing moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencySamples) == 540,
+               "HostCommandLatencySamples moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencyMaxUs) == 544,
+               "HostCommandLatencyMaxUs moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencySumUs) == 548,
+               "HostCommandLatencySumUs moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencyBuckets) == 556,
+               "HostCommandLatencyBuckets moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandsUnmatched)
+                   == 588, "HostCommandsUnmatched moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandSlotExhausted)
+                   == 592, "HostCommandSlotExhausted moved");

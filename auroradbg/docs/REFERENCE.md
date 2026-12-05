@@ -39,6 +39,22 @@ abg events [--after ID] [--limit N] [--kind KIND ...] [--follow] [--timeout SEC]
 
 - `logs`: combined build/boot/m1n1/Mu/Windows/reset/fault events; default 100.
 - `events --follow`: persisted raw event long-poll; no shell sleeps.
+
+**Two different console streams — do not confuse them.** `m1n1.output` is the
+boot launcher's PTY (m1n1 proxy/chainload progress, artifact selection, the
+`Selected appended FAT ramdisk:` lines). `uart.output` is the target's vUART,
+i.e. the **Mu firmware console** — every UEFI/DXE/BDS line lives here and
+*only* here: `BootRamdiskHelperDxe:`, `[Bds]Booting`, `[Bds] Expand`,
+`FSOpen:`, `AppleANS ...`. The `logs/boot-*.log` file on disk contains the
+launcher PTY stream only, so grepping it for BDS or Mu driver output always
+returns nothing — which reads as "the event did not happen" rather than as an
+error. For firmware-phase evidence use `abg events` / `events.jsonl` and match
+on `kind`, not the boot log.
+
+Note also that `FSOpen: Open 'segmono_boot.ttf'`/`'segoe_slboot.ttf'` and
+`[Bds] Connect ConIn failed` are emitted by the Windows Boot Manager whichever
+volume it booted from; they do **not** indicate which device was selected. Use
+the expanded device path (`[Bds] Expand ...`) for that.
 - State/logs: `~/Library/Application Support/AuroraDbg/`; bounded rotation.
 - If the daemon starts while the target CDC pair is absent, it adopts the
   unique proxy/vUART pair as soon as it enumerates; no daemon restart or
@@ -51,17 +67,19 @@ abg events [--after ID] [--limit N] [--kind KIND ...] [--follow] [--timeout SEC]
 
 ```text
 abg boot profiles
-abg boot validate [--profile NAME] [--no-ans] [--no-wireless] [--no-xhc2] [--usb3-left]
-abg boot prepare [--profile NAME] [--no-ans] [--no-wireless] [--no-xhc2] [--usb3-left] [--jobs N] [--force-build]
-abg boot start [--profile NAME] [--no-ans] [--no-wireless] [--no-xhc2] [--usb3-left]
-abg boot run [--profile NAME] [--no-ans] [--no-wireless] [--no-xhc2] [--usb3-left] [--jobs N] [--force-build]
-abg boot windows [--profile NAME] [--no-ans] [--no-wireless] [--no-xhc2] [--usb3-left] [--no-usb3-right] [--jobs N] [--force-build] [--timeout SEC] [--stream]
+abg boot validate [FEATURES] [--m1n1-artifacts DIR --mu-artifacts DIR]
+abg boot prepare [FEATURES] [--m1n1-artifacts DIR --mu-artifacts DIR] [--jobs N] [--force-build]
+abg boot start [FEATURES] [--m1n1-artifacts DIR --mu-artifacts DIR]
+abg boot run [FEATURES] [--m1n1-artifacts DIR --mu-artifacts DIR] [--jobs N] [--force-build]
+abg boot windows [FEATURES] [--m1n1-artifacts DIR --mu-artifacts DIR] [--jobs N] [--force-build] [--timeout SEC] [--stream]
 abg boot status
 abg boot wait [--timeout SEC]
 abg boot tail [--lines N]
 ```
 
 - Default: GPU + ANS + wireless + XHC2. GPU cannot be disabled.
+- `FEATURES`: `--profile NAME`, `--no-ans`, `--no-wireless`, `--no-xhc2`, `--usb3-left`, `--no-usb3-right`.
+- Exact artifacts are an atomic pair: specify both directories or neither. `validate`, `prepare`, `start`, `run`, and `windows` validate the pinned pair and never substitute a newer artifact.
 - `--profile internal-storage` is the explicit ANS-in-Mu bring-up profile. It
   retains GPU and wireless while enabling ANS DXE, read-only Block I/O, and
   live OS handoff as one validated policy.
@@ -127,6 +145,7 @@ abg m1n1 call {iface|p|u} METHOD [ARG ...] [--kw NAME=JSON ...] [--timeout SEC]
 ```text
 abg hv status|methods|break|continue|exit|reboot
 abg hv stack [--frame FRAME]
+abg hv state --all [--symbols|--no-symbols] [--max-frames N] [--timeout SEC]
 abg hv eval 'PYTHON' [--timeout SEC]
 abg hv call {iface|p|u|hv|fault|debug|storage|xfer} METHOD [ARG ...] [--kw NAME=JSON ...] [--timeout SEC]
 abg hv gdb start [--socket PATH]
@@ -138,6 +157,15 @@ a running guest, `methods`, `call`, `eval`, `stack`, and GDB-control calls use
 a temporary pause and resume exactly once. Only `hv break` intentionally leaves
 the guest paused; a pre-existing fault pause is always preserved.
 `storage` exposes the compact Windows boot-storage policy and loaded-module identity.
+
+`hv state --all` captures every active guest CPU while preserving the existing
+pause state. It temporarily pauses a running guest, switches through each
+active CPU, records the full register context, exception state, DAIF masks,
+and a bounded frame-pointer backtrace, then restores the originally selected
+CPU. With `--symbols` (the default), guest PCs and backtrace addresses are
+resolved through the running Windows kernel/module PDBs; `--no-symbols` keeps
+the capture raw. The command is read-only and never resumes, reboots, or
+recovers a pre-existing paused guest.
 
 ## Windows
 
@@ -194,6 +222,27 @@ abg windows kd decode [CAPTURE]
 
 Default `127.0.0.1:50000`. KD exclusively owns vUART until stopped. Raw traffic is captured.
 
+## Headless WinDbg
+
+For a full DbgEng session inside a Windows debugger VM, read
+`docs/WINDBG.md`. The short form is:
+
+```sh
+abg windbg start --target qemu \
+  --debugger-disk windows-debugger.qcow2 \
+  --target-disk windows-target.qcow2 \
+  --debugger-firmware edk2-aarch64-code.fd
+abg windbg exec 'lm'
+abg windbg events --wait 2
+abg windbg stop
+```
+
+The debugger VM's Windows-side `aurora-windbg-agent.ps1` launches Microsoft's
+headless `kd.exe`/DbgEng client. QEMU COM1 carries KD bytes; a separate local
+TCP port carries JSON control messages by default (serial `COM2` is an
+explicit alternative). The same debugger VM can attach to the physical Mac
+target with `--target mac`.
+
 ## VDM
 
 ```text
@@ -209,6 +258,14 @@ Agents never call `vdmctl` or invoke VDM recovery themselves. Managed boot
 recovery owns proxy retry, fixed-command VDM fallback, event-driven
 reconnection, and m1n1 chainload.
 The explicit `abg vdm` commands are operator diagnostics only.
+
+Managed boot's integrated first fallback may use the internal
+`recover-reboot` command. It still requests only a normal target reboot; when
+the local HPM controller is inherited wedged in DBMa, it permits at most one
+local controller reset before retrying. It never selects serial, debug-USB,
+DFU, or Recovery Mode. The second bounded fallback and the legacy migration
+backend use plain `reboot`. All helper and reconnect waits are polled in
+five-second-or-shorter slices.
 
 ## Agent patterns
 

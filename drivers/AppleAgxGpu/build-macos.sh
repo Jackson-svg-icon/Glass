@@ -102,6 +102,7 @@ sources=(
     "$driver/cores/agx-cmdstream-core/agx_event_completion.c"
     "$driver/cores/agx-cmdstream-core/agx_queue.c"
     "$driver/cores/agx-cmdstream-core/agx_queue_backing.c"
+    "$driver/cores/agx-cmdstream-core/agx_notifier_threshold.c"
     "$driver/cores/agx-cmdstream-core/agx_queue_memory.c"
     "$driver/cores/agx-cmdstream-core/agx_queue_tpc.c"
     "$driver/cores/agx-cmdstream-core/agx_submit_plan.c"
@@ -119,6 +120,7 @@ sources=(
     "$driver/cores/agx-cmdstream-core/agx_submission_owner.c"
     "$driver/cores/agx-cmdstream-core/agx_vm_heap.c"
     "$driver/cores/agx-initdata-core/agx_initdata.c"
+    "$driver/cores/agx-hwdata-iomap-core/agx_hwdata_iomap.c"
     "$driver/cores/agx-rtkit-transport-core/agx_rtkit_transport.c"
     "$driver/cores/agx-resource-core/agx_resource.c"
     "$driver/cores/agx-carveout-core/agx_carveout.c"
@@ -163,6 +165,22 @@ params_disassembly=$("$objdump" -d "$params_object")
     exit 3
 }
 
+# pending_submissions is a live shared atomic, not ordinary cached storage.
+# Verify that the actual ARM64 acquire/release implementation contains the
+# exclusive load/store pair and explicit full ordering boundary it relies on.
+submission_memory_source="$driver/src/driver/submission_memory.c"
+submission_memory_relative=${submission_memory_source#$project_dir/}
+submission_memory_object=$out/${submission_memory_relative//\//_}
+submission_memory_object=${submission_memory_object%.c}.obj
+submission_operation_disassembly=$("$objdump" -d --no-show-raw-insn \
+    "$submission_memory_object")
+[[ $submission_operation_disassembly == *$'ldaxr\t'* &&
+   $submission_operation_disassembly == *$'stlxr\t'* &&
+   $submission_operation_disassembly == *$'dmb\tsy'* ]] || {
+    print -u2 "submission operation ownership is missing ARM64 atomic ordering"
+    exit 3
+}
+
 # The firmware halt/resume handshake is only correct if the emitted code touches
 # the exact fw_status offsets, in the exact order, that Asahi's recover() uses.
 # Those offsets are RE'd (FwStatusFlags at +0x10 inside FwStatus: halt_count
@@ -177,19 +195,19 @@ recovery_relative=${recovery_source#$project_dir/}
 recovery_object=$out/${recovery_relative//\//_}
 recovery_object=${recovery_object%.c}.obj
 recovery_disassembly=$("$objdump" -d --no-show-raw-insn "$recovery_object")
-recovery_clear_offset=$(print -r -- "$recovery_disassembly" |
-    grep -nE 'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' | head -1 |
-    cut -d: -f1)
-recovery_resume_offset=$(print -r -- "$recovery_disassembly" |
-    grep -nE 'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x30\]' | head -1 |
-    cut -d: -f1)
-print -r -- "$recovery_disassembly" |
-    grep -qE 'ldr[[:space:]]+x[0-9]+, \[x[0-9]+, #0x10\]' || {
+recovery_clear_offset=$(grep -nE \
+    'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' \
+    <<< "$recovery_disassembly" | sed -n '1s/:.*//p')
+recovery_resume_offset=$(grep -nE \
+    'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x30\]' \
+    <<< "$recovery_disassembly" | sed -n '1s/:.*//p')
+grep -E 'ldr[[:space:]]+x[0-9]+, \[x[0-9]+, #0x10\]' \
+    <<< "$recovery_disassembly" >/dev/null || {
     print -u2 "recovery.obj never reads fw_status.halt_count at +0x10"
     exit 3
 }
-print -r -- "$recovery_disassembly" |
-    grep -qE 'ldr[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' || {
+grep -E 'ldr[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' \
+    <<< "$recovery_disassembly" >/dev/null || {
     print -u2 "recovery.obj never reads fw_status.halted at +0x20"
     exit 3
 }
@@ -229,6 +247,23 @@ headers=$("$readobj" --file-headers --coff-imports "$out/AppleAgxGpu.sys")
     print -u2 "AppleAgxGpu.sys is terminal-server aware; Windows rejects native images with this flag"
     exit 3
 }
+
+# A rebuild INVALIDATES any catalog sitting next to the binaries: this
+# script cannot produce AppleAgxGpu.cat (MakeCat+SignTool run in the WinPE
+# VM via tools/internal/driver/build-apple-agx-gpu-package.sh, which copies
+# a fresh catalog in AFTER this script returns). Leaving the old one here
+# is exactly the 0.10.0.0 failure: pnputil refused the package with the
+# misleading "hash for the file is not present in the specified catalog"
+# because the staged .cat still cataloged the previous binary. Removing it
+# is fail-closed -- a package staged from this directory without re-running
+# the packaging flow now fails with an OBVIOUS missing-catalog error
+# instead of a tamper claim, and a stale catalog can never be shipped.
+if [[ -f "$out/AppleAgxGpu.cat" ]]; then
+    rm -f "$out/AppleAgxGpu.cat"
+    print "NOTE: removed now-stale AppleAgxGpu.cat; run" \
+        "tools/internal/driver/build-apple-agx-gpu-package.sh to re-catalog" \
+        "before staging this package for pnputil."
+fi
 
 (cd "$out" && shasum -a 256 AppleAgxGpu.sys AppleAgxGpu.pdb \
     AppleAgxGpu.inf > SHA256SUMS.txt)

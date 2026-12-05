@@ -49,6 +49,8 @@ enum ntasi_ans_controller_substage {
     NTASI_ANS_SUBSTAGE_IDENTIFY_WAIT,
     NTASI_ANS_SUBSTAGE_ADMIN_COMMAND_WAIT,
     NTASI_ANS_SUBSTAGE_IO_COMMAND_WAIT,
+    /* Append only: offline telemetry decoders use these ordinals. */
+    NTASI_ANS_SUBSTAGE_SECURE_IO_QUEUE_PROGRAM,
 };
 
 typedef bool (*ntasi_ans_synchronized_routine)(void *context);
@@ -164,6 +166,46 @@ int ntasi_ans_controller_execute(
     const struct ntasi_ans_sqe *command,
     enum ntasi_ans_dma_direction direction,
     uint64_t *result);
+
+struct ntasi_ans_io_completion {
+    uint16_t tag;
+    uint16_t status;
+    uint32_t tcb_status;
+    uint64_t result;
+};
+
+/*
+ * Non-blocking multi-tag I/O queue submission for full-duplex interrupt-driven
+ * operation. The caller owns tag allocation (0 <= tag < controller->slots) and
+ * serializes submission-side accesses (StartIoLock).
+ */
+int ntasi_ans_controller_submit_io_async(
+    struct ntasi_ans_controller *controller,
+    uint8_t tag,
+    const struct ntasi_ans_sqe *command,
+    enum ntasi_ans_dma_direction direction);
+
+/*
+ * Drains up to max_count phase-valid I/O CQEs with status-first DMA ordering,
+ * invalidates each NVMMU TCB, advances CQ head/phase, and rings the I/O CQ
+ * head doorbell once at the end of the batch. Must run synchronized with the
+ * ISR (InterruptLock). Returns the number of completions drained.
+ */
+uint32_t ntasi_ans_controller_drain_io_completions(
+    struct ntasi_ans_controller *controller,
+    struct ntasi_ans_io_completion *completions,
+    uint32_t max_count);
+
+/*
+ * Stashes an admin-queue completion if ready (ISR context). Used alongside
+ * ntasi_ans_controller_drain_io_completions when async I/O is active.
+ */
+bool ntasi_ans_controller_handle_admin_interrupt(
+    struct ntasi_ans_controller *controller);
+
+/* Returns true when neither I/O nor admin CQ head currently has a ready CQE. */
+bool ntasi_ans_controller_queues_idle(
+    const struct ntasi_ans_controller *controller);
 
 /*
  * Takes exactly one completion for a polling waiter. A completion previously

@@ -38,7 +38,23 @@ _Static_assert(DRM_IOCTL_ASAHI_VM_BIND == 0x40186444u, "overlay: DRM_IOCTL_ASAHI
 _Static_assert(DRM_IOCTL_ASAHI_GEM_CREATE == 0xC0186445u, "overlay: DRM_IOCTL_ASAHI_GEM_CREATE");
 _Static_assert(DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET == 0xC0106446u, "overlay: DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET");
 _Static_assert(DRM_IOCTL_ASAHI_GEM_BIND_OBJECT == 0xC0286447u, "overlay: DRM_IOCTL_ASAHI_GEM_BIND_OBJECT");
+#ifdef DRM_ASAHI_PARAM_GROUP_VM_STATUS
+/* J813 UAPI: QUEUE_CREATE grew render_scs_layout. Mesa sends the pinned
+ * pre-layout encoding whenever it has no layout (agx_device.c), and that is
+ * the only one the winsys backends accept. */
+_Static_assert(_IOC(_IOC_READ | _IOC_WRITE, DRM_IOCTL_BASE,
+                    DRM_COMMAND_BASE + DRM_ASAHI_QUEUE_CREATE,
+                    __builtin_offsetof(struct drm_asahi_queue_create,
+                                       render_scs_layout)) == 0xC0186448u,
+               "overlay: legacy DRM_IOCTL_ASAHI_QUEUE_CREATE");
+_Static_assert(_IOC_NR(DRM_IOCTL_ASAHI_QUEUE_CREATE) == 0x48u &&
+               _IOC_TYPE(DRM_IOCTL_ASAHI_QUEUE_CREATE) == 0x64u &&
+               _IOC_SIZE(0xC0186448u) == 0x18u &&
+               _IOC_DIR(0xC0186448u) == (_IOC_READ | _IOC_WRITE),
+               "overlay: _IOC field extractors");
+#else
 _Static_assert(DRM_IOCTL_ASAHI_QUEUE_CREATE == 0xC0186448u, "overlay: DRM_IOCTL_ASAHI_QUEUE_CREATE");
+#endif
 _Static_assert(DRM_IOCTL_ASAHI_QUEUE_DESTROY == 0x40086449u, "overlay: DRM_IOCTL_ASAHI_QUEUE_DESTROY");
 _Static_assert(DRM_IOCTL_ASAHI_SUBMIT == 0x4028644au, "overlay: DRM_IOCTL_ASAHI_SUBMIT");
 

@@ -36,32 +36,41 @@ int ntasi_agx_heap_set_init(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_runtime_starts *starts)
 {
-    struct ntasi_agx_heap_set result;
+    struct ntasi_agx_heap_config configs[NTASI_AGX_HEAP_CLASS_COUNT];
     uint32_t i;
 
     if (set == NULL)
         return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
-    memset(&result, 0, sizeof(result));
+    /* Five heap objects make this temporary about 0x20aa0 bytes.  That is a
+     * fatal kernel-stack allocation on Windows and was the direct source of
+     * the PAGE_FAULT_IN_NONPAGED_AREA stack-probe bugcheck during GPU start.
+     * The driver already owns the destination from nonpaged pool, so build it
+     * in place instead. */
+    /* Validate every small descriptor before touching the caller-owned set,
+     * preserving the old all-or-nothing initialization contract without
+     * recreating the oversized heap-set temporary. */
+    memset(configs, 0, sizeof(configs));
     for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
-        struct ntasi_agx_heap_config config;
         uint64_t start = starts == NULL ? 0 : starts->dva[i];
 
-        memset(&config, 0, sizeof(config));
-        config.base = start == 0 ? class_info[i].range_base : start;
-        config.end = class_info[i].range_end;
-        config.page_size = NTASI_AGX_HEAP_PAGE_SIZE;
-        config.min_alignment = 0x80;
-        config.block_size = class_info[i].block_size;
-        config.cpu_mapped = true;
-        config.keep_garbage = class_info[i].keep_garbage;
-        if (config.base < class_info[i].range_base ||
-            config.base >= config.end ||
-            (config.base & (NTASI_AGX_HEAP_PAGE_SIZE - 1u)) != 0 ||
-            ntasi_agx_heap_init(&result.heaps[i], &config) !=
-                NTASI_AGX_HEAP_OK)
+        configs[i].base = start == 0 ? class_info[i].range_base : start;
+        configs[i].end = class_info[i].range_end;
+        configs[i].page_size = NTASI_AGX_HEAP_PAGE_SIZE;
+        configs[i].min_alignment = 0x80;
+        configs[i].block_size = class_info[i].block_size;
+        configs[i].cpu_mapped = true;
+        configs[i].keep_garbage = class_info[i].keep_garbage;
+        if (configs[i].base < class_info[i].range_base ||
+            configs[i].base >= configs[i].end ||
+            (configs[i].base & (NTASI_AGX_HEAP_PAGE_SIZE - 1u)) != 0)
             return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
     }
-    *set = result;
+
+    memset(set, 0, sizeof(*set));
+    for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++)
+        if (ntasi_agx_heap_init(&set->heaps[i], &configs[i]) !=
+            NTASI_AGX_HEAP_OK)
+            return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
     return NTASI_AGX_HEAP_SET_OK;
 }
 
@@ -69,20 +78,24 @@ int ntasi_agx_heap_transaction_begin(
     const struct ntasi_agx_heap_set *set,
     struct ntasi_agx_heap_transaction *transaction)
 {
-    struct ntasi_agx_heap_transaction result;
+    struct ntasi_agx_heap_checkpoint checkpoints[NTASI_AGX_HEAP_CLASS_COUNT];
     uint32_t i;
 
     if (set == NULL || transaction == NULL)
         return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
-    memset(&result, 0, sizeof(result));
+    /* Snapshot only the small checkpoints; the full transaction is retained
+     * by the caller and must not be copied through a kernel-stack temporary.
+     */
+    memset(checkpoints, 0, sizeof(checkpoints));
     for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
         if (ntasi_agx_heap_checkpoint(&set->heaps[i],
-                                      &result.checkpoints[i]) !=
+                                      &checkpoints[i]) !=
             NTASI_AGX_HEAP_OK)
             return NTASI_AGX_HEAP_SET_ERR_HEAP;
     }
-    result.state = NTASI_AGX_HEAP_TX_OPEN;
-    *transaction = result;
+    memset(transaction, 0, sizeof(*transaction));
+    memcpy(transaction->checkpoints, checkpoints, sizeof(checkpoints));
+    transaction->state = NTASI_AGX_HEAP_TX_OPEN;
     return NTASI_AGX_HEAP_SET_OK;
 }
 
@@ -286,6 +299,27 @@ int ntasi_agx_heap_transaction_retire(
     return NTASI_AGX_HEAP_SET_OK;
 }
 
+int ntasi_agx_heap_transaction_discard_unobserved(
+    struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_transaction *transaction)
+{
+    uint32_t i;
+
+    if (set == NULL || transaction == NULL ||
+        transaction->state != NTASI_AGX_HEAP_TX_PUBLISHED)
+        return NTASI_AGX_HEAP_SET_ERR_STATE;
+    if (validate_state(set, transaction, NTASI_AGX_HEAP_NODE_PUBLISHED) !=
+        NTASI_AGX_HEAP_SET_OK)
+        return NTASI_AGX_HEAP_SET_ERR_HEAP;
+    for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
+        (void)ntasi_agx_heap_discard_published_unobserved_many(
+            &set->heaps[i], transaction->tokens[i],
+            transaction->token_count[i]);
+    }
+    transaction->state = NTASI_AGX_HEAP_TX_RETIRED;
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
 int ntasi_agx_heap_allocation_retire(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_transaction_allocation *allocation)
@@ -311,6 +345,86 @@ int ntasi_agx_heap_allocation_retire(
     if (ntasi_agx_heap_retire(&set->heaps[class_index],
                               allocation->allocation.token) !=
         NTASI_AGX_HEAP_OK)
+        return NTASI_AGX_HEAP_SET_ERR_HEAP;
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
+int ntasi_agx_heap_garbage_snapshot(
+    const struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_garbage_snapshot *out)
+{
+    const struct ntasi_agx_heap *private_heap;
+    const struct ntasi_agx_heap *gpu_ro_heap;
+
+    if (set == NULL || out == NULL)
+        return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
+    private_heap = &set->heaps[NTASI_AGX_HEAP_PRIVATE];
+    gpu_ro_heap = &set->heaps[NTASI_AGX_HEAP_GPU_RO];
+    if (!private_heap->config.keep_garbage ||
+        !gpu_ro_heap->config.keep_garbage)
+        return NTASI_AGX_HEAP_SET_ERR_STATE;
+
+    out->private_count = private_heap->quarantine_count;
+    out->gpu_ro_count = gpu_ro_heap->quarantine_count;
+    out->private_bytes = private_heap->quarantined_bytes;
+    out->gpu_ro_bytes = gpu_ro_heap->quarantined_bytes;
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
+int ntasi_agx_heap_garbage_flush_required(
+    const struct ntasi_agx_heap_set *set,
+    const uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT],
+    bool *flush_required)
+{
+    uint32_t i;
+
+    if (set == NULL || required == NULL || flush_required == NULL)
+        return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
+    *flush_required = false;
+    for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
+        const struct ntasi_agx_heap *heap = &set->heaps[i];
+        uint32_t used;
+        uint32_t free_nodes;
+
+        if (heap->active_count > NTASI_AGX_HEAP_MAX_NODES ||
+            heap->quarantine_count >
+                NTASI_AGX_HEAP_MAX_NODES - heap->active_count)
+            return NTASI_AGX_HEAP_SET_ERR_STATE;
+        used = heap->active_count + heap->quarantine_count;
+        free_nodes = NTASI_AGX_HEAP_MAX_NODES - used;
+        if (required[i] > free_nodes && heap->quarantine_count != 0u)
+            *flush_required = true;
+    }
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
+int ntasi_agx_heap_garbage_collect(
+    struct ntasi_agx_heap_set *set,
+    const struct ntasi_agx_heap_garbage_snapshot *snapshot)
+{
+    struct ntasi_agx_heap *private_heap;
+    struct ntasi_agx_heap *gpu_ro_heap;
+    uint32_t private_collected;
+    uint32_t gpu_ro_collected;
+
+    if (set == NULL || snapshot == NULL)
+        return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
+    private_heap = &set->heaps[NTASI_AGX_HEAP_PRIVATE];
+    gpu_ro_heap = &set->heaps[NTASI_AGX_HEAP_GPU_RO];
+    if (!private_heap->config.keep_garbage ||
+        !gpu_ro_heap->config.keep_garbage ||
+        snapshot->private_count > private_heap->quarantine_count ||
+        snapshot->gpu_ro_count > gpu_ro_heap->quarantine_count ||
+        snapshot->private_bytes > private_heap->quarantined_bytes ||
+        snapshot->gpu_ro_bytes > gpu_ro_heap->quarantined_bytes)
+        return NTASI_AGX_HEAP_SET_ERR_STATE;
+
+    private_collected = ntasi_agx_heap_collect_garbage(
+        private_heap, snapshot->private_count);
+    gpu_ro_collected = ntasi_agx_heap_collect_garbage(
+        gpu_ro_heap, snapshot->gpu_ro_count);
+    if (private_collected != snapshot->private_count ||
+        gpu_ro_collected != snapshot->gpu_ro_count)
         return NTASI_AGX_HEAP_SET_ERR_HEAP;
     return NTASI_AGX_HEAP_SET_OK;
 }

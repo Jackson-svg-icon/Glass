@@ -121,6 +121,20 @@ typedef struct _APPLE_BCM_BT_INBOUND_FRAME {
     uint8_t Data[APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE];
 } APPLE_BCM_BT_INBOUND_FRAME;
 
+/*
+ * One outstanding host command. InUse is kept explicit rather than inferred
+ * from a zero opcode, because opcode 0x0000 is a real thing on this interface
+ * -- it is how the controller re-grants command credit, and 0.16.0.0 already
+ * had to stop a 0x0000 Command Complete satisfying a real command's wait.
+ */
+#define APPLE_BCM_BT_HOST_COMMAND_SLOTS 16u
+
+typedef struct _APPLE_BCM_BT_HOST_COMMAND_SLOT {
+    uint64_t SentQpc;
+    uint16_t Opcode;
+    uint16_t InUse;
+} APPLE_BCM_BT_HOST_COMMAND_SLOT;
+
 typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     WDFDEVICE Device;
     PUCHAR Bar0;
@@ -134,8 +148,11 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     WDFCOMMONBUFFER AclH2dPayloadBuffer;
     WDFCOMMONBUFFER AclD2hPayloadBuffer;
 
+    WDFQUEUE BthxQueue;
     WDFQUEUE PendingEventReads;
     WDFQUEUE PendingAclReads;
+    BOOLEAN BthxQueueStopped;
+    BOOLEAN PendingReadsPurged;
     WDFSPINLOCK EventLock;
     WDFSPINLOCK RingLock;
 
@@ -178,27 +195,6 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      */
     const APPLE_BCM_BT_VARIANT *Variant;
 
-    /*
-     * Configuration-space snapshot taken immediately before this driver
-     * issues its own function-level reset, plus the offsets learned while
-     * walking the capability list to find where to write Initiate FLR.
-     *
-     * A PCIe FLR returns the function's configuration space to its defaults:
-     * COMMAND 0x0000 (no memory decode, no bus master), BARs zeroed, MSI
-     * capability blank. Windows' PCI bus driver does not restore any of that,
-     * because the reset was not its idea -- so this driver, having caused the
-     * divergence, owns putting it back. Without the restore the next BAR read
-     * is an Unsupported Request and the CPU takes an unhandled synchronous
-     * external abort. See AppleBcmBluetoothCore.h's save/restore section.
-     */
-    ULONG SavedConfig[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    ULONG PcieCapOffset;
-    BOOLEAN SavedConfigValid;
-    BOOLEAN ConfigRestoredByDriver;
-    BOOLEAN ConfigResetByBusDriver;
-    /* TRUE when no reset was performed at all, which is a supported outcome
-     * rather than a failure -- see AppleBcmBtResetFunction. */
-    BOOLEAN ResetSkipped;
     WDFINTERRUPT Interrupt;
     WDFSPINLOCK InterruptLock;
     KEVENT BootEvent;
@@ -223,6 +219,9 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     APPLE_BCM_DART_ARENA Arena;
     BOOLEAN DartClientAcquired;
     BOOLEAN ArenaReady;
+    BOOLEAN DartReleaseSafe;
+    BOOLEAN WarmTransportRetained;
+    BOOLEAN WarmFirmwareRebind;
 
     /* Arena sub-allocations (physical path only). */
     PUCHAR ContextVirtual;
@@ -469,6 +468,146 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG MalformedCompletionLength;
     volatile LONG TruncatedFrameCount;
     volatile LONG MaxAclFrameLength;
+    /*
+     * WHERE THE LAST DELIVERED INBOUND ACL PAYLOAD ACTUALLY WAS -- the
+     * record's AclPayloadSource (0 none yet, 1 mapped pool, 2 completion
+     * footer). Until 0.20.0.0 the persist path hard-coded 1 as a build
+     * marker, which silently asserted the mapped pool was the ONLY inbound
+     * ACL location. MEASURED 2026-08-03: the BCM4388 delivers small inbound
+     * ACL frames IN THE COMPLETION FOOTER with the PAYLOAD_MAPPED flag
+     * clear, exactly as hci_bcm4377.c:670-683 handles and :928-935
+     * documents, and the flags-blind drain destroyed all eight frames of a
+     * DualSense session as "malformed".
+     */
+    volatile LONG AclPayloadSourceLast;
+
+    /*
+     * THE v14 INBOUND-SOURCE BLOCK. Every one of these exists because on
+     * 2026-08-05 a record could report a completely healthy transport --
+     * 143 commands written and 143 completed, zero timeouts, zero drops, zero
+     * malformed completions, zero truncations -- while the Add-a-device modal
+     * was the one surface that did not work. A clean record that cannot rule
+     * anything out is the gap, not the health.
+     *
+     * ScoInboundFrames / ScoInboundDropped: ring 4 was the last place in
+     * this driver that published bytes to BthPort without validating them.
+     * EventPayloadMappedCount: the event branch never looked at the flags byte
+     * the ACL branch was taught to honour in 0.20.0.0.
+     * ExtendedInquiryResults / LeMetaEvents: the two event codes that exist
+     * ONLY while the Add-a-device modal is scanning, so a session in which it
+     * was opened and both stayed 0 moves the fault out of this driver.
+     * EventLastCompletionFlags / EventLastCompletionRingBiased: the shape of
+     * the last event published, read off the record rather than reconstructed.
+     */
+    volatile LONG ScoInboundFrames;
+    volatile LONG ScoInboundDropped;
+    volatile LONG EventPayloadMappedCount;
+    volatile LONG ExtendedInquiryResults;
+    volatile LONG LeMetaEvents;
+    volatile LONG EventLastCompletionFlags;
+    volatile LONG EventLastCompletionRingBiased;
+
+    /*
+     * HOST-COMMAND LATENCY, WHICH NOTHING IN THIS DRIVER HAS EVER MEASURED.
+     *
+     * MaxCommandLatencyUs times only the driver's own bring-up commands: it is
+     * raised under CommandPending, and both CommandPending and CommandSentQpc
+     * are written only inside AppleBcmBtSendHciCommand's `if (SuppressPublish)`
+     * block, which host commands never enter. So the one number anybody would
+     * reach for to answer "is the Bluetooth stack waiting on us?" describes
+     * firmware download instead, and on 2026-08-05 it was read as if it did
+     * not.
+     *
+     * Host commands are fire-and-forget by the 0.18.0.0 write contract, so
+     * pairing a reply with its command needs a table rather than a single
+     * pending slot: the stack may have several outstanding at once, and the
+     * Add-a-device modal issues the deepest burst in the system. Sixteen slots
+     * are searched linearly under InterruptLock -- the lock the drain already
+     * holds -- and a burst deeper than that is COUNTED rather than silently
+     * mismeasured.
+     */
+    APPLE_BCM_BT_HOST_COMMAND_SLOT
+        HostCommands[APPLE_BCM_BT_HOST_COMMAND_SLOTS];
+    volatile LONG HostCommandLatencySamples;
+    volatile LONG HostCommandLatencyMaxUs;
+    volatile LONG64 HostCommandLatencySumUs;
+    volatile LONG HostCommandLatencyBuckets[APPLE_BCM_BT_LATENCY_BUCKETS];
+    volatile LONG HostCommandsUnmatched;
+    volatile LONG HostCommandSlotExhausted;
+
+    /*
+     * THE BCM4388's RESERVED-PHY-BIT ERRATUM, COUNTED SO IT STOPS BEING A
+     * HYPOTHESIS. LeExtAdvReports is every LE Extended Advertising Report this
+     * driver walked; LeExtAdvPhyFixups is how many of them actually carried
+     * reserved bits in Primary/Secondary_PHY. Reports > 0 with Fixups == 0
+     * would mean the erratum upstream declares for this exact part
+     * (hci_bcm4377.c:2521) does not fire here; Fixups tracking Reports means it
+     * fires on every report, which is what the upstream quirk implies.
+     */
+    volatile LONG LeExtAdvReports;
+    volatile LONG LeExtAdvPhyFixups;
+
+    /*
+     * THE OTHER TWO BCM4388 QUIRKS THE REFERENCE DECLARES AND 0.21.0.0 DID NOT
+     * PORT (hci_bcm4377.c:2520-2522 sets THREE host quirks; only the
+     * ext-adv-PHY one above was carried). Same companion-pair discipline as
+     * the pair above: Replies counts every matching Command Complete this
+     * driver walked, Stripped counts the ones that actually carried the false
+     * claim -- so "the reply never passed this shim" and "the chip does not
+     * claim it here" stay distinguishable in the record.
+     *
+     * LeFeaturesReplies/LeCodedPhyStripped: LE_Read_Local_Supported_Features
+     * (0x2003) replies, and how many claimed LE Coded PHY (LE_Features[1] bit
+     * 0x08) before this driver cleared it. Upstream marks the claim broken for
+     * this silicon (HCI_QUIRK_BROKEN_LE_CODED, hci_bcm4377.c:2395-2396).
+     *
+     * LocalCommandsReplies/MwsSupportStripped: Read_Local_Supported_Commands
+     * (0x1002) replies, and how many claimed Get_MWS_Transport_Layer_
+     * Configuration support (octet 30 bit 0x08) before this driver cleared it
+     * (HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG, hci_bcm4377.c:2391-2392).
+     */
+    volatile LONG LeFeaturesReplies;
+    volatile LONG LeCodedPhyStripped;
+    volatile LONG LocalCommandsReplies;
+    volatile LONG MwsSupportStripped;
+    /*
+     * OVERFLOW POLICY EVIDENCE. Every event-queue overflow still loses exactly
+     * one frame and still raises HciEventDropCount; this counts the overflows
+     * resolved by evicting the STALEST refreshable frame so the ARRIVING one
+     * -- under the modal's scan flood, preferentially the Command Complete the
+     * stack is timing -- got in. HciEventDropCount minus this (minus oversize
+     * and failed-delivery drops) is the count of arriving frames refused
+     * because the queue was full of protected command replies.
+     */
+    volatile LONG EventOldestEvicted;
+
+    /*
+     * THE v17 CLICK-VISIBILITY BLOCK (0.24.0.0).
+     *
+     * HostOpcodeRing/-Counter: the last 24 HCI command opcodes received from
+     * BthPort over IOCTL_BTHX_WRITE_HCI, raw and in order, with a monotonic
+     * counter -- written in AppleBcmBtNoteHostCommandSent under InterruptLock
+     * (which that function already takes) and copied into the record under
+     * the same lock at persist time, exactly like TraceEntries. This is the
+     * field that decides the standing Add-a-device question: a click that
+     * leaves the counter unchanged issued NOTHING to this driver.
+     *
+     * The four scan-command counters and the last-seen scan shape are
+     * interlocked like every other cross-IRQL counter: the counters and the
+     * request-side shape (last 0x2041 Scanning_PHYs, last enable byte) are
+     * written from the BTHX queue at command receipt; the completion-side
+     * shape (last completed scan opcode + status, biased +1) from the drain.
+     */
+    USHORT HostOpcodeRing[APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH];
+    ULONG HostOpcodeRingCounter;
+    volatile LONG LeExtScanParamCmds;
+    volatile LONG LeExtScanEnableCmds;
+    volatile LONG LeLegacyScanParamCmds;
+    volatile LONG LeLegacyScanEnableCmds;
+    volatile LONG LeScanLastCompletedOpcode;   /* unbiased; 0 = none seen */
+    volatile LONG LeScanLastCompletionStatus;  /* biased +1; 0 = none seen */
+    volatile LONG LeExtScanLastPhys;           /* 0 = no 0x2041 seen */
+    volatile LONG LeScanLastEnable;            /* biased +1; 0 = none seen */
 
     /*
      * The rolling event trace, written under InterruptLock in the drain and
@@ -502,7 +641,17 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      * lock or touching the arena. The evidence that an idle poll is free. */
     volatile LONG DrainSkippedIdle;
     ULONG TelemetryPersistIntervalMs; /* 0 = never re-persist */
-    BOOLEAN StrictReplyMatch;
+    /*
+     * TRUE when TelemetryPersistIntervalMs was EXPLICITLY present in the
+     * registry. An explicit interval is an operator asking for a cadence, so
+     * the poll timer then re-persists every elapsed interval EVEN WHEN
+     * NOTHING IS DIRTY -- the 0.22.0.0 modal investigation died on exactly
+     * this: PollTicks was frozen across captures, so "the record did not
+     * change after the click" could not be told apart from "the record was
+     * never rewritten after the click". Default (value absent) keeps the
+     * dirty gate, so an idle radio still costs zero registry writes.
+     */
+    BOOLEAN TelemetryPersistExplicit;
     ULONGLONG LastPersistQpc;
     ULONGLONG PerformanceFrequency;
 
@@ -514,7 +663,6 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      */
     UCHAR StartPath;             /* APPLE_BCM_BT_START_PATH */
     UCHAR StartPathPrecondition; /* APPLE_BCM_BT_PRECONDITION */
-    BOOLEAN StartPathQuiesced;
     ULONG StartPathWindowMask;
     ULONG StartPathBootstage;
     ULONG StartPathRtiStatus;
@@ -548,6 +696,7 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleBcmBtEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleBcmBtEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmBtEvtReleaseHardware;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP AppleBcmBtEvtDeviceCleanup;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmBtEvtD0EntryPostInterruptsEnabled;
 /*

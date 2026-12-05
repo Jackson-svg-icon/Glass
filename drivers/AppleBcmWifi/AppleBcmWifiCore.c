@@ -55,6 +55,89 @@ AppleBcmReadBe32(const uint8_t *Bytes)
            ((uint32_t)Bytes[2] << 8) | (uint32_t)Bytes[3];
 }
 
+int
+AppleBcmWifiPlanTxFrame(const uint8_t *Prefix, size_t PrefixLength,
+                        size_t FrameLength,
+                        struct apple_bcm_wifi_tx_frame_plan *Plan)
+{
+    static const uint8_t llcPrefix[6] = {0xaau, 0xaau, 0x03u,
+                                         0x00u, 0x00u, 0x00u};
+    size_t requiredPrefix;
+    size_t headerLength = 24u;
+    uint16_t frameControl;
+    int toDs;
+    int fromDs;
+    int qos;
+    int order;
+
+    if (Prefix == NULL || Plan == NULL ||
+        FrameLength < APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE)
+        return 0;
+
+    requiredPrefix = FrameLength < APPLE_BCM_WIFI_TX_PREFIX_SIZE
+                         ? FrameLength
+                         : APPLE_BCM_WIFI_TX_PREFIX_SIZE;
+    if (PrefixLength < requiredPrefix)
+        return 0;
+
+    memset(Plan, 0, sizeof(*Plan));
+    memcpy(Plan->ethernet_header, Prefix,
+           APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
+    Plan->payload_offset = APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE;
+    Plan->ethernet_length = FrameLength;
+    Plan->kind = APPLE_BCM_WIFI_TX_FRAME_ETHERNET;
+
+    if (FrameLength < 24u)
+        return 1;
+
+    frameControl = (uint16_t)((uint16_t)Prefix[0] |
+                              (uint16_t)((uint16_t)Prefix[1] << 8));
+    /* Protocol version zero and type=data.  Anything else is already an
+     * Ethernet packet from the compatibility path, not a malformed 802.11
+     * data packet. */
+    if ((Prefix[0] & 0x03u) != 0u || (Prefix[0] & 0x0cu) != 0x08u)
+        return 1;
+
+    Plan->frame_control = frameControl;
+    toDs = (Prefix[1] & 0x01u) != 0u;
+    fromDs = (Prefix[1] & 0x02u) != 0u;
+    qos = (Prefix[0] & 0x80u) != 0u;
+    order = (Prefix[1] & 0x80u) != 0u;
+    if (toDs && fromDs)
+        headerLength += 6u;
+    if (qos)
+        headerLength += 2u;
+    if (qos && order)
+        headerLength += 4u;
+
+    if (FrameLength < headerLength + 8u ||
+        memcmp(Prefix + headerLength, llcPrefix, sizeof(llcPrefix)) != 0) {
+        Plan->kind = APPLE_BCM_WIFI_TX_FRAME_INVALID_NATIVE_WIFI;
+        return 1;
+    }
+
+    if (toDs && !fromDs) {
+        memcpy(Plan->ethernet_header, Prefix + 16u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 10u, 6u);
+    } else if (!toDs && fromDs) {
+        memcpy(Plan->ethernet_header, Prefix + 4u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 16u, 6u);
+    } else if (toDs && fromDs) {
+        memcpy(Plan->ethernet_header, Prefix + 16u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 24u, 6u);
+    } else {
+        memcpy(Plan->ethernet_header, Prefix + 4u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 10u, 6u);
+    }
+    Plan->ethernet_header[12] = Prefix[headerLength + 6u];
+    Plan->ethernet_header[13] = Prefix[headerLength + 7u];
+    Plan->payload_offset = headerLength + 8u;
+    Plan->ethernet_length = APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE +
+                            FrameLength - Plan->payload_offset;
+    Plan->kind = APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI;
+    return 1;
+}
+
 /* ==========================================================================
  * BAR classification
  * ========================================================================== */
@@ -230,6 +313,45 @@ AppleBcmWifiParseRingInfo(const void *Tcm, size_t TcmSize, uint32_t TcmBase,
     Info->MaxFlowRings = AppleBcmReadLe16(base + 52);
     Info->MaxSubmissionRings = AppleBcmReadLe16(base + 54);
     Info->MaxCompletionRings = AppleBcmReadLe16(base + 56);
+    return 1;
+}
+
+/*
+ * The host-memory (DMA) index buffer layout of brcmf_pcie_init_ringbuffers()
+ * (pcie.c:1437-1466), as pure arithmetic so the host tests can pin it against
+ * the reference's accumulation. See the struct comment in AppleBcmWifiCore.h
+ * for the derivation; every offset below reproduces one "address +=" step.
+ */
+int
+AppleBcmWifiComputeDmaIndexLayout(uint16_t MaxSubmissionRings,
+                                  uint16_t MaxCompletionRings,
+                                  uint8_t IndexSize,
+                                  struct apple_bcm_wifi_dma_index_layout *Out)
+{
+    uint32_t submissionBytes;
+    uint32_t completionBytes;
+
+    if (Out == NULL)
+        return 0;
+    if (IndexSize != 2 && IndexSize != 4)
+        return 0;
+    if (MaxSubmissionRings == 0 || MaxCompletionRings == 0)
+        return 0;
+    /* The reference bounds max_flowrings at 512 right before this math
+     * (pcie.c:1407-1410); 1024 bounds both counts in the same spirit and
+     * keeps (S + C) * sz * 2 far inside uint32_t. */
+    if (MaxSubmissionRings > 1024 || MaxCompletionRings > 1024)
+        return 0;
+
+    submissionBytes = (uint32_t)MaxSubmissionRings * IndexSize;
+    completionBytes = (uint32_t)MaxCompletionRings * IndexSize;
+
+    Out->h2d_write_offset = 0;
+    Out->h2d_read_offset = submissionBytes;
+    Out->d2h_write_offset = 2u * submissionBytes;
+    Out->d2h_read_offset = 2u * submissionBytes + completionBytes;
+    Out->total_size = 2u * submissionBytes + 2u * completionBytes;
+    Out->index_size = IndexSize;
     return 1;
 }
 
@@ -1005,12 +1127,33 @@ AppleBcmWifiPlanTcmAccess(const struct apple_bcm_wifi_tcm_bounds *Bounds,
         return 0;
     }
 
-    /* The reset vector at TCM offset 0 is the one access the reference driver
-     * makes outside the RAM window (pcie.c:1900-1906). */
-    if (Offset + Length <= APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES) {
-        *Verdict = APPLE_BCM_WIFI_TCM_OK;
-        return 1;
-    }
+    /*
+     * THE RESET-VECTOR EXEMPTION IS GONE (0.41.0.0). MEASURED, DO NOT
+     * REINSTATE WITHOUT NEW MEASUREMENT.
+     *
+     * It used to let any access of <= APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES
+     * at TCM offset 0 through, because brcmf_pcie_download_fw_nvram() writes
+     * the reset vector there (pcie.c:1900-1906).
+     *
+     * On 2026-08-06, with the aperture PROVEN OPEN in m1n1 by the sys_mem
+     * reset->up edge, the whole window was swept:
+     *
+     *   BAR2+0x000000  abort        BAR2+0x200000  0xdd404082
+     *   BAR2+0x100000  abort        BAR2+0x280000  0x08864190
+     *                               BAR2+0x3ffffc  0xe0362ac2
+     *
+     * The aperture is live from RamBase (0x200000) upward and DEAD BELOW IT
+     * even when everything works. TCM offset 0 is not "the start of RAM", it
+     * is outside the decode. So the exemption pointed the one access
+     * upstream makes outside the RAM window at an address this part does not
+     * claim -- a posted write into nothing, which this driver has already
+     * seen hang a machine once (see the 0.25.0.0 note above), and a fatal
+     * external abort if anything ever read it back.
+     *
+     * The reset vector must be written inside the RAM window or not at all;
+     * the signed-boot path does not write it, and that is now the only
+     * supported path on this part.
+     */
 
     /*
      * Subtraction form, never `Offset + Length > end`. The addition wraps:
@@ -1034,17 +1177,62 @@ AppleBcmWifiPlanTcmAccess(const struct apple_bcm_wifi_tcm_bounds *Bounds,
     return 1;
 }
 
+enum apple_bcm_wifi_tcm_backend
+AppleBcmWifiSelectTcmBackend(const struct apple_bcm_wifi_tcm_bounds *Bounds,
+                             int BackplanePermitted)
+{
+    if (Bounds == NULL || Bounds->ram_size == 0u)
+        return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+
+    /*
+     * THE BACKPLANE ROUTE DOES NOT NEED THE BAR2 GRANT (0.44.0.0).
+     *
+     * It reaches SRAM through BAR0's 4 KiB dynamic window, so BAR2's length
+     * -- and BAR2's decode, which is what has killed this machine eleven
+     * times -- is not a precondition for it. The only geometry it needs is a
+     * RAM window that was actually derived from the memory core.
+     *
+     * MEASURED 2026-08-06 in m1n1, after the sys_mem edge, BOTH DIRECTIONS:
+     * a word written through the BAR0 window is visible through BAR2, and a
+     * word written through BAR2 is visible through the window. One memory,
+     * two coherent paths. The +0x11084 abort family that got this route
+     * disabled was a COLD-CHIP artifact -- the same "before the edge"
+     * distinction that explains every other dead-vs-live result on this part.
+     */
+    if (BackplanePermitted) {
+        if (!Bounds->window_proven)
+            return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+        return APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE;
+    }
+
+    if (!AppleBcmWifiPlanTcmAccess(Bounds, Bounds->ram_base, Bounds->ram_size,
+                                   NULL))
+        return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+    return APPLE_BCM_WIFI_TCM_BACKEND_BAR2;
+}
+
+int
+AppleBcmWifiShouldClaimInterrupt(int MessageSignaled, int StatusReadable,
+                                 uint32_t Status,
+                                 uint32_t UnderstoodStatusMask)
+{
+    if (MessageSignaled)
+        return 1;
+    if (!StatusReadable || Status == 0u)
+        return 0;
+    return (Status & UnderstoodStatusMask) != 0u;
+}
+
 /*
  * The BAR0-window route's translation. See the long block on
  * apple_bcm_wifi_tcm_backend in AppleBcmWifiCore.h for why this route exists.
  *
  * It reuses the BAR2 planner's RAM-window rule verbatim and drops only the
  * bar2_length test, because BAR2 plays no part. The reset-vector exemption at
- * TCM offset 0 is kept for the same reason it exists there: it is the one
- * access brcmf_pcie_buscore_activate() makes outside the RAM window
- * (pcie.c:1900-1906), and dropping it here would make the two routes disagree
- * about which accesses are legal, which is exactly the kind of divergence
- * that turns a route switch into a new bug.
+ * TCM offset 0 was removed from BOTH planners in 0.41.0.0 -- keeping the two
+ * routes in agreement about which accesses are legal, and agreeing on what
+ * was measured rather than on what upstream assumes. See the sweep recorded
+ * in AppleBcmWifiPlanTcmAccess().
  *
  * The final check is the one the BAR2 planner never needed: the backplane
  * address must not wrap 32 bits. The BAR0 window register is a 32-bit
@@ -1087,15 +1275,17 @@ AppleBcmWifiPlanTcmBackplaneAccess(uint32_t BackplaneBase, uint32_t RamBase,
         return 0;
     }
 
-    if (Offset + Length > APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES) {
-        if (Length > RamSize) {
-            *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
-            return 0;
-        }
-        if (Offset < RamBase || Offset > ram_end - Length) {
-            *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
-            return 0;
-        }
+    /* The reset-vector exemption is gone here too (0.41.0.0); see the
+     * measurement recorded in AppleBcmWifiPlanTcmAccess(). Offset 0 is
+     * outside the decode even when the aperture is fully open, so the RAM
+     * window is now the only region either planner will pass. */
+    if (Length > RamSize) {
+        *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
+        return 0;
+    }
+    if (Offset < RamBase || Offset > ram_end - Length) {
+        *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
+        return 0;
     }
 
     /* No aliasing: base + offset + length - 1 must stay inside 32 bits. */
@@ -1333,7 +1523,8 @@ uint32_t
 AppleBcmWifiClassifyDeviceLiveness(uint32_t VendorDevice,
                                    uint32_t CommandStatus, uint32_t Bar2Base,
                                    uint32_t ExpectedBar2Base,
-                                   uint32_t LinkStatus, int LinkStatusValid)
+                                   uint32_t LinkStatus, int LinkStatusValid,
+                                   uint32_t LinkCapabilities)
 {
     uint32_t command = CommandStatus & 0xffffu;
     uint32_t status = (CommandStatus >> 16) & 0xffffu;
@@ -1346,9 +1537,20 @@ AppleBcmWifiClassifyDeviceLiveness(uint32_t VendorDevice,
     if (CommandStatus == 0xffffffffu)
         return (uint32_t)APPLE_BCM_WIFI_LIVENESS_FUNCTION_GONE;
 
-    /* The link is only part of the verdict when it could actually be read;
-     * a missing PCI Express capability is not evidence either way. */
-    if (LinkStatusValid && (LinkStatus & APPLE_BCM_WIFI_PCIE_LINK_ACTIVE) == 0)
+    /*
+     * The link is only part of the verdict when it could actually be read --
+     * a missing PCI Express capability is not evidence either way -- AND when
+     * the port implements Data Link Layer Link Active Reporting (Link
+     * Capabilities bit 20). Without that capability bit the spec leaves Link
+     * Status bit 13 permanently 0, and MEASURED 2026-08-03 on this unit that
+     * is exactly the state: bit 13 clear (Link Status 0x1012) on the same
+     * poll iteration whose config reads returned 0x443414e4 -- and a config
+     * cycle that completes has, by construction, traversed the link. The
+     * function's own successful answer outranks an optional status bit.
+     */
+    if (LinkStatusValid &&
+        (LinkCapabilities & APPLE_BCM_WIFI_PCIE_LINK_ACTIVE_REPORTING) != 0 &&
+        (LinkStatus & APPLE_BCM_WIFI_PCIE_LINK_ACTIVE) == 0)
         return (uint32_t)APPLE_BCM_WIFI_LIVENESS_LINK_DOWN;
 
     /* A function-level reset clears Memory Space Enable. Every BAR access
@@ -3003,24 +3205,71 @@ IovarBuildLe32(struct apple_bcm_wifi_iovar_op *Op, const char *Name,
     Op->payload_length = (uint16_t)(name_len + 4);
 }
 
-/* struct brcmf_wsec_pmk_le { __le16 key_len; __le16 flags; u8 key[128]; } */
-static int
-BuildSetPmkOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Psk,
-             size_t PskLength)
+/*
+ * struct brcmf_wsec_pmk_le (fwil_types.h:795-801), CORRECTED 0.73.0.0
+ * (audit W4-2) from the 132-byte mainline-2019 shape to the 262-byte shape
+ * the Asahi tree actually sends:
+ *
+ *     +0   __le16 key_len   octets of key material, NOT the struct size
+ *     +2   __le16 flags     0 = raw PMK; BRCMF_WSEC_PASSPHRASE = passphrase
+ *     +4   u8     key[256]  BRCMF_WSEC_MAX_SAE_PASSWORD_LEN
+ *     +260 __le16 opt_len   0 -- no optional TLVs
+ *     262 total, and brcmf_set_wsec() sends sizeof(pmk), the whole 262
+ *     (cfg80211.c:1369-1377), never a truncation to key_len.
+ *
+ * A 132-byte body against firmware expecting 262 meant flags and the key
+ * tail were read from whatever followed the buffer -- an association that
+ * fails with a correct-looking PMK, which is the audit's W4-2.
+ */
+_Static_assert(APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE ==
+                   2u + 2u + APPLE_BCM_WIFI_SAE_PASSWORD_MAX_LEN + 2u,
+               "brcmf_wsec_pmk_le is key_len + flags + key[256] + opt_len");
+
+/*
+ * The "cur_etheraddr" iovar as a raw 6-byte blob write: the NUL-terminated
+ * iovar name followed by the 6 MAC octets, sent with APPLE_BCM_WIFI_C_SET_VAR.
+ * A MAC is a byte blob, NOT a 32-bit scalar -- IovarBuildLe32 would byte-swap
+ * and truncate it -- so this is a distinct generic-byte-payload builder. It
+ * mirrors the read path in AppleBcmWifiEvtCreateAdapter (which GETs the same
+ * iovar into 6 bytes); the readback after this SET compares byte-for-byte.
+ */
+void
+BuildSetMacAddressOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t mac[6])
 {
-    if (PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
+    static const char kCurEtherAddr[] = "cur_etheraddr";
+    size_t name_len = sizeof(kCurEtherAddr); /* includes NUL */
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    memcpy(Op->payload, kCurEtherAddr, name_len);
+    memcpy(Op->payload + name_len, mac, 6);
+    Op->payload_length = (uint16_t)(name_len + 6);
+}
+
+static int
+BuildSetPmkOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Key,
+              size_t KeyLength, uint16_t Flags)
+{
+    if (KeyLength > APPLE_BCM_WIFI_SAE_PASSWORD_MAX_LEN)
         return 0;
-    memset(Op->payload, 0, 132);
-    AppleBcmWriteLe16(Op->payload + 0, (uint16_t)PskLength);
-    AppleBcmWriteLe16(Op->payload + 2, 0);
-    memcpy(Op->payload + 4, Psk, PskLength);
+    memset(Op->payload, 0, APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE);
+    AppleBcmWriteLe16(Op->payload + 0, (uint16_t)KeyLength);
+    AppleBcmWriteLe16(Op->payload + 2, Flags);
+    memcpy(Op->payload + 4, Key, KeyLength);
+    /* +260 opt_len stays 0. */
     Op->command = APPLE_BCM_WIFI_C_SET_WSEC_PMK;
-    Op->payload_length = 132;
+    Op->payload_length = APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE;
     return 1;
 }
 
-/* struct brcmf_wsec_sae_pwd_le { __le16 key_len; u8 key[128]; }, iovar
- * "sae_password". */
+/* struct brcmf_wsec_sae_pwd_le { __le16 key_len; u8 key[256]; } == 258
+ * bytes (fwil_types.h:809-812), iovar "sae_password" -- the CYW vendor
+ * delivery only (cyw/core.c:27-51). The wcc/Apple path never sends this
+ * iovar; it uses BuildSetPmkOp with BRCMF_WSEC_PASSPHRASE instead
+ * (wcc/core.c:16-21). Was 130 bytes (key[128]) until 0.73.0.0. */
+_Static_assert(APPLE_BCM_WIFI_SAE_PWD_LE_SIZE ==
+                   2u + APPLE_BCM_WIFI_SAE_PASSWORD_MAX_LEN,
+               "brcmf_wsec_sae_pwd_le is key_len + key[256]");
+
 static int
 BuildSaePasswordOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Psk,
                    size_t PskLength)
@@ -3028,62 +3277,645 @@ BuildSaePasswordOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Psk,
     static const char kName[] = "sae_password";
     size_t name_len = sizeof(kName); /* includes NUL */
 
-    if (PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
+    if (PskLength > APPLE_BCM_WIFI_SAE_PASSWORD_MAX_LEN)
         return 0;
     memcpy(Op->payload, kName, name_len);
-    memset(Op->payload + name_len, 0, 130);
+    memset(Op->payload + name_len, 0, APPLE_BCM_WIFI_SAE_PWD_LE_SIZE);
     AppleBcmWriteLe16(Op->payload + name_len, (uint16_t)PskLength);
     memcpy(Op->payload + name_len + 2, Psk, PskLength);
     Op->command = APPLE_BCM_WIFI_C_SET_VAR;
-    Op->payload_length = (uint16_t)(name_len + 130);
+    Op->payload_length = (uint16_t)(name_len + APPLE_BCM_WIFI_SAE_PWD_LE_SIZE);
     return 1;
 }
 
-/* struct brcmf_ext_join_params_le { brcmf_ssid_le ssid_le;
- * brcmf_join_scan_params_le scan_le; brcmf_assoc_params_le assoc_le; },
- * iovar "join" (bsscfgidx 0 -> plain iovar, per fwil.c
- * brcmf_create_bsscfg's bsscfgidx==0 fast path). */
+/*
+ * The "wpaie" iovar: the association security IE (RSNE or WPA vendor IE),
+ * verbatim including its 2-byte TLV header, exactly as
+ * brcmf_cfg80211_connect() forwards it (cfg80211.c:2199-2217). A NULL/zero
+ * IE is the CLEAR form -- brcmfmac issues that both for an IE-less connect
+ * and to scrub the user-space RSNE before an SAE-offload join
+ * (cfg80211.c:2302). Clearing matters here for the same reason sup_wpa=0
+ * does: the firmware session outlives one association, and a stale RSNE
+ * from a previous connect would be replayed into the next assoc request.
+ */
+static int
+BuildWpaIeOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Ie,
+             size_t IeLength)
+{
+    static const char kName[] = "wpaie";
+    size_t name_len = sizeof(kName); /* includes NUL */
+
+    /* A TLV cannot exceed 2 + 255, and anything larger would not be the
+     * verbatim element the AP will compare against. */
+    if (IeLength > 257u)
+        return 0;
+    if (Ie == NULL && IeLength != 0u)
+        return 0;
+    memcpy(Op->payload, kName, name_len);
+    if (IeLength != 0u)
+        memcpy(Op->payload + name_len, Ie, IeLength);
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length = (uint16_t)(name_len + IeLength);
+    return 1;
+}
+
+/*
+ * Derives the "mfp" value from an RSNE, mirroring brcmf_set_key_mgmt()'s
+ * quick parse (cfg80211.c:1965-1992): skip version + group cipher, skip the
+ * counted pairwise and AKM suite lists, then read the RSN capabilities and
+ * map MFPR (bit 6) -> REQUIRED, MFPC (bit 7) -> CAPABLE, neither -> NONE.
+ *
+ * Ie points at the TLV START (id, len, body), IeLength covers it all.
+ * Returns -1 when the element is not an RSNE or ends before the RSN
+ * capabilities -- the reference's every goto skip_mfp_config, i.e. "emit no
+ * mfp op", NOT an error.
+ */
+static int
+DeriveMfpFromRsnIe(const uint8_t *Ie, size_t IeLength)
+{
+    size_t offset;
+    uint16_t count;
+    uint16_t rsn_cap;
+
+    if (Ie == NULL || IeLength < 2u)
+        return -1;
+    if (Ie[0] != 48u /* WLAN_EID_RSN */)
+        return -1;
+    if ((size_t)Ie[1] + 2u > IeLength)
+        return -1;
+    IeLength = (size_t)Ie[1] + 2u; /* trust the element's own length */
+
+    /* TLV_HDR_LEN + WPA_IE_VERSION_LEN + WPA_IE_MIN_OUI_LEN
+     * (cfg80211.c:1973): header, version, group cipher suite. */
+    offset = 2u + 2u + 4u;
+
+    /* Pairwise cipher suite count + suites (cfg80211.c:1974-1978). */
+    if (offset + 2u > IeLength)
+        return -1;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 4u)
+        return -1;
+    offset += (size_t)count * 4u;
+
+    /* AKM suite count + suites (cfg80211.c:1979-1983). */
+    if (offset + 2u > IeLength)
+        return -1;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 4u)
+        return -1;
+    offset += (size_t)count * 4u;
+
+    /* RSN capabilities (cfg80211.c:1984-1992). */
+    if (offset + 2u > IeLength)
+        return -1;
+    rsn_cap = (uint16_t)((uint16_t)Ie[offset] |
+                         (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    if ((rsn_cap & 0x0040u) != 0u) /* RSN_CAP_MFPR_MASK, BIT(6) */
+        return (int)APPLE_BCM_WIFI_MFP_REQUIRED;
+    if ((rsn_cap & 0x0080u) != 0u) /* RSN_CAP_MFPC_MASK, BIT(7) */
+        return (int)APPLE_BCM_WIFI_MFP_CAPABLE;
+    return (int)APPLE_BCM_WIFI_MFP_NONE;
+}
+
+int
+AppleBcmWifiDeriveMfpFromIe(const uint8_t *Ie, size_t IeLength)
+{
+    return DeriveMfpFromRsnIe(Ie, IeLength);
+}
+
+/*
+ * Extracts the RSNE's group management cipher suite -- the 4-byte selector
+ * after the (optional) PMKID list, e.g. 00-0F-AC:6 for BIP-CMAC-128 --
+ * exactly the walk brcmf_set_key_mgmt() performs once mfp is known
+ * (cfg80211.c:2011-2022): skip RSN_CAP_LEN, read the PMKID count, skip
+ * count * 16, and take the next 4 bytes IF they carry the 802.11 RSN OUI
+ * (00-0F-AC). The reference then hands those verbatim bytes to firmware as
+ * the "bip" iovar (brcmf_fil_bsscfg_data_set(ifp, "bip", group_mgmt_cs, 4)),
+ * which is how the chip learns WHICH BIP flavor protects broadcast
+ * management frames. Returns 1 and fills OutSuite, or 0 when the element
+ * ends first or the OUI is foreign (both of which the reference treats as
+ * "no bip write", not an error).
+ */
+static int
+DeriveBipSuiteFromRsnIe(const uint8_t *Ie, size_t IeLength,
+                        uint8_t OutSuite[4])
+{
+    size_t offset;
+    uint16_t count;
+
+    if (Ie == NULL || IeLength < 2u || Ie[0] != 48u /* WLAN_EID_RSN */)
+        return 0;
+    if ((size_t)Ie[1] + 2u > IeLength)
+        return 0;
+    IeLength = (size_t)Ie[1] + 2u;
+
+    /* Header + version + group cipher, then the two counted suite lists --
+     * the same offsets DeriveMfpFromRsnIe() above just validated. */
+    offset = 2u + 2u + 4u;
+    if (offset + 2u > IeLength)
+        return 0;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 4u)
+        return 0;
+    offset += (size_t)count * 4u;
+    if (offset + 2u > IeLength)
+        return 0;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 4u)
+        return 0;
+    offset += (size_t)count * 4u;
+
+    /* RSN capabilities (RSN_CAP_LEN, cfg80211.c:2011). */
+    if (offset + 2u > IeLength)
+        return 0;
+    offset += 2u;
+
+    /* PMKID count + PMKIDs (RSN_PMKID_COUNT_LEN + count * WLAN_PMKID_LEN,
+     * cfg80211.c:2012-2014). */
+    if (IeLength - offset < 2u)
+        return 0;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 16u)
+        return 0;
+    offset += (size_t)count * 16u;
+
+    /* Group management cipher suite (WPA_IE_MIN_OUI_LEN,
+     * cfg80211.c:2015-2021): 00-0F-AC (RSN_OUI) or nothing. */
+    if (IeLength - offset < 4u)
+        return 0;
+    if (Ie[offset] != 0x00u || Ie[offset + 1u] != 0x0fu ||
+        Ie[offset + 2u] != 0xacu)
+        return 0;
+    memcpy(OutSuite, Ie + offset, 4u);
+    return 1;
+}
+
+/*
+ * The join scan+assoc halves shared by the ext-join iovar and the SET_SSID
+ * fallback. Every offset is against fwil_types.h:
+ *
+ *     ssid_le  (fwil_types.h:393-397):  __le32 SSID_len; u8 SSID[32]  -> 36
+ *     scan_le  (fwil_types.h:688-703):  u8 scan_type; u8 PAD[3];
+ *              __le32 nprobes/active_time/passive_time/home_time      -> 20
+ *     assoc_le    (fwil_types.h:590-605): u8 bssid[6]; __le16 bssid_cnt;
+ *              __le32 chanspec_num; __le16 chanspec_list[]         -> 12+2n
+ *     assoc_v1_le (fwil_types.h:607-624): __le16 version; __le16 flags;
+ *              then the assoc_le fields                            -> 16+2n
+ *
+ * (The 0.32.0.0 correction -- the 3-byte scan PAD and the 2-byte bssid_cnt
+ * that were once omitted, shifting every later field -- is preserved
+ * verbatim in these writers and pinned by TestExtendedJoinLayout().)
+ */
+
+static size_t
+JoinWriteSsidLe(uint8_t *Body, const uint8_t *Ssid, size_t SsidLength)
+{
+    AppleBcmWriteLe32(Body, (uint32_t)SsidLength);
+    memcpy(Body + 4, Ssid, SsidLength);
+    return 36u;
+}
+
+static size_t
+JoinWriteScanLe(uint8_t *Body)
+{
+    /* brcmf_joinscan_set_common_v0v1_params() with no channel hint
+     * (join_param.c:118-135): scan_type 0, every time and probe count -1.
+     * The same scan_le shape serves v0 and v1 ext-join alike. */
+    Body[0] = 0;                                 /* scan_type */
+    /* Body[1..3]: PAD[3], already zero.                      */
+    AppleBcmWriteLe32(Body + 4, 0xffffffffu);    /* nprobes      */
+    AppleBcmWriteLe32(Body + 8, 0xffffffffu);    /* active_time  */
+    AppleBcmWriteLe32(Body + 12, 0xffffffffu);   /* passive_time */
+    AppleBcmWriteLe32(Body + 16, 0xffffffffu);   /* home_time    */
+    return 20u;
+}
+
+static void
+JoinWriteBssid(uint8_t *Out, const uint8_t Bssid[6], int HaveBssid)
+{
+    if (HaveBssid)
+        memcpy(Out, Bssid, 6);
+    else
+        /* brcmf_joinscan_set_bssid() (join_param.c:34-41) uses the BROADCAST
+         * address for "any BSS", not zeros. A zero BSSID is a real address as
+         * far as the matcher is concerned. */
+        memset(Out, 0xff, 6);
+}
+
+/*
+ * The extended join, iovar "join" (bsscfgidx 0 -> plain iovar, fwil.c:259),
+ * in the NEGOTIATED version (audit W4-1):
+ *
+ *   v0: brcmf_ext_join_params_le (fwil_types.h:721-726)
+ *       ssid_le @0, scan_le @36, assoc_le @56; 70 bytes with the one
+ *       zeroed chanspec_list slot this driver has always emitted.
+ *   v1: brcmf_ext_join_params_v1_le (fwil_types.h:728-735)
+ *       __le16 version = 1 @0, u16 pad @2, ssid_le @4, scan_le @40,
+ *       assoc_v1_le @60 with its OWN version = 1 and flags = 0 -- both
+ *       version fields are written, exactly as
+ *       brcmf_get_struct_for_connect_v1() does (join_param.c:186-218);
+ *       78 bytes with the trailing slot.
+ *
+ * Which one the firmware wants is decided by the "join_ver" iovar (its
+ * major, directly) or failing that "wlc_ver" (major >= 17 and the
+ * enumerated 14.2/14.4/16.1+ branches are v1), feature.c:363-392. Sending
+ * v0 to a v1 firmware is version-rejected -- which is why the caller must
+ * negotiate rather than assume, and why the SET_SSID fallback below exists.
+ */
 static int
 BuildJoinOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Ssid,
-           size_t SsidLength, const uint8_t Bssid[6], int HaveBssid)
+            size_t SsidLength, const uint8_t Bssid[6], int HaveBssid,
+            uint8_t JoinVersion)
 {
     static const char kName[] = "join";
     size_t name_len = sizeof(kName);
-    uint8_t body[65];
+    uint8_t body[APPLE_BCM_WIFI_EXT_JOIN_V1_BODY_BYTES];
+    size_t body_len;
     size_t offset = 0;
 
     if (SsidLength > APPLE_BCM_WIFI_SSID_MAX_LEN)
         return 0;
     memset(body, 0, sizeof(body));
-    AppleBcmWriteLe32(body + offset, (uint32_t)SsidLength);
-    offset += 4;
-    memcpy(body + offset, Ssid, SsidLength);
-    offset += APPLE_BCM_WIFI_SSID_MAX_LEN;
-    body[offset] = 0; /* scan_type: 0 = default */
-    offset += 1;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* nprobes: -1 default */
-    offset += 4;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* active_time: -1 default */
-    offset += 4;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* passive_time: -1 default */
-    offset += 4;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* home_time: -1 default */
-    offset += 4;
-    if (HaveBssid)
-        memcpy(body + offset, Bssid, 6);
-    else
-        memset(body + offset, 0xff, 6); /* wildcard: let firmware select */
+
+    if (JoinVersion == 0u) {
+        body_len = APPLE_BCM_WIFI_EXT_JOIN_V0_BODY_BYTES;
+    } else if (JoinVersion == 1u) {
+        body_len = APPLE_BCM_WIFI_EXT_JOIN_V1_BODY_BYTES;
+        AppleBcmWriteLe16(body + 0, 1u); /* version */
+        /* +2 u16 pad stays 0 */
+        offset = 4u;
+    } else {
+        /* An unnegotiated or future version is refused, not guessed at. */
+        return 0;
+    }
+
+    offset += JoinWriteSsidLe(body + offset, Ssid, SsidLength);
+    offset += JoinWriteScanLe(body + offset);
+
+    if (JoinVersion == 1u) {
+        AppleBcmWriteLe16(body + offset, 1u); /* assoc version */
+        offset += 2;
+        AppleBcmWriteLe16(body + offset, 0u); /* assoc flags */
+        offset += 2;
+    }
+    JoinWriteBssid(body + offset, Bssid, HaveBssid);
     offset += 6;
+    AppleBcmWriteLe16(body + offset, 0); /* bssid_cnt: 0 = single bssid */
+    offset += 2;
     AppleBcmWriteLe32(body + offset, 0); /* chanspec_num: 0 = all channels */
     offset += 4;
-    AppleBcmWriteLe16(body + offset, 0); /* chanspec_list[0] padding */
+    AppleBcmWriteLe16(body + offset, 0); /* chanspec_list[0], unused */
     offset += 2;
+
+    if (offset != body_len)
+        return 0;
 
     Op->command = APPLE_BCM_WIFI_C_SET_VAR;
     memcpy(Op->payload, kName, name_len);
-    memcpy(Op->payload + name_len, body, sizeof(body));
-    Op->payload_length = (uint16_t)(name_len + sizeof(body));
+    memcpy(Op->payload + name_len, body, body_len);
+    Op->payload_length = (uint16_t)(name_len + body_len);
     return 1;
+}
+
+/* Layout arithmetic pinned so an edit to either constant fails the build:
+ * v0 = 36 + 20 + 12 + one 2-byte chanspec slot; v1 adds the 4-byte
+ * version+pad prologue and the 4-byte assoc version+flags. */
+_Static_assert(APPLE_BCM_WIFI_EXT_JOIN_V0_BODY_BYTES ==
+                   36u + 20u + 12u + 2u,
+               "ext join v0 body arithmetic changed");
+_Static_assert(APPLE_BCM_WIFI_EXT_JOIN_V1_BODY_BYTES ==
+                   4u + 36u + 20u + 16u + 2u,
+               "ext join v1 body arithmetic changed");
+_Static_assert(APPLE_BCM_WIFI_JOIN_FALLBACK_V0_BYTES == 36u + 12u,
+               "join fallback v0 arithmetic changed");
+_Static_assert(APPLE_BCM_WIFI_JOIN_FALLBACK_V1_BYTES == 36u + 16u,
+               "join fallback v1 arithmetic changed");
+
+int
+AppleBcmWifiBuildJoinFallbackOp(const uint8_t *Ssid, size_t SsidLength,
+                                const uint8_t Bssid[6], int HaveBssid,
+                                uint8_t JoinVersion,
+                                struct apple_bcm_wifi_iovar_op *Op)
+{
+    /*
+     * brcmf_join_params{_v1} (fwil_types.h:673-682): the ext-join minus its
+     * scan_le, sent as the direct BRCMF_C_SET_SSID command when the "join"
+     * iovar is rejected (cfg80211.c:2341-2356). With chanspec_num == 0
+     * there is no trailing chanspec slot -- matching the reference's
+     * struct_size(join_params, params_le.chanspec_list, chanspec_num)
+     * arithmetic (join_param.c:224-232), NOT the ext-join's always-one-slot
+     * convention.
+     *
+     * (join_param.c's v1 extractor memcpy()s only the v0-sized 12-byte
+     * assoc prefix into the v1 output struct, leaving the v1 struct's OWN
+     * chanspec_num zero -- a reference quirk that is byte-identical to
+     * writing the fields properly when chanspec_num is 0, which is the only
+     * case this builder emits.)
+     */
+    uint8_t body[APPLE_BCM_WIFI_JOIN_FALLBACK_V1_BYTES];
+    size_t body_len;
+    size_t offset;
+
+    if (Op == NULL || Ssid == NULL || SsidLength == 0 ||
+        SsidLength > APPLE_BCM_WIFI_SSID_MAX_LEN)
+        return 0;
+    memset(body, 0, sizeof(body));
+
+    offset = JoinWriteSsidLe(body, Ssid, SsidLength);
+    if (JoinVersion == 0u) {
+        body_len = APPLE_BCM_WIFI_JOIN_FALLBACK_V0_BYTES;
+    } else if (JoinVersion == 1u) {
+        body_len = APPLE_BCM_WIFI_JOIN_FALLBACK_V1_BYTES;
+        AppleBcmWriteLe16(body + offset, 1u); /* assoc version */
+        offset += 2;
+        AppleBcmWriteLe16(body + offset, 0u); /* assoc flags */
+        offset += 2;
+    } else {
+        return 0;
+    }
+    JoinWriteBssid(body + offset, Bssid, HaveBssid);
+    offset += 6;
+    /* bssid_cnt and chanspec_num stay 0: single BSSID, all channels. */
+    offset += 2u + 4u;
+    if (offset != body_len)
+        return 0;
+
+    Op->command = APPLE_BCM_WIFI_C_SET_SSID;
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, body, body_len);
+    Op->payload_length = (uint16_t)body_len;
+    return 1;
+}
+
+size_t
+AppleBcmWifiBuildConnectSequenceEx(
+    const uint8_t *Ssid, size_t SsidLength, const uint8_t Bssid[6],
+    int HaveBssid, enum apple_bcm_wifi_security Security,
+    const uint8_t *Psk, size_t PskLength,
+    const struct apple_bcm_wifi_connect_options *Options,
+    struct apple_bcm_wifi_iovar_op *Ops, size_t MaxOps)
+{
+    static const struct apple_bcm_wifi_connect_options kDefaults = {
+        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u,
+    };
+    size_t n = 0;
+    uint32_t wsec;
+    uint32_t wpa_auth;
+    uint32_t auth;
+
+    if (Options == NULL)
+        Options = &kDefaults;
+
+    if (Ssid == NULL || SsidLength == 0 ||
+        SsidLength > APPLE_BCM_WIFI_SSID_MAX_LEN || Ops == NULL || MaxOps < 8)
+        return 0;
+    if (Options->join_version > 1u)
+        return 0;
+    if (Options->vendor != (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC &&
+        Options->vendor != (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_CYW)
+        return 0;
+    if (Options->ie == NULL && Options->ie_length != 0u)
+        return 0;
+
+    switch (Security) {
+    case APPLE_BCM_WIFI_SECURITY_OPEN:
+        wsec = 0;
+        wpa_auth = APPLE_BCM_WIFI_WPA_AUTH_DISABLED;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_PSK:
+        if (Psk == NULL || PskLength == 0 ||
+            PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA3_SAE:
+        if (Psk == NULL || PskLength == 0 ||
+            PskLength > APPLE_BCM_WIFI_SAE_PASSWORD_MAX_LEN)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK;
+        /* "auth" = 3 for SAE (brcmf_set_auth_type, cfg80211.c:1641-1644;
+         * audit W4-2). 0 here left firmware doing open-system 802.11 auth,
+         * and an SAE AP refuses that before the commit exchange starts. */
+        auth = APPLE_BCM_WIFI_AUTH_SAE;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST:
+        /*
+         * The host supplicant owns the passphrase. Being GIVEN one here is a
+         * caller bug, not something to quietly ignore: it would mean the WDI
+         * layer had extracted key material from a connect request that
+         * structurally cannot carry any.
+         */
+        if (Psk != NULL || PskLength != 0)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    default:
+        return 0;
+    }
+
+    /*
+     * "wpaie" first, exactly where brcmf_cfg80211_connect() issues it
+     * (cfg80211.c:2199-2217, before any of the mode commands): the caller's
+     * RSNE/WPA IE verbatim, or the CLEAR form when there is none -- a stale
+     * RSNE from a previous association in this firmware session would
+     * otherwise ride along into the next assoc request. The one exception
+     * is IE-less SAE, whose own branch below already ends with the clear
+     * (cfg80211.c:2302); emitting it here too would say the same thing to
+     * the firmware twice.
+     */
+    if (Options->ie_length != 0u ||
+        Security != APPLE_BCM_WIFI_SECURITY_WPA3_SAE) {
+        if (n >= MaxOps ||
+            !BuildWpaIeOp(&Ops[n], Options->ie, Options->ie_length))
+            return 0;
+        n++;
+    }
+
+    if (MaxOps - n < 4u)
+        return 0;
+    DirectCmdBuildLe32(&Ops[n], APPLE_BCM_WIFI_C_SET_INFRA, 1);
+    n++;
+    /* Open-system 802.11 authentication for everything EXCEPT SAE: WPA2
+     * authenticates via the 4-way handshake, not the legacy shared-key
+     * mechanism, but SAE is a real 802.11 authentication algorithm and
+     * firmware must be told (value 3, cfg80211.c:1641-1644). */
+    DirectCmdBuildLe32(&Ops[n], APPLE_BCM_WIFI_C_SET_AUTH, auth);
+    n++;
+    DirectCmdBuildLe32(&Ops[n], APPLE_BCM_WIFI_C_SET_WSEC, wsec);
+    n++;
+
+    /*
+     * "mfp", derived from the RSNE's RSN-capability bits exactly as
+     * brcmf_set_key_mgmt() derives it (cfg80211.c:1965-2010; audit W4-5) --
+     * and in the same position: after wsec, BEFORE the final wpa_auth
+     * write. Only an RSNE can carry the bits; a WPA1 vendor IE or a
+     * too-short RSNE yields no op, which is the reference's own
+     * skip_mfp_config. Without this an MFP-REQUIRED AP (every WPA3-only
+     * network) rejects the association with reason ROBUST_MGMT_POLICY.
+     *
+     * The OS override (0.99.0.0): a nonzero mfp_hint means the host stack
+     * asked for 802.11w on this connection out-of-band
+     * (WDI_CONNECTION_SETTINGS.MFPEnabled), so the value is raised to at
+     * least CAPABLE -- and the op is emitted even when the IE walk alone
+     * would have been silent. REQUIRED is never lowered.
+     *
+     * "bip" follows mfp when mfp is on and the RSNE names a 00-0F-AC group
+     * management cipher suite, byte-for-byte the reference's
+     * brcmf_fil_bsscfg_data_set(ifp, "bip", group_mgmt_cs, 4)
+     * (cfg80211.c:2011-2022): 802.11w protects broadcast deauth/disassoc
+     * with an IGTK, and without this write the chip does not know which
+     * BIP flavor (CMAC-128 for suite 6) the IGTK delivered later through
+     * wsec_key index 4/5 belongs to.
+     */
+    {
+        int mfp = -1;
+
+        if (Options->ie_length != 0u)
+            mfp = DeriveMfpFromRsnIe(Options->ie, Options->ie_length);
+        if (Options->mfp_hint != 0u &&
+            mfp < (int)APPLE_BCM_WIFI_MFP_CAPABLE)
+            mfp = (int)APPLE_BCM_WIFI_MFP_CAPABLE;
+
+        if (mfp >= 0) {
+            if (n >= MaxOps)
+                return 0;
+            IovarBuildLe32(&Ops[n], "mfp", (uint32_t)mfp);
+            n++;
+        }
+        if (mfp > (int)APPLE_BCM_WIFI_MFP_NONE && Options->ie_length != 0u) {
+            uint8_t suite[4];
+
+            if (DeriveBipSuiteFromRsnIe(Options->ie, Options->ie_length,
+                                        suite)) {
+                static const char kBipName[] = "bip";
+
+                if (n >= MaxOps)
+                    return 0;
+                memcpy(Ops[n].payload, kBipName, sizeof(kBipName));
+                memcpy(Ops[n].payload + sizeof(kBipName), suite,
+                       sizeof(suite));
+                Ops[n].command = APPLE_BCM_WIFI_C_SET_VAR;
+                Ops[n].payload_length =
+                    (uint16_t)(sizeof(kBipName) + sizeof(suite));
+                n++;
+            }
+        }
+    }
+
+    if (n >= MaxOps)
+        return 0;
+    IovarBuildLe32(&Ops[n], "wpa_auth", wpa_auth);
+    n++;
+
+    if (Security == APPLE_BCM_WIFI_SECURITY_WPA2_PSK) {
+        if (MaxOps - n < 2u)
+            return 0;
+        IovarBuildLe32(&Ops[n], "sup_wpa", 1);
+        n++;
+        /* flags 0: raw PMK material for the firmware supplicant
+         * (brcmf_set_pmk, cfg80211.c:1387-1390). */
+        if (!BuildSetPmkOp(&Ops[n], Psk, PskLength, 0))
+            return 0;
+        n++;
+    } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+        /*
+         * sup_wpa = 0, and this IS brcmfmac's own behaviour rather than a
+         * divergence.
+         *
+         * CORRECTED 2026-08-05, from the reference source rather than from
+         * memory: cfg80211.c:2270-2293 writes this iovar in BOTH directions.
+         * The `if (profile->use_fwsup != BRCMF_PROFILE_FWSUP_NONE)` arm writes
+         * 1; the else arm at cfg80211.c:2293 writes 0. brcmf_set_key_mgmt()
+         * resets use_fwsup to BRCMF_PROFILE_FWSUP_NONE unconditionally at
+         * cfg80211.c:1827, and for plain WPA2-PSK with no PSK handed down by
+         * the host it stays NONE -- so upstream running a host supplicant
+         * takes the else arm and writes exactly this.
+         *
+         * An earlier revision of this comment claimed brcmfmac "never writes
+         * 0" and justified the write as defensive. That was wrong and is
+         * corrected in place rather than deleted, because the reason it
+         * mattered still holds independently: the firmware session outlives a
+         * single association here (a device restart re-runs this path against
+         * a chip still running the image a previous instance downloaded), so
+         * a leftover sup_wpa=1 would leave firmware waiting for a PMK the
+         * host supplicant never sends. That presents as an association which
+         * completes and then passes no traffic.
+         *
+         * No PMK and no BRCMF_C_SET_WSEC_PMK: with a host supplicant that
+         * command is never issued at all, so the passphrase never reaches the
+         * chip. Windows derives the PTK/GTK and pushes them down through
+         * WDI_SET_ADD_CIPHER_KEYS -> AppleBcmWifiBuildAddCipherKeyOp().
+         */
+        if (n >= MaxOps)
+            return 0;
+        IovarBuildLe32(&Ops[n], "sup_wpa", 0);
+        n++;
+    } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA3_SAE) {
+        /*
+         * SAE OFFLOAD, THE WCC WAY (corrected 0.73.0.0, audit W4-2).
+         *
+         * Three commands, in brcmf_cfg80211_connect()'s order for the
+         * FWSUP_SAE profile:
+         *
+         *   sup_wpa = 1     the firmware supplicant runs the SAE exchange
+         *                   (cfg80211.c:2284-2289 -- FWSUP_SAE is not
+         *                   FWSUP_NONE, so the enable arm is taken);
+         *   "wpaie" clear   "clean up user-space RSNE" (cfg80211.c:2302):
+         *                   firmware builds its own RSNE for an offloaded
+         *                   SAE association;
+         *   the password    by VENDOR dispatch (cfg80211.c:2308,
+         *                   brcmf_fwvid_set_sae_password):
+         *                     WCC -> BRCMF_C_SET_WSEC_PMK, 262-byte
+         *                            brcmf_wsec_pmk_le, flags =
+         *                            BRCMF_WSEC_PASSPHRASE (wcc/core.c);
+         *                     CYW -> the "sae_password" iovar
+         *                            (cyw/core.c).
+         *
+         * The pre-0.73 shape -- "sae_password" alone, no sup_wpa, no auth=3
+         * -- was the cyw delivery pointed at Apple firmware: the iovar does
+         * not exist there, so the password never arrived at all.
+         */
+        if (MaxOps - n < 3u)
+            return 0;
+        IovarBuildLe32(&Ops[n], "sup_wpa", 1);
+        n++;
+        if (!BuildWpaIeOp(&Ops[n], NULL, 0))
+            return 0;
+        n++;
+        if (Options->vendor == (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_CYW) {
+            if (!BuildSaePasswordOp(&Ops[n], Psk, PskLength))
+                return 0;
+        } else {
+            if (!BuildSetPmkOp(&Ops[n], Psk, PskLength,
+                               APPLE_BCM_WIFI_WSEC_PASSPHRASE))
+                return 0;
+        }
+        n++;
+    }
+
+    if (n >= MaxOps ||
+        !BuildJoinOp(&Ops[n], Ssid, SsidLength, Bssid, HaveBssid,
+                     Options->join_version))
+        return 0;
+    n++;
+
+    return n;
 }
 
 size_t
@@ -3094,73 +3926,34 @@ AppleBcmWifiBuildConnectSequence(const uint8_t *Ssid, size_t SsidLength,
                                  struct apple_bcm_wifi_iovar_op *Ops,
                                  size_t MaxOps)
 {
-    size_t n = 0;
-    uint32_t wsec;
-    uint32_t wpa_auth;
+    /* NULL options = join v0, vendor WCC, no RSNE -- see the WIRING FLAG in
+     * AppleBcmWifiCore.h. */
+    return AppleBcmWifiBuildConnectSequenceEx(Ssid, SsidLength, Bssid,
+                                              HaveBssid, Security, Psk,
+                                              PskLength, NULL, Ops, MaxOps);
+}
 
-    if (Ssid == NULL || SsidLength == 0 ||
-        SsidLength > APPLE_BCM_WIFI_SSID_MAX_LEN || Ops == NULL || MaxOps < 8)
-        return 0;
-
-    switch (Security) {
-    case APPLE_BCM_WIFI_SECURITY_OPEN:
-        wsec = 0;
-        wpa_auth = APPLE_BCM_WIFI_WPA_AUTH_DISABLED;
-        break;
-    case APPLE_BCM_WIFI_SECURITY_WPA2_PSK:
-        if (Psk == NULL || PskLength == 0 ||
-            PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
-            return 0;
-        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
-        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
-        break;
-    case APPLE_BCM_WIFI_SECURITY_WPA3_SAE:
-        if (Psk == NULL || PskLength == 0 ||
-            PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
-            return 0;
-        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
-        wpa_auth = APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK;
-        break;
-    default:
-        return 0;
-    }
-
-    DirectCmdBuildLe32(&Ops[n], APPLE_BCM_WIFI_C_SET_INFRA, 1);
-    n++;
-    /* Always open-system 802.11 authentication: WPA2/WPA3 authenticate via
-     * the 4-way handshake / SAE exchange, not the legacy shared-key
-     * mechanism. */
-    DirectCmdBuildLe32(&Ops[n], APPLE_BCM_WIFI_C_SET_AUTH, 0);
-    n++;
-    DirectCmdBuildLe32(&Ops[n], APPLE_BCM_WIFI_C_SET_WSEC, wsec);
-    n++;
-    IovarBuildLe32(&Ops[n], "wpa_auth", wpa_auth);
-    n++;
-
-    if (Security == APPLE_BCM_WIFI_SECURITY_WPA2_PSK) {
-        IovarBuildLe32(&Ops[n], "sup_wpa", 1);
-        n++;
-        if (!BuildSetPmkOp(&Ops[n], Psk, PskLength))
-            return 0;
-        n++;
-    } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA3_SAE) {
-        if (!BuildSaePasswordOp(&Ops[n], Psk, PskLength))
-            return 0;
-        n++;
-    }
-
-    if (!BuildJoinOp(&Ops[n], Ssid, SsidLength, Bssid, HaveBssid))
-        return 0;
-    n++;
-
-    return n;
+void
+AppleBcmWifiBuildDisconnectOpEx(struct apple_bcm_wifi_iovar_op *Op,
+                                const uint8_t Bssid[6], uint16_t ReasonCode)
+{
+    /* struct brcmf_scb_val_le { __le32 val; u8 ea[6]; } plus the 2-byte
+     * tail pad its 4-byte alignment demands -- brcmf_cfg80211_disconnect()
+     * sends sizeof(scbval) == 12 (cfg80211.c:2386-2390). Restored 0.73.0.0
+     * (audit W4-6). */
+    memset(Op->payload, 0, APPLE_BCM_WIFI_SCB_VAL_LE_SIZE);
+    AppleBcmWriteLe32(Op->payload + 0, (uint32_t)ReasonCode);
+    if (Bssid != NULL)
+        memcpy(Op->payload + 4, Bssid, 6);
+    Op->command = APPLE_BCM_WIFI_C_DISASSOC;
+    Op->payload_length = APPLE_BCM_WIFI_SCB_VAL_LE_SIZE;
 }
 
 void
 AppleBcmWifiBuildDisconnectOp(struct apple_bcm_wifi_iovar_op *Op)
 {
-    Op->command = APPLE_BCM_WIFI_C_DISASSOC;
-    Op->payload_length = 0;
+    AppleBcmWifiBuildDisconnectOpEx(Op, NULL,
+                                    APPLE_BCM_WIFI_REASON_DEAUTH_LEAVING);
 }
 
 /* ==========================================================================
@@ -3172,6 +3965,14 @@ AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
                        struct apple_bcm_wifi_event *Out)
 {
     if (Buffer == NULL || Out == NULL || Length < 72)
+        return 0;
+    /* EtherType 0x886C (ETH_P_LINK_CTL) at eth.h_proto, bytes 12..13,
+     * big-endian like every Ethernet type field. The reference refuses any
+     * frame without it BEFORE looking at the OUI (brcmf_fweh_process_skb,
+     * fweh.h:373-375) -- an ordinary data frame that strays into the event
+     * path must not be parsed as an event just because bytes 19..21 of its
+     * payload happen to spell an OUI. Added 0.73.0.0 (audit W4-6). */
+    if (AppleBcmReadBe16(Buffer + 12) != APPLE_BCM_WIFI_ETHER_TYPE_BRCM)
         return 0;
     /* Broadcom OUI 00:10:18 at brcm_ethhdr.oui (offset 19..21). */
     if (Buffer[19] != 0x00u || Buffer[20] != 0x10u || Buffer[21] != 0x18u)
@@ -3196,5 +3997,380 @@ AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
     /* Only publish the payload pointer once data_length has been proven to fit
      * inside Buffer, so a consumer can trust the pair without re-checking. */
     Out->data = (Out->data_length != 0) ? (Buffer + 72) : NULL;
+    return 1;
+}
+
+/* ==========================================================================
+ * Completion-ring drain arbitration (see AppleBcmWifiCore.h for why this
+ * replaced the InterruptSeen gate)
+ * ========================================================================== */
+
+int
+AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost, int TokenTaken)
+{
+    if (!RingsLive || !FirmwareMayPost)
+        return 0;
+    return TokenTaken ? 1 : 0;
+}
+
+int
+AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
+                                    uint32_t RequiredLength,
+                                    uint32_t CommandStatus,
+                                    int ApertureAnswered)
+{
+    if (!Bar0Mapped)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED;
+    if (Bar0Length < RequiredLength)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_TOO_SHORT;
+    if (CommandStatus == 0xffffffffu)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_CONFIG_ALL_ONES;
+    /* PCI COMMAND bit 1 == Memory Space Enable. */
+    if ((CommandStatus & 0x2u) == 0u)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_MEMORY_DECODE_OFF;
+    if (!ApertureAnswered)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_APERTURE_SILENT;
+    return APPLE_BCM_WIFI_SIZING_QUIRK_OK;
+}
+
+/* ==========================================================================
+ * Cipher key programming (see AppleBcmWifiCore.h for the wire layout and the
+ * pairwise/group conventions this encodes)
+ * ========================================================================== */
+
+int
+AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
+                                size_t KeyLength, uint32_t Algo,
+                                enum apple_bcm_wifi_key_kind Kind,
+                                const uint8_t PeerMac[6], const uint8_t *Rsc,
+                                size_t RscLength,
+                                struct apple_bcm_wifi_iovar_op *Op)
+{
+    static const char name[] = "wsec_key";
+    const size_t name_len = sizeof(name); /* includes the NUL */
+    uint8_t *key;
+    uint32_t flags = 0;
+
+    if (Op == NULL || KeyData == NULL || KeyLength == 0 ||
+        KeyLength > APPLE_BCM_WIFI_MAX_KEY_LEN ||
+        KeyIndex >= APPLE_BCM_WIFI_MAX_DEFAULT_KEYS)
+        return 0;
+    if (Rsc != NULL && RscLength != 6u)
+        return 0;
+    switch (Algo) {
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_WEP1:
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP:
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_WEP128:
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM:
+        break;
+    default:
+        /* CRYPTO_ALGO_OFF is a deletion, not an installation, and every other
+         * value is one this driver has not proven it can drive. Refuse rather
+         * than pass an unknown algorithm through to firmware. */
+        return 0;
+    }
+
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE) {
+        int all_zero = 1;
+        size_t i;
+
+        if (PeerMac == NULL)
+            return 0;
+        for (i = 0; i < 6u; i++) {
+            if (PeerMac[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        /* An all-zero or multicast peer address on a pairwise key produces a
+         * key firmware accepts and never matches a frame against. Both are
+         * refusals, not silent corrections. */
+        if (all_zero || (PeerMac[0] & 0x01u) != 0)
+            return 0;
+    } else if (Kind != APPLE_BCM_WIFI_KEY_GROUP) {
+        return 0;
+    }
+
+    if (name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    key = Op->payload + name_len;
+
+    AppleBcmWriteLe32(key + 0, KeyIndex);
+    AppleBcmWriteLe32(key + 4, (uint32_t)KeyLength);
+    memcpy(key + 8, KeyData, KeyLength);
+    AppleBcmWriteLe32(key + 112, Algo);
+    /* cfg80211.c:2599-2600: only a NON-ext (group/default) key is primary. */
+    if (Kind == APPLE_BCM_WIFI_KEY_GROUP)
+        flags = APPLE_BCM_WIFI_PRIMARY_KEY;
+    AppleBcmWriteLe32(key + 116, flags);
+
+    if (Rsc != NULL) {
+        /* cfg80211.c:2603-2613, byte order preserved exactly. */
+        uint32_t hi = ((uint32_t)Rsc[5] << 24) | ((uint32_t)Rsc[4] << 16) |
+                      ((uint32_t)Rsc[3] << 8) | (uint32_t)Rsc[2];
+        uint16_t lo = (uint16_t)(((uint16_t)Rsc[1] << 8) | (uint16_t)Rsc[0]);
+
+        AppleBcmWriteLe32(key + 132, 1u); /* iv_initialized */
+        AppleBcmWriteLe32(key + 140, hi);
+        AppleBcmWriteLe16(key + 144, lo);
+    }
+
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+        memcpy(key + 156, PeerMac, 6u);
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE);
+    return 1;
+}
+
+/* ==========================================================================
+ * Chanspec decoding (see AppleBcmWifiCore.h: there are TWO encodings and the
+ * WL_CHANSPEC_* block in brcmu_wifi.h mixes them)
+ * ========================================================================== */
+
+int
+AppleBcmWifiDecodeChanspec(uint16_t Chanspec, uint32_t IoType,
+                           struct apple_bcm_wifi_chanspec *Out)
+{
+    if (Out == NULL)
+        return 0;
+    memset(Out, 0, sizeof(*Out));
+    Out->raw = Chanspec;
+    Out->channel = (uint8_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_CHAN_MASK);
+    if (Out->channel == 0)
+        return 0;
+    /* 0 means "BRCMF_C_GET_VERSION has never been read", which is not a
+     * default to fall back from: the two encodings disagree about the same
+     * bit patterns, so guessing would publish confidently wrong widths. */
+    if (IoType == 0)
+        return 0;
+
+    if (IoType == APPLE_BCM_WIFI_D11N_IOTYPE) {
+        switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11N_BND_MASK) {
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BND_2G:
+            Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_2GHZ;
+            break;
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BND_5G:
+            Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_5GHZ;
+            break;
+        default:
+            /* D11N has no 6 GHz and no other assigned band value. */
+            return 0;
+        }
+        switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11N_BW_MASK) {
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BW_10:
+            Out->width_mhz = 10u;
+            break;
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BW_20:
+            Out->width_mhz = 20u;
+            break;
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BW_40:
+            Out->width_mhz = 40u;
+            break;
+        default:
+            Out->width_mhz = 0u;
+            break;
+        }
+        return 1;
+    }
+
+    /* D11AC, which is brcmu_d11_attach()'s else-branch and what an 802.11ax
+     * part such as the BCM4388 is expected to report. */
+    switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11AC_BND_MASK) {
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BND_2G:
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_2GHZ;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BND_5G:
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_5GHZ;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BND_6G:
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_6GHZ;
+        break;
+    default:
+        /* 0x8000 is BND_4G, which this driver has no band for. */
+        return 0;
+    }
+    switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11AC_BW_MASK) {
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_10:
+        Out->width_mhz = 10u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_20:
+        Out->width_mhz = 20u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_40:
+        Out->width_mhz = 40u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_80:
+        Out->width_mhz = 80u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_160:
+        Out->width_mhz = 160u;
+        break;
+    default:
+        /* BW_320 (0x0000) is indistinguishable from "no bits set", and
+         * 80+80 (0x3000) is not a single contiguous width. Neither can be
+         * published. */
+        Out->width_mhz = 0u;
+        break;
+    }
+    return 1;
+}
+
+size_t
+AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
+                              uint32_t IoType,
+                              struct apple_bcm_wifi_chanspec *Out,
+                              size_t MaxOut)
+{
+    uint32_t count;
+    size_t written = 0;
+    size_t i;
+
+    if (Buffer == NULL || Out == NULL || MaxOut == 0 || Length < 4u ||
+        IoType == 0)
+        return 0;
+    count = (uint32_t)Buffer[0] | ((uint32_t)Buffer[1] << 8) |
+            ((uint32_t)Buffer[2] << 16) | ((uint32_t)Buffer[3] << 24);
+    if (count == 0)
+        return 0;
+    /* The reply must actually contain the entries it claims. A count larger
+     * than the buffer is a malformed reply, not a truncated one to salvage.
+     *
+     * FOUR bytes per entry, not two (corrected 0.74.0.0). The wire struct is
+     * brcmf_chanspec_list { __le32 count; __le32 element[]; }
+     * (fwil_types.h:933-936) and the reference reads each chanspec as the
+     * LOW 16 BITS of a 32-bit element:
+     *     ch.chspec = (u16)le32_to_cpu(list->element[i]);
+     * (brcmf_construct_chaninfo, cfg80211.c:7029). The previous le16 parse
+     * here would have decoded a REAL firmware reply as chanspecs
+     * interleaved with their own zero high halves -- every other "entry"
+     * a zero channel -- while looking like working code against the le16
+     * fixtures its tests supplied. */
+    if ((uint64_t)count * 4u > (uint64_t)(Length - 4u))
+        return 0;
+
+    for (i = 0; i < (size_t)count && written < MaxOut; i++) {
+        uint16_t raw = (uint16_t)((uint16_t)Buffer[4 + i * 4] |
+                                  ((uint16_t)Buffer[5 + i * 4] << 8));
+
+        /* Undecodable entries are skipped, not published, and do not abort
+         * the rest of the list: firmware may report a chanspec shape this
+         * driver has no name for, and dropping one entry is correct where
+         * inventing one is not. */
+        if (AppleBcmWifiDecodeChanspec(raw, IoType, &Out[written]))
+            written++;
+    }
+    return written;
+}
+
+/* ==========================================================================
+ * Firmware event mask (see AppleBcmWifiCore.h for why PSK_SUP is excluded)
+ * ========================================================================== */
+
+/* 27 == DIV_ROUND_UP(BRCMF_WCC_E_LAST, 8): the wcc (Apple) vendor branch
+ * declares 213 event codes (wcc/core.c:14) and fweh.c:358 sizes the mask
+ * from that count. */
+_Static_assert(APPLE_BCM_WIFI_EVENT_MASK_BYTES == (213u + 7u) / 8u,
+               "event mask no longer sized for the wcc event count");
+
+/*
+ * Writes the 27-byte enabled-event bit array into Mask (which must already
+ * be zero). One place, two iovar framings ("event_msgs" and
+ * "event_msgs_ext") -- the bits must never diverge between them.
+ */
+static int
+AppleBcmWifiFillEventMask(uint8_t *Mask)
+{
+    static const uint8_t enabled[] = {
+        (uint8_t)APPLE_BCM_WIFI_EVENT_SET_SSID,
+        /* DEAUTH(5), ROAM(19) and MIC_ERROR(17) joined at 0.73.0.0 (audit
+         * W4-4); all three have brcmfmac handlers on the connect path
+         * (brcmf_notify_connect_status for the first two,
+         * brcmf_notify_mic_status for the third) and firmware only emits
+         * what the mask enables. */
+        (uint8_t)APPLE_BCM_WIFI_EVENT_DEAUTH,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_DEAUTH_IND,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_DISASSOC_IND,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_LINK,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_MIC_ERROR,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_ROAM,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_IF,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_ESCAN_RESULT,
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(enabled) / sizeof(enabled[0]); i++) {
+        uint8_t code = enabled[i];
+
+        /* Every code must fit the mask, or the bit would land outside it and
+         * enable something else entirely. */
+        if ((size_t)(code / 8u) >= APPLE_BCM_WIFI_EVENT_MASK_BYTES)
+            return 0;
+        Mask[code / 8u] = (uint8_t)(Mask[code / 8u] | (1u << (code % 8u)));
+    }
+    return 1;
+}
+
+int
+AppleBcmWifiBuildEventMaskOp(struct apple_bcm_wifi_iovar_op *Op)
+{
+    static const char name[] = "event_msgs";
+    const size_t name_len = sizeof(name); /* includes the NUL */
+
+    if (Op == NULL)
+        return 0;
+    if (name_len + APPLE_BCM_WIFI_EVENT_MASK_BYTES >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    if (!AppleBcmWifiFillEventMask(Op->payload + name_len))
+        return 0;
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_EVENT_MASK_BYTES);
+    return 1;
+}
+
+int
+AppleBcmWifiBuildEventMaskExtOp(struct apple_bcm_wifi_iovar_op *Op)
+{
+    /*
+     * struct brcmf_eventmsgs_ext_le (fwil_types.h:1577-1583) as
+     * brcmf_fweh_activate_events() sends it (fweh.c:524-533): version 1,
+     * command EVENTMSGS_SET_MASK (3), len = the mask length, maxgetsize 0
+     * (it is a GET-side field; the SET path leaves the kzalloc zero), then
+     * the same 27-byte mask the plain iovar carries.
+     */
+    static const char name[] = "event_msgs_ext";
+    const size_t name_len = sizeof(name); /* includes the NUL */
+    uint8_t *body;
+
+    if (Op == NULL)
+        return 0;
+    if (name_len + 4u + APPLE_BCM_WIFI_EVENT_MASK_BYTES >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    body = Op->payload + name_len;
+    body[0] = 1u; /* EVENTMSGS_VER, fwil_types.h:1565 */
+    body[1] = 3u; /* EVENTMSGS_SET_MASK, fwil_types.h:1558-1563 */
+    body[2] = (uint8_t)APPLE_BCM_WIFI_EVENT_MASK_BYTES;
+    body[3] = 0u; /* maxgetsize */
+    if (!AppleBcmWifiFillEventMask(body + 4))
+        return 0;
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + 4u + APPLE_BCM_WIFI_EVENT_MASK_BYTES);
     return 1;
 }

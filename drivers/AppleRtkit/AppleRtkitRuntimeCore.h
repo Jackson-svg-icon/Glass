@@ -8,6 +8,16 @@
 #include <stddef.h>
 
 #define NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT 0x20u
+#define NTASI_RTKIT_ENDPOINT_BITMAP_WORDS \
+    (NTASI_RTKIT_EP_LIMIT / (8u * sizeof(uint32_t)))
+
+/*
+ * How many non-HELLO messages the boot will absorb while waiting for HELLO
+ * before it gives up with ERR_PROTOCOL. A coprocessor inherited mid-session
+ * can legitimately open with crashlog/syslog/ioreport traffic; one that talks
+ * indefinitely without ever saying HELLO is a failure, not patience.
+ */
+#define NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET 8u
 
 enum ntasi_rtkit_power_state {
     NTASI_RTKIT_POWER_OFF = 0x00,
@@ -67,7 +77,7 @@ enum ntasi_rtkit_boot_step {
 /*
  * WHICH OF THE REFERENCES' BRING-UP SHAPES ntasi_rtkit_runtime_boot() PERFORMS.
  *
- * The three differ in exactly two decisions -- whether CPU_CONTROL.RUN is
+ * The four differ in exactly two decisions -- whether CPU_CONTROL.RUN is
  * written, and whether SET_IOP_PWR_STATE(INIT) is transmitted before the
  * coprocessor has said anything -- and they are NOT interchangeable:
  *
@@ -88,12 +98,45 @@ enum ntasi_rtkit_boot_step {
  *         TOUCHED -- the coprocessor is already executing -- and
  *         SET_IOP_PWR_STATE(INIT) is what wakes it.  Writing the run bit here
  *         is at best redundant and at worst perturbs a live core.
+ *
+ *   ALREADY_RELEASED  Apple GPU's path.  Asahi starts the ASC CPU before it
+ *         constructs the GPU RTKit manager (drivers/gpu/drm/asahi/driver.rs:
+ *         167-173), then follows apple_rtkit_boot(): no second CPU_CONTROL
+ *         write and no IOP INIT before the firmware's HELLO.  The Windows GPU
+ *         driver has the same ownership boundary, so this mode makes that
+ *         sequence explicit instead of reusing m1n1's blended shape.
  */
 enum ntasi_rtkit_boot_mode {
     NTASI_RTKIT_BOOT_MODE_M1N1 = 0,
     NTASI_RTKIT_BOOT_MODE_COLD = 1,
     NTASI_RTKIT_BOOT_MODE_WAKE = 2,
+    NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED = 3,
 };
+
+/*
+ * Linux behaviours that differ from the historical (m1n1/J414s) runtime,
+ * opt-in per caller through ntasi_rtkit_runtime.compat_flags. The J813 DCP
+ * uses NTASI_RTKIT_COMPAT_LINUX_DCP_T8142, which is what Linux's DCP
+ * rtkit_ops do on t8142 (drivers/soc/apple/rtkit.c at aurora-silicon/linux
+ * e50ba38; see AppleDisplay/tests/J813-SESSION-FAILURE-MODEL.md).
+ */
+/* A buffer request that carries an IOVA (the firmware placed the buffer
+ * itself) is recorded and NOT answered, as Linux does without
+ * APPLE_RTKIT_COPROC_PLACES_BUFFERS. Applies to OSLog too. A repeated request
+ * larger than the buffer already handed over is refused without a reply. */
+#define NTASI_RTKIT_COMPAT_LINUX_BUFFERS 0x01u
+/* OSLog messages other than a buffer request are ignored and not acked
+ * (Linux on apple,t8142: no OSLOG_LOG ack, types 3..5 ignored). */
+#define NTASI_RTKIT_COMPAT_OSLOG_SILENT 0x02u
+/* Unknown crashlog/syslog/ioreport types are counted, not fatal (Linux only
+ * warns). A second crashlog buffer request is still a crash. */
+#define NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM 0x04u
+/* Start the advertised system endpoints in ascending order 1, 2, 3, 4, 8,
+ * 0xa (rtkit.c:272-315); 0xa stays optional. */
+#define NTASI_RTKIT_COMPAT_ASCENDING_STARTEP 0x08u
+#define NTASI_RTKIT_COMPAT_LINUX_DCP_T8142                                  \
+    (NTASI_RTKIT_COMPAT_LINUX_BUFFERS | NTASI_RTKIT_COMPAT_OSLOG_SILENT |   \
+     NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM | NTASI_RTKIT_COMPAT_ASCENDING_STARTEP)
 
 enum ntasi_rtkit_runtime_result {
     NTASI_RTKIT_RUNTIME_OK = 0,
@@ -174,6 +217,11 @@ struct ntasi_rtkit_runtime {
     enum ntasi_rtkit_power_state iop_power;
     enum ntasi_rtkit_power_state ap_power;
     uint32_t system_endpoints;
+    /* The complete endpoint map, including application endpoints.  Asahi
+     * rejects an app start/send unless the firmware advertised that endpoint;
+     * keeping the full bitmap prevents an unadvertised GPU endpoint from
+     * becoming an arbitrary mailbox destination. */
+    uint32_t advertised_endpoints[NTASI_RTKIT_ENDPOINT_BITMAP_WORDS];
     /*
      * Bitmap of advertised-but-optional endpoints whose start handshake
      * failed.  Non-fatal by design (see the `optional` list in
@@ -227,6 +275,10 @@ struct ntasi_rtkit_runtime {
      * boot on an unrecognised management type would let one unmodelled
      * firmware message abort a handshake that is otherwise complete.
      */
+    /* Bitmask by endpoint of buffers the coprocessor told us it ALREADY
+     * owns (a buffer request carrying a non-zero IOVA). Those are
+     * recorded and acknowledged, never allocated and never touched. */
+    uint32_t inherited_buffers;
     uint32_t unexpected_mgmt_messages;
     uint32_t last_unexpected_mgmt_type;
 
@@ -242,6 +294,14 @@ struct ntasi_rtkit_runtime {
      */
     bool cpu_start_exclusive;
     /*
+     * NTASI_RTKIT_COMPAT_* flags, set by the caller BEFORE
+     * ntasi_rtkit_runtime_boot(). Zero keeps every historical behaviour.
+     * This byte sits in the padding after cpu_start_exclusive so the struct
+     * size and every following offset are unchanged: the runtime is embedded
+     * (through AppleDisplay) in AGXW_ADAPTER, whose layout is pinned.
+     */
+    uint8_t compat_flags;
+    /*
      * enum ntasi_rtkit_boot_mode, set by the caller BEFORE
      * ntasi_rtkit_runtime_boot().  Zero (M1N1) is the historical behaviour, so
      * callers that never assign it are unaffected.
@@ -250,8 +310,10 @@ struct ntasi_rtkit_runtime {
      * SET_IOP_PWR_STATE(INIT) is speaking before the coprocessor has said
      * HELLO, which Linux never does on that path; a caller on the WAKE path
      * that writes CPU_CONTROL is touching the run bit of a live core, which
-     * Linux never does either.  Both were previously unrepresentable: one
-     * function did both things on every path.
+     * Linux never does either.  The GPU's already-released path must avoid
+     * both operations: ASC was released by its caller, and the firmware must
+     * open the conversation with HELLO.  Those distinctions were previously
+     * unrepresentable: one function did both things on every path.
      */
     uint32_t boot_mode;
     /*
@@ -339,6 +401,10 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
                                 struct ntasi_asc_message *application_message);
 
 int ntasi_rtkit_runtime_sleep(struct ntasi_rtkit_runtime *runtime);
+/* m1n1-compatible shutdown policy: consume application-endpoint messages
+ * which interleave with the AP/IOP power acknowledgements. */
+int ntasi_rtkit_runtime_sleep_drain_application(
+    struct ntasi_rtkit_runtime *runtime);
 int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime);
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime);
 

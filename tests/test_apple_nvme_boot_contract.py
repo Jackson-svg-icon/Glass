@@ -19,6 +19,20 @@ VERIFY_SCRIPT = REPO / "tools" / "internal" / "driver" / "verify-apple-nvme-pack
 OFFLINE_INSTALLER = (
     REPO / "integration" / "qemu" / "nvme" / "install-apple-nvme-offline.cmd"
 )
+INTERNAL_PREPARE = (
+    REPO
+    / "integration"
+    / "qemu"
+    / "nvme"
+    / "prepare-apple-nvme-internal-boot.cmd"
+)
+QUALIFIED_BCD = (
+    REPO
+    / "integration"
+    / "qemu"
+    / "nvme"
+    / "set-qualified-ans-bcd.ps1"
+)
 INTERNAL_CATALOG_SCRIPT = (
     REPO
     / "tools"
@@ -46,6 +60,202 @@ def _strip_comments(source: str) -> str:
     return re.sub(r"//[^\n]*", blank, source)
 
 
+# ---------------------------------------------------------------------------
+# Shared checks for the two bring-up contracts below.
+#
+# These are module-level functions rather than assertions inlined in a test on
+# purpose: each contract is verified both POSITIVELY (the real source obeys it)
+# and NEGATIVELY (a mutated source that breaks it is rejected). If the negative
+# proof ran different code from the positive one it would prove nothing about
+# the check that actually guards the tree.
+# ---------------------------------------------------------------------------
+
+
+def _enclosing_condition(code, index):
+    """Text of the `if (...)`/`while (...)` condition containing `index`.
+
+    Returns None when `index` is not inside a control-flow condition at all --
+    which is how a BOOT_STATUS mention inside a log message or a ternary is
+    distinguished from one that actually gates something. Walking the
+    parentheses is what makes that distinction exact; a fixed-width window of
+    preceding characters only correlates with it.
+    """
+    depth = 0
+    i = index
+    while i > 0:
+        i -= 1
+        c = code[i]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            if depth:
+                depth -= 1
+                continue
+            if not re.search(r"\b(if|while)\s*$", code[max(0, i - 12):i]):
+                return None
+            d = 0
+            for j in range(i, len(code)):
+                if code[j] == "(":
+                    d += 1
+                elif code[j] == ")":
+                    d -= 1
+                    if d == 0:
+                        return code[i:j + 1]
+            return None
+    return None
+
+
+def boot_status_gate_violations(code):
+    """BOOT_STATUS must never gate bring-up ON ITS OWN.
+
+    We measured `ans_reset_effect_mask == 0xf`: the ps_ans2 reset moves all
+    four ASC registers and none of the six NVMe ones. So `nvme_boot_status`
+    reading APPLE_ANS_BOOT_STATUS_OK survives the reset untouched and is stale
+    BY CONSTRUCTION -- it can never by itself testify that anything booted.
+
+    The ADOPT path is allowed to consult it, because it does so conjoined with
+    `AscWarmPath`, a read of the ASC run bit taken at entry, which is a live
+    fact. Together they say "a coprocessor is executing now, and the NVMe front
+    end it presents was brought up by a previous owner". Separately, the first
+    says nothing at all.
+
+    This is a STRICTER contract than the one it replaces, which forbade any
+    `if` mentioning BOOT_STATUS before the RTKit boot: that phrasing also
+    forbade the conjoined use, which is safe and is the shape that works.
+    """
+    body = code[code.index("StartHardware(\n"):]
+    region = body[:body.index("ntasi_rtkit_runtime_boot(&Adapter->Rtkit)")]
+    violations = []
+    for match in re.finditer(r"NTASI_ANS_BOOT_STATUS_OK", region):
+        condition = _enclosing_condition(region, match.start())
+        if condition is None:
+            continue  # mentioned, but gating nothing
+        if "AscWarmPath" not in condition:
+            violations.append(" ".join(condition.split()))
+    return violations
+
+
+def read_capacity_violations(code):
+    """The two READ_CAPACITY responses must report the namespace's OWN block
+    size and capacity, never a constant.
+
+    Every partition offset Windows computes is `LBA * whatever this returns`.
+    The target's namespace reports 4096-byte blocks -- confirmed independently
+    by the GPT, whose first usable LBA of 6 is only possible when a 16 KiB
+    entry array fits in LBAs 2..5 -- so a hard-coded 512 here would place every
+    partition at one eighth of its true offset. That is exactly the failure
+    that was hypothesised for the unmountable Windows partitions, and it is
+    cheap to make impossible.
+
+    AppleNvme.c cannot be compiled on the host (it is Storport-dependent), so
+    this is a source-level contract. It is checked by execution all the same:
+    see test_read_capacity_guard_rejects_a_hard_coded_block_size.
+    """
+    violations = []
+
+    def clause(op):
+        """Text of one switch arm, up to the NEXT case label.
+
+        Slicing to the first `break;` instead looks right and is wrong:
+        SERVICE_ACTION_IN16 breaks early when the service action is not
+        READ_CAPACITY(16), so a break-terminated slice stops before the
+        response is ever built and the checks below all fire on a correct
+        driver. Found by running this against the real source.
+        """
+        try:
+            start = code.index("case %s:" % op)
+        except ValueError:
+            return None
+        nxt = re.search(r"\n    (?:case\s|default:)", code[start + 1:])
+        end = start + 1 + nxt.start() if nxt else len(code)
+        return code[start:end]
+
+    ten = clause("SCSIOP_READ_CAPACITY")
+    sixteen = clause("SCSIOP_SERVICE_ACTION_IN16")
+    if ten is None:
+        return ["READ_CAPACITY(10) is not handled at all"]
+    if sixteen is None:
+        return ["READ_CAPACITY(16) / SERVICE_ACTION_IN16 is not handled at all"]
+
+    for name, body, size_offset, length in (
+        ("READ_CAPACITY(10)", ten, "response + 4", "8"),
+        ("READ_CAPACITY(16)", sixteen, "response + 8", "32"),
+    ):
+        if "Adapter->BlockDevice.media.block_size" not in body:
+            violations.append(
+                "%s does not report media.block_size -- a constant block size "
+                "would misplace every partition" % name)
+        if not re.search(r"PutBe32\(%s,\s*Adapter->BlockDevice\.media\.block_size\)"
+                         % re.escape(size_offset), body):
+            violations.append(
+                "%s does not put media.block_size at %s" % (name, size_offset))
+        if not re.search(r"CompleteData\(Srb, response, %s\)" % length, body):
+            violations.append(
+                "%s does not complete %s bytes" % (name, length))
+        if re.search(r"PutBe(32|64)\([^;]*,\s*(512|4096|0x[0-9a-fA-F]+)\s*\)", body):
+            violations.append("%s writes a literal where a measured value belongs"
+                              % name)
+
+    # The 10-byte form has a 32-bit capacity field; a namespace larger than
+    # that must saturate, not wrap.
+    if "MAXULONG" not in ten:
+        violations.append(
+            "READ_CAPACITY(10) does not saturate at MAXULONG, so a namespace "
+            "larger than 2 TiB at 512-byte blocks would wrap")
+    # The 16-byte form must carry the full 64-bit last LBA.
+    if "PutBe64(response, lastLba)" not in sixteen:
+        violations.append("READ_CAPACITY(16) does not report a 64-bit last LBA")
+    # SERVICE ACTION IN(16) multiplexes several commands; responding without
+    # checking which one was asked for would answer READ_CAPACITY to all of them.
+    if "SCSI_READ_CAPACITY_16_SA" not in sixteen:
+        violations.append(
+            "SERVICE_ACTION_IN16 does not validate the service action field")
+    return violations
+
+
+def cold_path_body(code):
+    """StartHardware's body with the ADOPT branch excised.
+
+    ADOPT is a third bring-up shape that performs no reset at all: it takes an
+    already-running coprocessor and goes straight to NVMe init. The reset
+    ordering below is a property of the COLD path, so the branch that has no
+    reset is removed before the ordering is examined rather than the ordering
+    being weakened to accommodate it.
+    """
+    body = code[code.index("StartHardware(\n"):]
+    start = body.index("if (Adapter->AscWarmPath &&")
+    end = body.index("goto AdoptedLiveSession;", start)
+    return body[:start] + body[end:]
+
+
+COLD_PATH_ORDER = [
+    ("ANS2 power-on sequence", "ntasi_ans_pmgr_power_on_sequence("),
+    ("SART init", "ntasi_sart_runtime_init("),
+    ("ANS2 reset assert", "Ans2ResetAssert(Adapter"),
+    ("RTKit init", "ntasi_rtkit_runtime_init("),
+    ("ANS2 reset deassert", "Ans2ResetDeassert(Adapter"),
+    ("RTKit boot", "ntasi_rtkit_runtime_boot("),
+    ("NVMe controller start", "ntasi_ans_controller_start_variant("),
+]
+
+
+def cold_path_order_violations(code):
+    """The cold path must power on, then bracket apple_rtkit_reinit()'s
+    equivalent between the ANS2 reset assert and deassert, before any doorbell.
+    """
+    cold = cold_path_body(code)
+    positions = []
+    for label, needle in COLD_PATH_ORDER:
+        if needle not in cold:
+            return ["%s (%r) is absent from the cold path" % (label, needle)]
+        positions.append((label, cold.index(needle)))
+    return [
+        "%s must precede %s (found at %d and %d)" % (a, b, ia, ib)
+        for (a, ia), (b, ib) in zip(positions, positions[1:])
+        if ia >= ib
+    ]
+
+
 class AppleNvmeBootContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -59,6 +269,8 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         cls.stage_script = STAGE_SCRIPT.read_text(encoding="utf-8")
         cls.verify_script = VERIFY_SCRIPT.read_text(encoding="utf-8")
         cls.offline_installer = OFFLINE_INSTALLER.read_text(encoding="utf-8")
+        cls.internal_prepare = INTERNAL_PREPARE.read_text(encoding="utf-8")
+        cls.qualified_bcd = QUALIFIED_BCD.read_text(encoding="utf-8")
         cls.internal_catalog_script = INTERNAL_CATALOG_SCRIPT.read_text(
             encoding="utf-8"
         )
@@ -76,10 +288,10 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         self.assertNotIn("SCSI_DMA64_SYSTEM_SUPPORTED", self.source)
 
     def test_ans_uses_one_contiguous_high_dma_pool(self):
-        self.assertIn(
-            "StorPortGetUncachedExtension(\n"
-            "        adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE)",
+        self.assertRegex(
             self.source,
+            r"StorPortGetUncachedExtension\(\s*"
+            r"adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE\)",
         )
         self.assertIn(
             "contiguousLength < APPLE_NVME_DMA_POOL_SIZE", self.source
@@ -223,6 +435,48 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             "HKLM\\NTASI_NVME_SYSTEM\\ControlSet001\\Services",
             self.offline_installer,
         )
+
+    def test_internal_prepare_is_auditable_and_explicitly_write_gated(self):
+        audit = self.internal_prepare.index(
+            'bcdedit.exe /store "%BCD_STORE%" /enum all /v'
+        )
+        gate = self.internal_prepare.index(
+            'if /I not "%APPLY%"=="APPLY-CONFIRMED"'
+        )
+        backup = self.internal_prepare.index('if exist "%BCD_BACKUP%"')
+        install = self.internal_prepare.index(
+            'install-apple-nvme-offline.cmd'
+        )
+        qualified_apply = self.internal_prepare.index('-Mode Apply')
+        first_set = self.internal_prepare.index(
+            'bcdedit.exe /store "%BCD_STORE%" /set'
+        )
+        self.assertLess(audit, gate)
+        self.assertLess(gate, backup)
+        self.assertLess(backup, install)
+        self.assertLess(install, qualified_apply)
+        self.assertLess(qualified_apply, first_set)
+        self.assertLess(install, first_set)
+        self.assertIn("AUDIT-ONLY PASS", self.internal_prepare)
+        self.assertIn("call :restore_bcd", self.internal_prepare)
+        self.assertIn("-Mode Audit", self.internal_prepare)
+        self.assertIn('set "DISK_GUID=%~4"', self.internal_prepare)
+        self.assertIn('set "ESP_GUID=%~5"', self.internal_prepare)
+        self.assertIn('set "WINDOWS_GUID=%~6"', self.internal_prepare)
+        self.assertIn("{default} testsigning on", self.internal_prepare)
+        self.assertNotIn("diskpart", self.internal_prepare.lower())
+
+        self.assertIn("Get-Partition -DriveLetter", self.qualified_bcd)
+        self.assertIn("Get-Disk -Number", self.qualified_bcd)
+        self.assertIn("GPT disk GUID mismatch", self.qualified_bcd)
+        self.assertEqual(
+            self.qualified_bcd.count("SetQualifiedPartitionDeviceElement"),
+            1,
+        )
+        self.assertIn("[UInt32]0x11000001", self.qualified_bcd)
+        self.assertIn("[UInt32]0x21000001", self.qualified_bcd)
+        self.assertNotIn("Set-Partition", self.qualified_bcd)
+        self.assertNotIn("Clear-Disk", self.qualified_bcd)
 
     def test_storport_requests_the_profile_specific_runtime_ssdt_resources(self):
         self.assertIn("initialization.NumberOfAccessRanges = 7;", self.source)
@@ -488,25 +742,28 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         next nvme_init() releases has always been reset since it stopped.
 
         The word is not in _CRS on this firmware (Mu publishes it as _DSD), so
-        the driver derives it from the compiled-in, hardware-confirmed T602x
-        pmgr_east address rather than going without."""
-        self.assertIn("NTASI_ANS_PMGR_T602X_EAST_BASE + "
-                      "NTASI_ANS_PMGR_OFFSET_ANS2", self.source)
+        the driver derives it from the selected, hardware-confirmed SoC layout
+        rather than going without."""
+        self.assertIn("ntasi_ans_pmgr_soc_for_asc_base(", self.source)
+        self.assertIn("Adapter->PmgrSoc->block_base +\n"
+                      "            Adapter->PmgrSoc->offset["
+                      "NTASI_ANS_PMGR_DOMAIN_ANS2]", self.source)
         # Only ever the ANS2 word, and only when _CRS gave nothing. The gate
         # chain is a single if/else-if ladder, so scoping to it is exact.
         chain = self.source[
-            self.source.index("Adapter->Ans2DerivedPhysical =\n"):
+            self.source.index("Adapter->Ans2DerivedPhysical = "
+                              "Adapter->PmgrSoc"):
             self.source.index("Adapter->PmgrAns2Derived = TRUE;")]
         self.assertIn("Adapter->PmgrResourcesPresent) {", chain)
-        # The pmgr_east base is T602x-specific and a DERIVED address has no
-        # firmware value to validate against, so the ANS aperture firmware did
-        # publish is used as the SoC fingerprint. Without this the driver would
-        # write 0x2902801a8 on a T600x, whose ANS lives at 0x38F400000.
-        self.assertIn("Adapter->AscAperturePhysical != NTASI_ANS_T602X_ASC_BASE",
-                      chain)
+        # A DERIVED address has no firmware value to validate against, so the
+        # ANS aperture firmware did publish selects an exact SoC layout. An
+        # unknown fingerprint must resolve nothing rather than reusing T602x.
+        self.assertIn("Adapter->PmgrSoc == NULL", chain)
         core = (SOURCE.parent / "AppleNvmeCore.h").read_text(encoding="utf-8")
         self.assertIn("#define NTASI_ANS_T602X_ASC_BASE            "
                       "UINT64_C(0x347400000)", core)
+        self.assertIn("#define NTASI_ANS_T604X_ASC_BASE", core)
+        self.assertIn("UINT64_C(0x409600000)", core)
         # Deriving it opens the PMGR-word gate, which is what makes the reset
         # reachable at all.
         derive = self.source.index("Adapter->PmgrAns2Derived = TRUE;")
@@ -541,13 +798,18 @@ class AppleNvmeBootContractTests(unittest.TestCase):
                        "ConfigInfo->AdapterInterfaceType",
                        "MmMapIoSpace(fallbackPhysical"):
             index = self.code.index(mapper, self.code.index(
-                "Adapter->PmgrPagePhysical = NTASI_ANS_PMGR_T602X_EAST_BASE;"))
+                "Adapter->PmgrPagePhysical = Adapter->PmgrSoc->block_base;"))
             self.assertIn("APPLE_NVME_PMGR_PAGE_SIZE",
                           self.code[index:index + 320], mapper)
-        # The offsets come from the domain table, not from a second copy.
-        self.assertIn("Adapter->PmgrPageBase + step->block_offset", self.code)
+        # The offsets come from the selected SoC layout, not from a second
+        # hardcoded copy in the adapter.
+        self.assertIn("Adapter->PmgrPageBase +\n"
+                      "                    Adapter->PmgrSoc->offset[step->domain]",
+                      self.code)
         # And the resulting offset is verified rather than assumed.
-        self.assertIn("Adapter->PmgrAns2VaOffset == NTASI_ANS_PMGR_OFFSET_ANS2",
+        self.assertIn("Adapter->PmgrAns2VaOffset ==\n"
+                      "                Adapter->PmgrSoc->offset["
+                      "NTASI_ANS_PMGR_DOMAIN_ANS2]",
                       self.code)
         self.assertIn("APPLE_NVME_PMGR_DERIVE_VA_OFFSET_OK", self.code)
         # One mapping backs all four pointers, so it is released exactly once.
@@ -621,17 +883,21 @@ class AppleNvmeBootContractTests(unittest.TestCase):
                        encoding="utf-8")
         boot = runtime[runtime.index("int ntasi_rtkit_runtime_boot("):]
         boot = boot[:boot.index("\nint ntasi_rtkit_runtime_sleep(")]
-        # The wake path never writes the run bit.
+        # The wake path and the GPU's already-released path never write the
+        # run bit. The latter is explicit because Asahi starts ASC before it
+        # constructs the GPU RTKit manager.
         self.assertIn(
-            "if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE)", boot)
-        # The cold path transmits nothing before HELLO.
+            "runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE", boot)
         self.assertIn(
-            "if (runtime->boot_mode != NTASI_RTKIT_BOOT_MODE_COLD) {", boot)
+            "runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED",
+            boot)
+        # The cold and already-released paths transmit nothing before HELLO;
+        # only the historical m1n1 shape and Linux wake shape send INIT.
+        init_guard = boot.index(
+            "if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_M1N1 ||")
         send = boot.index("MGMT_IOP_POWER_STATE")
-        cold_guard = boot.index(
-            "if (runtime->boot_mode != NTASI_RTKIT_BOOT_MODE_COLD) {")
-        self.assertLess(cold_guard, send,
-                        "the INIT send must sit INSIDE the non-cold guard")
+        self.assertLess(init_guard, send,
+                        "the INIT send must sit inside the explicit mode guard")
         # And the driver selects the shape from the same question Linux does.
         self.assertIn(
             "Adapter->RtkitBootMode = Adapter->AscWarmPath ?", self.code)
@@ -654,11 +920,16 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         body = self.code[self.code.index("StartHardware(\n"):]
         decision = body.index("Adapter->AscWarmPath = (BOOLEAN)")
         boot_call = body.index("ntasi_rtkit_runtime_boot(&Adapter->Rtkit)")
-        # No BOOT_STATUS comparison may gate anything before the RTKit boot.
-        for guard in re.finditer(r"NTASI_ANS_BOOT_STATUS_OK", body[:boot_call]):
-            window = body[max(0, guard.start() - 120):guard.start()]
-            self.assertNotIn("if (", window.split(";")[-1],
-                             "BOOT_STATUS must not gate bring-up")
+        # BOOT_STATUS may never gate bring-up ON ITS OWN. Any use must be
+        # conjoined with a liveness signal read at entry. See
+        # boot_status_gate_violations() for why this is stricter than the
+        # blanket ban it replaces, and
+        # test_boot_status_guard_rejects_a_boot_status_only_trigger for the
+        # proof that it still rejects the unsafe shape.
+        self.assertEqual(
+            [], boot_status_gate_violations(self.code),
+            "BOOT_STATUS is stale by construction and must not gate bring-up "
+            "unless conjoined with a live liveness signal")
         self.assertLess(decision, boot_call)
         # The only poll for it lives in the controller start, downstream.
         self.assertIn("NTASI_ANS_REG_BOOT_STATUS", self.controller_source)
@@ -826,21 +1097,158 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         # Ans2ResetAssert/Ans2ResetDeassert, which are DEFINED near the top of
         # the file, so a whole-file index would find the definition rather than
         # the call and read the order backwards.
-        body = self.code[self.code.index("StartHardware(\n"):]
-        power_sequence = body.index("ntasi_ans_pmgr_power_on_sequence(")
-        sart_init = body.index("ntasi_sart_runtime_init(")
-        reset_assert = body.index("Ans2ResetAssert(Adapter")
-        reset_deassert = body.index("Ans2ResetDeassert(Adapter")
-        rtkit_init = body.index("ntasi_rtkit_runtime_init(")
-        rtkit_boot = body.index("ntasi_rtkit_runtime_boot(")
-        ans_start = body.index("ntasi_ans_controller_start_variant(")
-        self.assertLess(power_sequence, sart_init)
-        self.assertLess(sart_init, reset_assert)
-        self.assertLess(reset_assert, rtkit_init)
-        self.assertLess(rtkit_init, reset_deassert)
-        self.assertLess(reset_deassert, rtkit_boot)
-        self.assertLess(rtkit_boot, ans_start)
+        # SCOPED TO THE COLD PATH. ADOPT is a third bring-up shape that
+        # legitimately performs no reset -- it inherits a coprocessor that is
+        # already executing -- so it is excised before the ordering is read.
+        # Asserting this globally would demand a reset from a path whose whole
+        # purpose is not to perform one. See
+        # test_cold_path_order_rejects_a_broken_reset_bracket for the proof
+        # that the scoped check still catches a genuinely broken cold path.
+        cold = cold_path_body(self.code)
+        # The excision must actually have happened; if the ADOPT branch is ever
+        # renamed this test would otherwise silently go back to reading it.
+        self.assertNotIn("AppleNvmeRtkitPathAdoptLive", cold)
+        self.assertEqual([], cold_path_order_violations(self.code))
         self.assertIn("StorPortLogSystemEvent(Adapter", self.source)
+
+    def test_read_capacity_reports_the_namespaces_own_geometry(self):
+        """Both READ_CAPACITY forms must report the measured block size and
+        capacity. See read_capacity_violations() for why a constant here would
+        misplace every partition by a factor of eight."""
+        self.assertEqual([], read_capacity_violations(self.code))
+
+    def test_read_capacity_guard_rejects_a_hard_coded_block_size(self):
+        """The negative half of the above.
+
+        AppleNvme.c is Storport-dependent and cannot be host-compiled, so this
+        contract is enforced on the source text. That makes it MORE important,
+        not less, to demonstrate that the enforcement actually rejects the
+        defect it names -- a source-level check that has only ever passed is
+        indistinguishable from a comment.
+        """
+        cases = [
+            ("READ_CAPACITY(10) block size replaced by a literal 512",
+             "PutBe32(response + 4, Adapter->BlockDevice.media.block_size);",
+             "PutBe32(response + 4, 512);",
+             "READ_CAPACITY(10) does not report media.block_size"),
+            ("READ_CAPACITY(16) block size replaced by a literal 4096",
+             "PutBe32(response + 8, Adapter->BlockDevice.media.block_size);",
+             "PutBe32(response + 8, 4096);",
+             "READ_CAPACITY(16) does not report media.block_size"),
+            ("READ_CAPACITY(10) capacity no longer saturates",
+             "PutBe32(response, lastLba > MAXULONG ? MAXULONG : (ULONG)lastLba);",
+             "PutBe32(response, (ULONG)lastLba);",
+             "does not saturate at MAXULONG"),
+            ("READ_CAPACITY(16) truncates the last LBA to 32 bits",
+             "PutBe64(response, lastLba);",
+             "PutBe32(response, (ULONG)lastLba);",
+             "does not report a 64-bit last LBA"),
+            ("SERVICE_ACTION_IN16 answers without checking the service action",
+             "if ((Srb->Cdb[1] & 0x1fu) != SCSI_READ_CAPACITY_16_SA) {",
+             "if (0) {",
+             "does not validate the service action field"),
+        ]
+        for name, find, repl, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    1, self.code.count(find),
+                    "anchor for %r matched %d times; update the mutation "
+                    "rather than letting it pass vacuously"
+                    % (name, self.code.count(find)))
+                violations = read_capacity_violations(
+                    self.code.replace(find, repl, 1))
+                self.assertTrue(violations, "%s was ACCEPTED" % name)
+                self.assertTrue(
+                    any(expected in v for v in violations),
+                    "%s was rejected, but for the wrong reason: %r"
+                    % (name, violations))
+
+    def test_boot_status_guard_rejects_a_boot_status_only_trigger(self):
+        """The negative half of
+        test_boot_status_is_a_post_condition_never_a_path_selector.
+
+        A contract that has only ever been seen to pass is not a guard. This
+        builds the exact unsafe variant -- ADOPT triggered on the stale
+        BOOT_STATUS register ALONE, with no live liveness signal -- and
+        requires the same function that guards the tree to reject it.
+        """
+        mutant, count = re.subn(
+            r"if \(Adapter->AscWarmPath &&\s*\n\s*"
+            r"Adapter->EntryNvmeBootStatus == NTASI_ANS_BOOT_STATUS_OK\)",
+            "if (Adapter->EntryNvmeBootStatus == NTASI_ANS_BOOT_STATUS_OK)",
+            self.code, count=1)
+        self.assertEqual(
+            1, count,
+            "the ADOPT trigger changed shape; this mutation no longer builds "
+            "the variant it is meant to reject, so update it rather than "
+            "letting it pass vacuously")
+        self.assertNotEqual(self.code, mutant)
+        violations = boot_status_gate_violations(mutant)
+        self.assertTrue(
+            violations,
+            "a BOOT_STATUS-only ADOPT trigger was ACCEPTED -- the guard does "
+            "not protect the property it claims to")
+        self.assertIn("EntryNvmeBootStatus", violations[0])
+        self.assertNotIn("AscWarmPath", violations[0])
+
+    def test_boot_status_guard_still_permits_a_non_gating_mention(self):
+        """BOOT_STATUS is logged and stored in telemetry, which must stay
+        legal: the contract is about gating, not about mentioning. Without
+        this, the obvious way to satisfy the guard would be to stop recording
+        the value, which would cost us the diagnostic and buy no safety."""
+        self.assertIn("NTASI_ANS_BOOT_STATUS_OK", self.code)
+        body = self.code[self.code.index("StartHardware(\n"):]
+        region = body[:body.index("ntasi_rtkit_runtime_boot(&Adapter->Rtkit)")]
+        mentions = len(re.findall(r"NTASI_ANS_BOOT_STATUS_OK", region))
+        gating = sum(
+            1 for m in re.finditer(r"NTASI_ANS_BOOT_STATUS_OK", region)
+            if _enclosing_condition(region, m.start()) is not None)
+        self.assertGreater(mentions, gating,
+                           "expected at least one non-gating mention")
+
+    def test_cold_path_order_rejects_a_broken_reset_bracket(self):
+        """The negative half of
+        test_linux_power_and_reset_reinit_order_precedes_doorbells.
+
+        Scoping a check to a narrower region is exactly how a check quietly
+        stops checking, so each mutation below breaks one link of the cold-path
+        chain and must be caught -- and caught on the RIGHT link, not merely
+        rejected for some other reason.
+        """
+        # 1. the cold path loses its reset assert, so the first assert found is
+        #    the retry path's, which runs after RTKit init.
+        no_assert = self.code.replace(
+            "Ans2ResetAssert(Adapter", "Ans2ResetAssertGone(Adapter", 1)
+        self.assertNotEqual(self.code, no_assert)
+        violations = cold_path_order_violations(no_assert)
+        self.assertTrue(violations, "a cold path with no reset assert was accepted")
+        self.assertIn("ANS2 reset assert must precede RTKit init", violations[0])
+
+        # 2. a doorbell-issuing controller start is hoisted ahead of the RTKit
+        #    boot that must precede it.
+        start_hardware = self.code.index("StartHardware(\n")
+        early_start = (
+            self.code[:start_hardware]
+            + self.code[start_hardware:].replace(
+                "status = ntasi_sart_runtime_init(",
+                "status = ntasi_ans_controller_start_variant(NULL);\n"
+                "    status = ntasi_sart_runtime_init(",
+                1,
+            )
+        )
+        self.assertNotEqual(self.code, early_start)
+        violations = cold_path_order_violations(early_start)
+        self.assertTrue(violations, "a hoisted controller start was accepted")
+        self.assertIn("RTKit boot must precede NVMe controller start",
+                      violations[0])
+
+        # 3. removing a step entirely must be reported, not silently skipped.
+        gone = self.code.replace(
+            "ntasi_ans_pmgr_power_on_sequence(",
+            "ntasi_ans_pmgr_power_on_sequence_gone(", 1)
+        violations = cold_path_order_violations(gone)
+        self.assertTrue(violations)
+        self.assertIn("absent from the cold path", violations[0])
 
         # The core table itself must stay in dependency order: APCIE_ST_SYS has
         # both APCIE_ST and ANS2 as parents, APCIE_ST1_SYS has APCIE_ST_SYS.
@@ -974,6 +1382,97 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         core = (SOURCE.parents[1] /
                 "AppleRtkit/AppleRtkitRuntimeCore.c").read_text(encoding="utf-8")
         self.assertNotIn("NTASI_ASC_CPU_STATUS", core)
+
+    def test_crash_dump_uses_the_reserved_dump_region_not_a_live_allocation(self):
+        """The dump copy runs above PASSIVE_LEVEL and has no normal common
+        buffer.  The live copy must reserve the region and the dump copy must
+        consume exactly that region without asking StorPort to allocate."""
+        header = (SOURCE.parent / "AppleNvme.h").read_text(encoding="utf-8")
+        self.assertIn(
+            "#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)",
+            header,
+        )
+        find = self.code[self.code.index("AppleNvmeHwFindAdapter("):]
+        find = find[:find.index("AppleNvmeHwInitialize(")]
+        self.assertIn(
+            "ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;",
+            find,
+        )
+        crash = find[find.index("if (crashDumpMode) {"):]
+        normal = crash[crash.index("} else {"):]
+        crash = crash[:crash.index("} else {")]
+        self.assertIn("ConfigInfo->DumpRegion.VirtualBase", crash)
+        self.assertIn("ConfigInfo->DumpRegion.PhysicalBase", crash)
+        self.assertIn("ConfigInfo->DumpRegion.Length", crash)
+        self.assertNotIn("StorPortGetUncachedExtension", crash)
+        self.assertNotIn("StorPortGetPhysicalAddress", crash)
+        self.assertIn("StorPortGetUncachedExtension", normal)
+        self.assertIn("StorPortGetPhysicalAddress", normal)
+        self.assertIn(
+            "physical = ConfigInfo->DumpRegion.PhysicalBase;", crash
+        )
+        self.assertIn("dumpMode == DUMP_MODE_MARK_MEMORY", find)
+        self.assertIn("StorPortMarkDumpMemory(", find)
+
+    def test_crash_dump_is_ready_synchronously_before_hwinitialize_returns(self):
+        initialize = self.code[self.code.index("AppleNvmeHwInitialize("):]
+        initialize = initialize[:initialize.index(
+            "AppleNvmeHwPassiveInitialize(", 1)]
+        crash = initialize.index("if (adapter->CrashDumpMode)")
+        start = initialize.index("return StartCrashDumpHardware(adapter)")
+        passive = initialize.index("StorPortEnablePassiveInitialization(")
+        self.assertLess(crash, start)
+        self.assertLess(start, passive)
+
+    def test_crash_dump_bringup_contains_only_dump_safe_dependencies(self):
+        dump = self.code[self.code.index("StartCrashDumpHardware("):]
+        dump = dump[:dump.index("\nstatic BOOLEAN\nStartHardware(")]
+        for required in (
+            "AllocateControllerMemory(Adapter)",
+            "ntasi_sart_runtime_init(",
+            "DumpRegionAlreadyPermitted(Adapter)",
+            "ntasi_sart_runtime_add(",
+            "ntasi_asc_cpu_running(&Adapter->Asc)",
+            "ntasi_ans_controller_start_variant(",
+            "ntasi_ans_block_identify(",
+            "Adapter->HardwareReady = TRUE",
+        ):
+            self.assertIn(required, dump)
+        for forbidden in (
+            "MmMapIoSpace",
+            "StorPortGetUncachedExtension",
+            "StorPortEnablePassiveInitialization",
+            "PublishStartTelemetry",
+            "ntasi_rtkit_runtime_boot",
+            "AllocateRtkitShared",
+        ):
+            self.assertNotIn(forbidden, dump)
+        self.assertRegex(dump, r"\.service\s*=\s*NULL")
+        self.assertRegex(dump, r"\.synchronize\s*=\s*NULL")
+
+    def test_crash_dump_skips_normal_irql_and_reset_paths(self):
+        mapping = self.code[self.code.index("MapResources("):]
+        mapping = mapping[:mapping.index("UnmapResources(")]
+        skip = mapping.index("if (Adapter->CrashDumpMode)")
+        derive = mapping.index("MmMapIoSpace")
+        validate = mapping.index("ValidateApertures:")
+        self.assertLess(skip, derive)
+        self.assertLess(derive, validate)
+        self.assertIn("goto ValidateApertures;", mapping[skip:derive])
+
+        reset = self.code[self.code.index("AppleNvmeHwResetBus("):]
+        reset = reset[:reset.index("AppleNvmeHwAdapterControl(")]
+        self.assertRegex(
+            reset,
+            r"if \(adapter->DumpMode != 0\)\s*return TRUE;",
+        )
+        interrupt = self.code[self.code.index("AppleNvmeHwInterrupt("):]
+        interrupt = interrupt[:interrupt.index("AppleNvmeHwResetBus(")]
+        self.assertRegex(
+            interrupt,
+            r"if \(adapter != NULL && adapter->DumpMode != 0\)\s*"
+            r"return FALSE;",
+        )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@
 
 #include "AppleAopAudio.h"
 
+/* After AppleAopAudio.h: acpiioct.h is written against ntddk.h's typedefs and
+ * does not include it itself. */
+#include <acpiioct.h>
+
 /* --------------------------------------------------------------- MMIO ---- */
 
 ULONG AppleAopRead32(PVOID Base, ULONG Offset)
@@ -131,6 +135,8 @@ NTSTATUS AppleAopProbeBoot(PNTASI_AOP_ADAPTER Adapter)
     Adapter->Telemetry.BootargsOffset = probe->bootargs_offset;
     Adapter->Telemetry.BootargsSize = probe->bootargs_size;
     Adapter->Telemetry.SramLength = probe->sram_length;
+    /* The five one-shot reads above have now happened. */
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOT_PROBE;
 
     rc = ntasi_aop_boot_plan(probe, Adapter->BootPolicy, &Adapter->BootPlan);
     if (rc != NTASI_AOP_OK)
@@ -142,6 +148,11 @@ NTSTATUS AppleAopProbeBoot(PNTASI_AOP_ADAPTER Adapter)
     Adapter->Telemetry.CpuRunningBefore = Adapter->BootPlan.cpu_running ? 1 : 0;
     Adapter->Telemetry.MailboxDirty = Adapter->BootPlan.mailbox_dirty ? 1 : 0;
     Adapter->Telemetry.BootargsPlausible = Adapter->BootPlan.bootargs_plausible ? 1 : 0;
+    /*
+     * BootMode 0 is ATTACH, a positive claim about the coprocessor.  Only now,
+     * once the plan has actually been computed, may it be read as one.
+     */
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOT_PLAN;
     return STATUS_SUCCESS;
 }
 
@@ -210,6 +221,7 @@ static NTSTATUS AppleAopPatchBootargsAndStart(PNTASI_AOP_ADAPTER Adapter)
     }
 
     Adapter->Telemetry.BootargsPatchApplied = (ULONG)applied;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOTARGS_SCAN;
     if (applied != NTASI_AOP_BOOTARG_PATCH_COUNT) {
         /*
          * aop.rs silently skips absent keys.  This driver refuses: a firmware
@@ -227,6 +239,7 @@ static NTSTATUS AppleAopPatchBootargsAndStart(PNTASI_AOP_ADAPTER Adapter)
         AppleAopWrite32(sram, offset + index, value);
     }
     Adapter->Telemetry.BootargsPatched = 1;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOTARGS_WRITE;
 
     control = AppleAopRead32(Adapter->Mapped[NTASI_AOP_RES_ASC], NTASI_AOP_CPU_CONTROL);
     AppleAopWrite32(Adapter->Mapped[NTASI_AOP_RES_ASC], NTASI_AOP_CPU_CONTROL,
@@ -294,6 +307,28 @@ static NTSTATUS AppleAopReceive(PNTASI_AOP_ADAPTER Adapter, ULONG PollLimit,
 
         if (rc == NTASI_ASC_OK) {
             Out->Valid = TRUE;
+            /*
+             * THE ONLY SETTER FOR RtkitCrashed.  Every inbound message in this
+             * driver passes through here, so this is the one place that sees a
+             * crashlog frame regardless of which handshake step was waiting.
+             *
+             * The endpoint is started unconditionally during boot (the
+             * `required[]` list below), and RTKit only ever sends on it after
+             * the coprocessor has taken a fatal fault -- so traffic arriving
+             * here IS the crash report.  We do not decode the payload; the
+             * driver has no DART mapping to hand it a log buffer and the fact
+             * of the crash is the diagnostic.
+             *
+             * Before this existed the field was declared, decoded and printed,
+             * and never written by any code path -- so it could only ever read
+             * 0, which the decoder rendered as "RTKit did not crash".  That is
+             * a register reading a plausible value nobody wrote.  The RTKIT_CRASH
+             * sampled bit is set on every pass so a clear bit now means "no
+             * message was ever received", not "no crash".
+             */
+            Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_CRASH;
+            if (Out->Message.endpoint == NTASI_RTKIT_EP_CRASHLOG)
+                Adapter->Telemetry.RtkitCrashed = 1;
             return STATUS_SUCCESS;
         }
         if (rc != NTASI_ASC_NO_MESSAGE)
@@ -346,6 +381,7 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
     ntasi_rtkit_hello_parse(inbound.Message.payload, &minVersion, &maxVersion);
     Adapter->Telemetry.RtkitHelloMinVersion = minVersion;
     Adapter->Telemetry.RtkitHelloMaxVersion = maxVersion;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_HELLO;
     if (!ntasi_rtkit_hello_negotiate(minVersion, maxVersion, &wantVersion))
         return STATUS_REVISION_MISMATCH;
     Adapter->Telemetry.RtkitNegotiatedVersion = wantVersion;
@@ -399,6 +435,13 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
     }
     if (!epmapDone)
         return STATUS_IO_TIMEOUT;
+
+    /*
+     * A complete EPMAP has been walked, so an endpoint bit that is clear now
+     * means "the coprocessor did not advertise it" rather than "we never
+     * asked".  Both bitmaps are only interpretable with this bit set.
+     */
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_EPMAP;
 
     /*
      * Start the system endpoints RTKit insists on.  Failure to start one of
@@ -459,6 +502,7 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
         return status;
 
     Adapter->Telemetry.RtkitBooted = 1;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_BOOTED;
     return STATUS_SUCCESS;
 }
 
@@ -829,6 +873,7 @@ static NTSTATUS AppleAopEpicCall(PNTASI_AOP_ADAPTER Adapter, const UCHAR *Payloa
             *OutRetcode = parsed.retcode;
         Adapter->Telemetry.AudioLastRetcode = parsed.retcode;
         Adapter->Telemetry.AudioLastRetcodeValid = 1;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_RETCODE;
         status = (parsed.retcode == 0) ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
         goto done;
     }
@@ -900,6 +945,7 @@ static NTSTATUS AppleAopFindAudioService(PNTASI_AOP_ADAPTER Adapter)
             Adapter->Telemetry.AudioEndpoint = state->Core.index;
             Adapter->Telemetry.AudioChannel = announce.channel;
             Adapter->Telemetry.AudioServiceFound = 1;
+            Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_SERVICE;
             status = STATUS_SUCCESS;
             break;
         }
@@ -921,6 +967,96 @@ C_ASSERT(NTASI_AOP_PDM_MESSAGE_LEN >= NTASI_AOP_POWER_MESSAGE_LEN);
 
 
 /*
+ * Try to read the PDM parameter set out of the ACPI APDM buffer method.
+ *
+ * AOPA.asl does not emit APDM today -- filling it in means transcribing the
+ * dc-2400000 `coefficients` property out of a private ADT capture -- so on
+ * every machine this driver has ever seen, this function returns FALSE and the
+ * caller uses the compiled-in J414s table.
+ *
+ * It is implemented anyway, and not as a gesture: the moment a generator for
+ * APDM exists, a machine whose coefficients differ from J414s picks them up
+ * without a driver rebuild.  The alternative -- leaving the read unwritten and
+ * the fallback silent -- is a driver that would configure the wrong front end
+ * on the first machine that is not this one.
+ *
+ * Every failure means "no blob", which the caller reads as "use the fallback":
+ * a missing method, an ACPI implementation that does not answer, a reply that
+ * is not a single Buffer argument, or a blob the host-tested parser rejects.
+ * There is no path here that half-applies a blob.
+ */
+static BOOLEAN AppleAopReadAcpiPdmBlob(PNTASI_AOP_ADAPTER Adapter,
+                                       struct ntasi_aop_pdm_params *Params)
+{
+    union {
+        ULONG64 Alignment;
+        UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + NTASI_AOP_APDM_MAX_LEN];
+    } reply;
+    ACPI_EVAL_INPUT_BUFFER input;
+    WDF_MEMORY_DESCRIPTOR inputDescriptor;
+    WDF_MEMORY_DESCRIPTOR outputDescriptor;
+    WDF_REQUEST_SEND_OPTIONS options;
+    const ACPI_EVAL_OUTPUT_BUFFER *output;
+    const ACPI_METHOD_ARGUMENT *argument;
+    ULONG_PTR returned = 0;
+    ULONG headerBytes;
+    NTSTATUS status;
+
+    if (Adapter->Device == NULL)
+        return FALSE;
+
+    RtlZeroMemory(&reply, sizeof(reply));
+    RtlZeroMemory(&input, sizeof(input));
+    input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    RtlCopyMemory(input.MethodName, "APDM", sizeof(input.MethodName));
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inputDescriptor, &input, (ULONG)sizeof(input));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outputDescriptor, reply.Bytes,
+                                      (ULONG)sizeof(reply.Bytes));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options, WDF_REL_TIMEOUT_IN_SEC(NTASI_AOP_ACPI_EVAL_TIMEOUT_SECONDS));
+
+    /* Internal, not public: IOCTL_ACPI_EVAL_METHOD is an internal device
+     * control, and the local I/O target is the ACPI-enumerated PDO below this
+     * device -- nothing has to be opened or looked up by name. */
+    status = WdfIoTargetSendInternalIoctlSynchronously(
+        WdfDeviceGetIoTarget(Adapter->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
+        &inputDescriptor, &outputDescriptor, &options, &returned);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+
+    headerBytes = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
+    if (returned < headerBytes)
+        return FALSE;
+
+    output = (const ACPI_EVAL_OUTPUT_BUFFER *)reply.Bytes;
+    if (output->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE)
+        return FALSE;
+    if (output->Count != 1u)
+        return FALSE;
+    if (output->Length > returned || output->Length > sizeof(reply.Bytes))
+        return FALSE;
+    if (output->Length < headerBytes + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data))
+        return FALSE;
+
+    argument = &output->Argument[0];
+    if (argument->Type != ACPI_METHOD_ARGUMENT_BUFFER)
+        return FALSE;
+    /* The declared payload has to fit inside what acpi.sys actually returned;
+     * this is the one length in the reply that firmware controls. */
+    if ((ULONG)argument->DataLength >
+        output->Length - headerBytes - FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data))
+        return FALSE;
+
+    if (ntasi_aop_apdm_parse(argument->Data, (size_t)argument->DataLength, Params) !=
+        NTASI_AOP_OK)
+        return FALSE;
+
+    return TRUE;
+}
+
+/*
  * The PDM parameter set.  Preference order:
  *   1. the ACPI APDM buffer, which is the machine's own ADT data passed
  *      through by Mu;
@@ -935,13 +1071,16 @@ NTSTATUS AppleAopReadPdmParams(PNTASI_AOP_ADAPTER Adapter)
     uint32_t implied;
 
     /*
-     * NOT IMPLEMENTED: the IOCTL_ACPI_EVAL_METHOD round trip that would fetch
-     * the APDM buffer.  It needs an ACPI interface query against the parent
-     * PDO, and the shipped AOPA.asl publishes APDM only as an optional method.
-     * Falling back is correct and is recorded, rather than pretending.
+     * ACPI first, the compiled-in J414s table second.  Both go through the
+     * same validation below, so a blob that disagrees with filterLengths is
+     * refused rather than trusted for having come from firmware.
      */
-    ntasi_aop_pdm_params_default(&Adapter->Pdm);
-    Adapter->PdmFromAcpi = FALSE;
+    if (AppleAopReadAcpiPdmBlob(Adapter, &Adapter->Pdm)) {
+        Adapter->PdmFromAcpi = TRUE;
+    } else {
+        ntasi_aop_pdm_params_default(&Adapter->Pdm);
+        Adapter->PdmFromAcpi = FALSE;
+    }
 
     implied = ntasi_aop_pdm_tap_count(Adapter->Pdm.filter_lengths);
     if (ntasi_aop_pdm_params_validate(&Adapter->Pdm) != NTASI_AOP_OK ||
@@ -983,6 +1122,7 @@ static NTSTATUS AppleAopConfigureAudio(PNTASI_AOP_ADAPTER Adapter)
     }
     Adapter->AudioAttached = TRUE;
     Adapter->Telemetry.AudioAttached = 1;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_ATTACH;
 
     if (ntasi_aop_build_lpai_message(buffer, sizeof(buffer), &length) != NTASI_AOP_OK)
         return STATUS_INTERNAL_ERROR;
@@ -1009,6 +1149,7 @@ static NTSTATUS AppleAopConfigureAudio(PNTASI_AOP_ADAPTER Adapter)
 
     Adapter->AudioConfigured = TRUE;
     Adapter->Telemetry.AudioConfigured = 1;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_CONFIG;
     return STATUS_SUCCESS;
 }
 
@@ -1059,6 +1200,7 @@ NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
 
     if (dart == NULL) {
         Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedNoDart;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -1068,6 +1210,7 @@ NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
     Adapter->Telemetry.DartParams3 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS3_OFFSET);
     params4 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS4_OFFSET);
     Adapter->Telemetry.DartParams4 = params4;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_PARAMS;
 
     log2PageSize = (params1 & NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_MASK) >>
                    NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_SHIFT;
@@ -1081,6 +1224,7 @@ NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
                                             NTASI_DART_T8110_TCR_STRIDE);
     Adapter->Telemetry.DartTcrStreamAop = tcrAop;
     Adapter->Telemetry.DartTcrStreamAdmac = tcrAdmac;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TCR;
     Adapter->Telemetry.DartTtbrStreamAop =
         AppleAopRead32(dart, NTASI_DART_T8110_TTBR_BASE_OFFSET +
                                  NTASI_AOP_DART_STREAM_AOP * NTASI_DART_T8110_TTBR_STRIDE);
@@ -1088,25 +1232,30 @@ NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
         AppleAopRead32(dart, NTASI_DART_T8110_TTBR_BASE_OFFSET +
                                  NTASI_AOP_DART_STREAM_ADMAC *
                                      NTASI_DART_T8110_TTBR_STRIDE);
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TTBR;
 
     if (log2PageSize != NTASI_DART_T8110_PAGE_SHIFT ||
         streams < NTASI_AOP_DART_MIN_STREAMS) {
         Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedParams;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     if ((tcrAdmac & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0 ||
         (tcrAop & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0) {
         Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedTranslate;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if ((tcrAdmac & NTASI_AOP_DART_TCR_BYPASS_DART) == 0 ||
         (tcrAop & NTASI_AOP_DART_TCR_BYPASS_DART) == 0) {
         Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedStreamOff;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     Adapter->Telemetry.DataPathState = NtasiAopDataPathBypass;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
     return STATUS_SUCCESS;
 }
 
@@ -1162,6 +1311,7 @@ NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
     status = AppleAopRtkitBoot(Adapter);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.RtkitLastError = (LONG)status;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_ERROR;
         return status;
     }
 
@@ -1295,6 +1445,7 @@ NTSTATUS AppleAopCaptureConfigure(PNTASI_AOP_ADAPTER Adapter, ULONG PeriodBytes,
     Adapter->Telemetry.PlanRingBytes = Adapter->Plan.ring_bytes;
     Adapter->Telemetry.PlanMappedBytes = Adapter->Plan.mapped_bytes;
     Adapter->Telemetry.PlanRingDeviceAddress = Adapter->Ring.DeviceAddress;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_PLAN;
     Adapter->CaptureAvailable = TRUE;
     Adapter->Telemetry.CaptureAvailable = 1;
     return STATUS_SUCCESS;
@@ -1474,6 +1625,19 @@ VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
 
     (VOID)AppleAopCaptureResidue(Adapter, &reports);
     Adapter->Telemetry.PollTicks++;
+    /*
+     * MSI NEVER DELIVERS ON THIS PLATFORM, so this timer is the capture path's
+     * only completion drain -- the same rule Bluetooth runs under.  With this
+     * bit clear, PollTicks/PollOverruns/PacketsCompleted all being 0 means the
+     * DPC never ran; with it set, 0 packets against a non-zero tick count is a
+     * real "the timer fires but ADMAC completes nothing" measurement.  Those
+     * are different faults and they must not share a representation.
+     *
+     * These three counters are written at DISPATCH_LEVEL and are NOT flushed
+     * here -- AppleAopPublishTelemetry is PASSIVE-only.  They reach the
+     * registry when the next PnP callback publishes, i.e. at RELEASED.
+     */
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_POLL;
 
     for (index = 0; index < reports && index < NTASI_ADMAC_RING_DEPTH; index++) {
         /* Consume the report word pair and hand the slot a fresh descriptor. */
@@ -1543,6 +1707,13 @@ VOID AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter)
             AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_ring(channel));
         Adapter->Telemetry.AdmacChannelIntStatus =
             AppleAopAdmacRead(Adapter, ntasi_admac_reg_chan_intstatus(channel, irqIndex));
+        /*
+         * Only the seven reads above are covered.  AdmacChannel and
+         * AdmacIrqIndex sit outside this guard on purpose: they are the
+         * driver's own constants echoed back, so no sampled bit may claim
+         * hardware confirmed them.
+         */
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_ADMAC;
     }
 
     if (Adapter->Mapped[NTASI_AOP_RES_DART] != NULL) {
@@ -1556,6 +1727,7 @@ VOID AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter)
             AppleAopRead32(dart, NTASI_DART_T8110_TCR_BASE_OFFSET +
                                      NTASI_AOP_DART_STREAM_ADMAC *
                                          NTASI_DART_T8110_TCR_STRIDE);
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TCR;
     }
 
     if (Adapter->Mapped[NTASI_AOP_RES_ASC] != NULL)

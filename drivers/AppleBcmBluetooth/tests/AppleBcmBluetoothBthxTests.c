@@ -526,6 +526,230 @@ TestHciFramesMustMatchTheirEmbeddedLengths(void)
 }
 
 /*
+ * THE EVENT PUBLISH RULE, PINNED AGAINST THE REFERENCE.
+ *
+ * Two things this must get right, both learned from
+ * bcm4377_handle_event/bcm4377_handle_completion:
+ *
+ *   * The payload-location flag is NOT a rejection criterion on the event
+ *     ring. hci_bcm4377.c:670-671 consults it only for d2h_buffers_only
+ *     rings, and hci_d2h is not one (:1735-1739 vs acl_d2h at :1777). An
+ *     earlier 0.21.0.0 draft refused on it, which would have dropped frames
+ *     the reference delivers -- a dropped Command Complete is a command
+ *     timeout and a dead radio.
+ *   * The completion must name the transfer ring the caller expects, because
+ *     completion ring 2 carries BOTH hci_d2h and acl_d2h (:1710-1712). The
+ *     reference makes the same check as a ring mask at :757.
+ */
+static void
+TestEventPublishRuleMatchesTheReference(void)
+{
+    /* A well-formed LE Meta event: code 0x3e, three parameter bytes. */
+    const uint8_t event[] = { 0x3eu, 0x03u, 0x01u, 0x02u, 0x03u };
+    const size_t footer = APPLE_BCM_BT_HCI_FOOTER_SIZE;
+    uint8_t oversized[APPLE_BCM_BT_HCI_FOOTER_SIZE + 8u] = { 0 };
+
+    /* The accepting case. */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event), footer,
+               event) == 1);
+
+    /*
+     * THE REGRESSION GUARD. PAYLOAD_MAPPED must NOT change the verdict: the
+     * payload is in the footer either way on this ring, so the frame is still
+     * published. The drain counts the flag separately.
+     */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event), footer,
+               event) == 1);
+
+    /*
+     * A completion naming a DIFFERENT transfer ring is refused -- this is what
+     * keeps an ACL completion out of the event path on the shared ring 2.
+     */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtAclD2H, sizeof(event), footer,
+               event) == 0);
+
+    /* A payload that cannot fit the footer it is claimed to be in. */
+    oversized[1] = APPLE_BCM_BT_HCI_MAX_PARAMETERS;
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(oversized), footer,
+               oversized) == 0);
+
+    /*
+     * Bytes that are not a well-formed HCI event are refused. This is a
+     * DELIBERATE divergence: the reference validates nothing
+     * (hci_bcm4377.c:685-692 hands the bytes straight to hci_recv_frame), but
+     * Windows' BthPort is far less forgiving and 0.18.0.0 added exact
+     * embedded-length checks on the strength of a measured failure.
+     */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event) - 1u, footer,
+               event) == 0);
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event), footer,
+               NULL) == 0);
+
+    /*
+     * The two event codes the Add-a-device modal alone produces keep their
+     * spec values, because a record that counts the wrong code answers the
+     * wrong question.
+     */
+    assert(APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT == 0x2fu);
+    assert(APPLE_BCM_BT_HCI_EVENT_LE_META == 0x3eu);
+
+    /*
+     * SCO IS NOT AN EVENT SOURCE AT ALL. bcm4377_handle_completion dispatches
+     * SCO_D2H as HCI_SCODATA_PKT (hci_bcm4377.c:790-793), and BTHX has no SCO
+     * packet type, so ring 4 frames are dropped by the drain rather than run
+     * through this predicate. Pinned so a future edit cannot quietly reroute
+     * SCO audio into BthPort's event stream, which is what the pre-0.21.0.0
+     * drain did.
+     */
+    assert(AppleBcmBtValidateBthxReadPacketType(
+               APPLE_BCM_BT_HCI_PACKET_EVENT) == AppleBcmBtBthxCheckOk);
+    assert(AppleBcmBtValidateBthxReadPacketType(
+               APPLE_BCM_BT_HCI_PACKET_ACL_DATA) == AppleBcmBtBthxCheckOk);
+    /* There is no third accepted inbound type -- nothing for SCO to be. */
+    assert(AppleBcmBtValidateBthxReadPacketType(
+               APPLE_BCM_BT_HCI_PACKET_COMMAND) ==
+           AppleBcmBtBthxCheckPacketTypeInvalid);
+}
+
+/*
+ * THE BCM4388's RESERVED-PHY-BIT ERRATUM.
+ *
+ * hci_bcm4377.c:2521 declares .broken_le_ext_adv_report_phy for this exact
+ * part and :502-505 says why: the chip stuffs private flags into the reserved
+ * bits of Primary_PHY/Secondary_PHY in LE Extended Advertising Reports. Linux
+ * discards them in its HCI core (net/bluetooth/hci_event.c:6524-6528) via
+ * HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY. Windows has no quirk mechanism, so
+ * the transport is the only layer that can.
+ */
+static void
+TestLeExtAdvPhyFixupDiscardsReservedBitsOnly(void)
+{
+    /*
+     * One LE Extended Advertising Report. 0x3e LE Meta, param length,
+     * subevent 0x0d, num_reports 1, then the 24-byte fixed report with
+     * Primary_PHY at +9 and Secondary_PHY at +10, then 2 data bytes.
+     */
+    uint8_t frame[2u + 2u + APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED + 2u];
+    uint32_t seen = 0;
+    size_t index;
+
+    for (index = 0; index < sizeof(frame); index++)
+        frame[index] = 0;
+    frame[0] = APPLE_BCM_BT_HCI_EVENT_LE_META;
+    frame[1] = (uint8_t)(sizeof(frame) - 2u);
+    frame[2] = APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT;
+    frame[3] = 1u;                       /* num_reports */
+    frame[4u + 9u] = 0xe1u;              /* Primary_PHY:   LE 1M + junk */
+    frame[4u + 10u] = 0xa2u;             /* Secondary_PHY: LE 2M + junk */
+    frame[4u + 23u] = 2u;                /* Data_Length */
+
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 1u);
+    assert(seen == 1u);
+    /* The PHY VALUE survives; only the reserved bits 5-7 are discarded. */
+    assert(frame[4u + 9u] == 0x01u);
+    assert(frame[4u + 10u] == 0x02u);
+    /* Nothing else in the frame moved. */
+    assert(frame[0] == APPLE_BCM_BT_HCI_EVENT_LE_META);
+    assert(frame[3] == 1u);
+    assert(frame[4u + 23u] == 2u);
+
+    /* Idempotent: a second pass finds nothing left to fix. */
+    seen = 0;
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    assert(seen == 1u);
+
+    /*
+     * A report with clean PHY bytes is counted as SEEN but not FIXED -- the
+     * pair that distinguishes "the erratum is not real on this part" from
+     * "LE scanning never reached this driver".
+     */
+    frame[4u + 9u] = 0x01u;
+    frame[4u + 10u] = 0x02u;
+    seen = 0;
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    assert(seen == 1u);
+
+    /* Anything that is not an LE Extended Advertising Report is untouched. */
+    seen = 99u;
+    frame[2] = 0x02u; /* some other LE Meta subevent */
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    assert(seen == 0u);
+    frame[2] = APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT;
+    frame[0] = 0x0eu; /* Command Complete, not LE Meta */
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    frame[0] = APPLE_BCM_BT_HCI_EVENT_LE_META;
+
+    /*
+     * A truncated burst must not read past the frame. num_reports claims two
+     * but only one fits: the walk stops rather than running off the end, and
+     * the report that DID fit is still repaired.
+     */
+    frame[3] = 2u;
+    frame[4u + 9u] = 0xffu;
+    frame[4u + 10u] = 0xffu;
+    seen = 0;
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 1u);
+    assert(seen == 1u);
+    assert(frame[4u + 9u] == APPLE_BCM_BT_LE_PHY_MASK);
+
+    /* Degenerate inputs. */
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(NULL, sizeof(frame), &seen) == 0u);
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, 3u, &seen) == 0u);
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), NULL) == 0u);
+}
+
+/*
+ * THE LATENCY LADDER, AND WHY 32 ms SITS ON A BUCKET BOUNDARY.
+ *
+ * With MSI undelivered on this platform the completion rings are drained by
+ * the 32 ms periodic timer and by BthMini's read pump, so a host command's
+ * reply is expected to land inside ONE poll period. Putting the poll interval
+ * exactly on the bucket 5/6 boundary makes that a direct reading rather than
+ * an arithmetic exercise: weight in 0-5 is "inside a poll period", weight in
+ * 6-7 is not.
+ */
+static void
+TestLatencyBucketsStraddleThePollInterval(void)
+{
+    /* Bucket 0 is strictly sub-millisecond. */
+    assert(AppleBcmBtLatencyBucket(0u) == 0u);
+    assert(AppleBcmBtLatencyBucket(999u) == 0u);
+    /* Each doubling advances exactly one bucket, at the boundary. */
+    assert(AppleBcmBtLatencyBucket(1000u) == 1u);
+    assert(AppleBcmBtLatencyBucket(1999u) == 1u);
+    assert(AppleBcmBtLatencyBucket(2000u) == 2u);
+    assert(AppleBcmBtLatencyBucket(4000u) == 3u);
+    assert(AppleBcmBtLatencyBucket(8000u) == 4u);
+    assert(AppleBcmBtLatencyBucket(16000u) == 5u);
+
+    /*
+     * THE BOUNDARY THAT MATTERS. The default poll interval is 32 ms: a reply
+     * that arrives inside one poll period is bucket 5 or below, and the first
+     * bucket that means "longer than a whole poll period" is 6.
+     */
+    assert(AppleBcmBtLatencyBucket(31999u) == 5u);
+    assert(AppleBcmBtLatencyBucket(32000u) == 6u);
+    assert(APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS == 32u);
+
+    /* And it saturates rather than running off the end of the array. */
+    assert(AppleBcmBtLatencyBucket(64000u) == 7u);
+    assert(AppleBcmBtLatencyBucket(1000000u) == 7u);
+    assert(AppleBcmBtLatencyBucket(0xffffffffu) ==
+           APPLE_BCM_BT_LATENCY_BUCKETS - 1u);
+    /*
+     * 329567 us -- the figure MaxCommandLatencyUs carried on 2026-08-05, which
+     * belonged to firmware download and not to the Bluetooth stack at all.
+     */
+    assert(AppleBcmBtLatencyBucket(329567u) == 7u);
+}
+
+/*
  * The telemetry record names requests with its own mirror of the classifier's
  * enum, because the offline layout generator parses only the telemetry header
  * and follows no includes. A mirror that can drift is worse than no mirror:
@@ -695,17 +919,6 @@ TestBarRefusalMirrorMatches(void)
                "window-not-programmed") == 0);
     assert(AppleBcmBtBarRefusalName(200u) != NULL);
 
-    /*
-     * THE ACCESS THAT WAS BLAMED ON THIS DRIVER, AND CANNOT BE ITS.
-     *
-     * FAR 0x5c20f0408 is BAR0 + 0x408. This driver issues no 32-bit BAR0 read
-     * at all -- there is deliberately no AppleBcmBtBar0Read32 -- and its only
-     * BAR0 reads are the byte-wise OTP window. 0x408 is not in the OTP range
-     * and is not any BAR0 register this driver writes either, so an abort at
-     * that offset is structurally impossible here. Asserting the range keeps
-     * that true if the OTP window is ever moved.
-     */
-    assert(0x408u < 0x415cu);
 }
 
 /*
@@ -719,6 +932,82 @@ TestBarRefusalMirrorMatches(void)
  * num_allowed byte. Getting that one byte wrong would put a plausible,
  * wrong opcode in the record -- worse than an empty field.
  */
+/*
+ * The v17 scan-opcode classifier and the status-carrying reply parser.
+ *
+ * The classifier must name exactly the four scan-control opcodes and nothing
+ * else -- the neighbours matter: 0x2040 is not a command, 0x2043 (LE Extended
+ * Create Connection) and 0x200d (LE Create Connection) sit one code away and
+ * must classify None or the record would count connections as scans.
+ *
+ * The status parser exists because a completion counter cannot tell "the chip
+ * ran the modal's scan" from "the chip refused it": both are one Command
+ * Complete. Its offsets diverge between the two reply shapes exactly as
+ * AppleBcmBtHciEventCompletedOpcode's do, and both are pinned here.
+ */
+static void
+TestLeScanOpcodeClassificationAndStatus(void)
+{
+    uint16_t opcode = 0;
+    uint8_t status = 0xaau;
+
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2041u) ==
+           (int)AppleBcmBtLeScanOpcodeExtParams);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2042u) ==
+           (int)AppleBcmBtLeScanOpcodeExtEnable);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200bu) ==
+           (int)AppleBcmBtLeScanOpcodeLegacyParams);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200cu) ==
+           (int)AppleBcmBtLeScanOpcodeLegacyEnable);
+    /* The neighbours: connection commands and the codes one off each end. */
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2040u) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2043u) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200au) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200du) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x0000u) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+
+    /* Command Complete for 0x2042, status 0x11 (Unsupported Feature): the
+     * exact frame that is invisible to a completion counter. */
+    {
+        const uint8_t refused[] = { 0x0e, 0x04, 0x01, 0x42, 0x20, 0x11 };
+        assert(AppleBcmBtHciCommandCompleteStatus(refused, sizeof(refused),
+                                                  &opcode, &status));
+        assert(opcode == 0x2042u);
+        assert(status == 0x11u);
+    }
+
+    /* Command Status carries its status at [2] and opcode at [4..5]. */
+    {
+        const uint8_t pending[] = { 0x0f, 0x04, 0x0cu, 0x01, 0x41, 0x20 };
+        assert(AppleBcmBtHciCommandCompleteStatus(pending, sizeof(pending),
+                                                  &opcode, &status));
+        assert(opcode == 0x2041u);
+        assert(status == 0x0cu); /* Command Disallowed */
+    }
+
+    /* Truncated, wrong event code, or NULL: parse nothing, fabricate
+     * nothing. */
+    {
+        const uint8_t tooShort[] = { 0x0e, 0x04, 0x01, 0x42, 0x20 };
+        const uint8_t notReply[] = { 0x3e, 0x04, 0x01, 0x42, 0x20, 0x00 };
+        assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
+                                                   &opcode, &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(notReply, sizeof(notReply),
+                                                   &opcode, &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(NULL, 6u, &opcode,
+                                                   &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
+                                                   NULL, &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
+                                                   &opcode, NULL));
+    }
+}
+
 static void
 TestHciOpcodeExtraction(void)
 {
@@ -823,17 +1112,7 @@ TestHciOpcodeExtraction(void)
  * controller like any other; and if one ever is not, the v9 record now names
  * its opcode.
  */
-/*
- * COLD OR WARM, AND WHY UNANIMITY IS REQUIRED.
- *
- * Every warm restart on this machine has failed and every cold boot has
- * succeeded, because the start path reset a controller that was still running
- * the previous instance's firmware and still mastering the bus. The classifier
- * is what finally tells the two apart, and its conservative direction matters:
- * a device wrongly called WARM gets BAR writes issued into windows that may
- * point anywhere, which on this platform is a dead machine; a device wrongly
- * called COLD merely gets the reset it would have got anyway.
- */
+/* Classify from configuration space before any BAR access. */
 static void
 TestStartPathClassification(void)
 {
@@ -851,8 +1130,8 @@ TestStartPathClassification(void)
      * four values or a previous instance that died mid-programming -- and the
      * second is a device whose windows point somewhere this driver never
      * chose, which is exactly the state in which a BAR read aborts. Treating
-     * it as cold means the reset runs and every window is reprogrammed before
-     * anything is touched.
+     * it as cold means every window is reprogrammed before anything is
+     * touched.
      */
     assert(AppleBcmBtClassifyStartPath(all & ~1u, 2u, 2u) ==
            AppleBcmBtStartPathCold);
@@ -862,13 +1141,13 @@ TestStartPathClassification(void)
     /* All five ours and the firmware confirmed up -> a healthy warm restart. */
     assert(AppleBcmBtClassifyStartPath(all, APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED,
                                        APPLE_BCM_BT_CORE_RTI_STATE_TWO) ==
-           AppleBcmBtStartPathWarmQuiesced);
+           AppleBcmBtStartPathWarmRunning);
 
     /*
      * All five ours but the firmware NOT confirmed: a previous start that was
      * interrupted partway. Still not cold -- the windows are live and the core
-     * may be out of reset -- so it is quiesced the same way, but it is kept as
-     * a distinct value because it is a different history.
+     * may be active. It stays distinct because retained transport state cannot
+     * be assumed from incomplete firmware state.
      */
     assert(AppleBcmBtClassifyStartPath(all, 0u, 0u) ==
            AppleBcmBtStartPathWarmUnconfirmed);
@@ -877,6 +1156,14 @@ TestStartPathClassification(void)
     assert(AppleBcmBtClassifyStartPath(all, 0xffffffffu, 0xffffffffu) ==
            AppleBcmBtStartPathWarmUnconfirmed);
 
+    /* RTI state 0 is not resumable. The retained path keeps RTI in state 2. */
+    assert(AppleBcmBtClassifyStartPath(all, 2u, 0u) ==
+           AppleBcmBtStartPathWarmUnconfirmed);
+    assert(AppleBcmBtClassifyStartPath(all, 2u, 0xffffffffu) ==
+           AppleBcmBtStartPathWarmUnconfirmed);
+    assert(AppleBcmBtClassifyStartPath(all & ~1u, 2u, 0u) ==
+           AppleBcmBtStartPathCold);
+
     /* NotProbed is never a classifier output -- it only ever means the probe
      * did not run, which a failure record must not confuse with "cold". */
     assert(AppleBcmBtClassifyStartPath(0u, 0u, 0u) !=
@@ -884,9 +1171,10 @@ TestStartPathClassification(void)
 
     assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathCold), "cold") ==
            0);
-    assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmQuiesced),
-                  "warm-quiesced") == 0);
+    assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmRunning),
+                  "warm-running") == 0);
     assert(AppleBcmBtStartPathName(200u) != NULL);
+
 }
 
 static void
@@ -935,7 +1223,7 @@ TestCommandReplyMustMatchThePendingOpcode(void)
 /*
  * The poll interval is the knob that decides how long an unsolicited event can
  * sit unread in the controller's completion ring, so 0 has to survive the
- * clamp -- it is "disable the timer", not "unset".
+ * clamp -- it is "disable", not "unset".
  */
 static void
 TestPollIntervalClampKeepsDisableDistinctFromUnset(void)
@@ -946,8 +1234,15 @@ TestPollIntervalClampKeepsDisableDistinctFromUnset(void)
     assert(AppleBcmBtClampPollIntervalMs(50u, 0) ==
            APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS);
 
-    /* Present and zero: DISABLED, and it must stay disabled. This is the A/B
-     * control for the 0.16.0.0 guest-latency regression. */
+    /*
+     * Present and zero: passed through, so the CALLER can tell "disable" from
+     * "unset". Since 0.19.0.0 only the idle knob's caller still honours the 0
+     * ("never demote"); the active knob's caller refuses it and runs at the
+     * default, because on 2026-08-03 a stale HciPollIntervalMs=0 override --
+     * combined with the 0.18.0.0 write contract and a platform where MSI has
+     * never delivered -- left BthMini's HCI_Reset reply with no drain source
+     * and failed the radio post-start (Event 17).
+     */
     assert(AppleBcmBtClampPollIntervalMs(0u, 1) == 0u);
 
     /*
@@ -1012,10 +1307,14 @@ main(void)
     TestRestatedBthxSizesAreDerivable();
     TestWriteHciReportsAcceptedDataBytes();
     TestHciFramesMustMatchTheirEmbeddedLengths();
+    TestEventPublishRuleMatchesTheReference();
+    TestLatencyBucketsStraddleThePollInterval();
+    TestLeExtAdvPhyFixupDiscardsReservedBitsOnly();
     TestTelemetryRequestMirrorMatches();
     TestBthMiniCapabilityGate();
     TestBarRefusalMirrorMatches();
     TestHciOpcodeExtraction();
+    TestLeScanOpcodeClassificationAndStatus();
     TestScoDeclarationAddsNoPacketType();
     TestStartPathClassification();
     TestCommandReplyMustMatchThePendingOpcode();

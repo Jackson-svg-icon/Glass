@@ -106,6 +106,36 @@ static void test_alias_both_way_mapping(void)
            1275);
 }
 
+static void test_active_event_matches_raw_or_published_token(void)
+{
+    struct ntasi_aic_native_alias entries[1] = {{37, 1274}};
+    uint8_t tail[16 + 8];
+    size_t tail_length = build_tail(
+        tail, NTASI_AIC_NATIVE_ALIAS_TAIL_SIGNATURE,
+        NTASI_AIC_NATIVE_ALIAS_TAIL_VERSION, 1, entries, 1);
+    struct ntasi_aic_native_alias_table aliases;
+    struct ntasi_aic_native_layout layout = {0};
+    struct ntasi_aic_native_active_event active = {
+        .raw_event = UINT32_C(0x000104fa),
+        .flat_irq = 1274,
+        .valid = true,
+    };
+
+    assert(ntasi_aic_native_parse_alias_tail(tail, tail_length, &aliases) ==
+           NTASI_AIC_NATIVE_OK);
+    layout.aliases = aliases;
+
+    assert(ntasi_aic_native_active_event_matches_token(
+        &layout, &active, active.raw_event));
+    assert(ntasi_aic_native_active_event_matches_token(
+        &layout, &active, 37));
+    assert(!ntasi_aic_native_active_event_matches_token(
+        &layout, &active, 1274));
+    active.valid = false;
+    assert(!ntasi_aic_native_active_event_matches_token(
+        &layout, &active, 37));
+}
+
 static void test_alias_never_touches_sentinels(void)
 {
     struct ntasi_aic_native_alias entries[1] = {{37, 1274}};
@@ -230,6 +260,7 @@ static void test_transactional_ipi_active_lifetime(void)
     const uint32_t stale_generation = raw_ipi | (UINT32_C(2) << 24);
     struct ntasi_aic_native_layout layout = {0};
     struct ntasi_aic_native_active_event active = {0};
+    struct ntasi_aic_native_active_event nested = {0};
     struct ntasi_aic_native_begin_result result = {0};
     uint32_t ipi_class = UINT32_MAX;
 
@@ -240,7 +271,7 @@ static void test_transactional_ipi_active_lifetime(void)
     assert(result.ipi_carrier);
     assert(!active.valid);
 
-    /* First accept owns class 2 until its matching EOI commits it. */
+    /* First accept owns the Windows token until its matching EOI. */
     assert(ntasi_aic_native_begin_ipi_event(&active, raw_ipi, 2) ==
            NTASI_AIC_NATIVE_OK);
     assert(active.valid);
@@ -248,6 +279,19 @@ static void test_transactional_ipi_active_lifetime(void)
                                               &ipi_class) ==
            NTASI_AIC_NATIVE_OK);
     assert(ipi_class == 2);
+
+    /*
+     * Releasing the Fast-IPI wake at accept permits a distinct generation to
+     * carry a higher class while the first Windows token remains active.
+     */
+    assert(ntasi_aic_native_begin_ipi_event(&nested, stale_generation, 5) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_active_ipi_class(&nested, stale_generation,
+                                              &ipi_class) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ipi_class == 5);
+    assert(ntasi_aic_native_active_ipi_class(&active, raw_ipi, &ipi_class) ==
+           NTASI_AIC_NATIVE_OK);
 
     /* A transport retry is an observation of the same active class, not a pop. */
     assert(ntasi_aic_native_begin_ipi_event(&active, raw_ipi, 2) ==
@@ -266,6 +310,9 @@ static void test_transactional_ipi_active_lifetime(void)
     assert(ntasi_aic_native_complete_ipi_event(&active, stale_generation) ==
            NTASI_AIC_NATIVE_ERR_ACTIVE);
     assert(active.valid);
+    assert(ntasi_aic_native_complete_ipi_event(&nested, stale_generation) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(!nested.valid);
     assert(ntasi_aic_native_complete_ipi_event(&active, raw_ipi) ==
            NTASI_AIC_NATIVE_OK);
     assert(!active.valid);
@@ -275,6 +322,43 @@ static void test_transactional_ipi_active_lifetime(void)
            NTASI_AIC_NATIVE_OK);
     assert(ntasi_aic_native_complete_ipi_event(&active, raw_ipi) ==
            NTASI_AIC_NATIVE_OK);
+}
+
+static void test_nested_timer_active_lifetime(void)
+{
+    struct ntasi_aic2_csrt_v1 aic2 = ntasi_aic2_t6000_j316s_fixture();
+    struct ntasi_aic_native_firmware firmware;
+    struct ntasi_aic_native_layout layout;
+    struct ntasi_aic_native_active_event outer = {0};
+    struct ntasi_aic_native_active_event inner = {0};
+    struct ntasi_aic_native_begin_result result;
+    struct ntasi_aic_native_eoi_operation eoi;
+    const uint32_t raw_hardware = UINT32_C(0x000102a5);
+
+    assert(ntasi_aic_native_from_payload(&aic2, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+
+    /* A timer accepted inside a HID/peripheral transaction does not claim the
+     * hardware active slot. */
+    assert(ntasi_aic_native_begin_event(&layout, raw_hardware, &outer,
+                                        &result) == NTASI_AIC_NATIVE_OK);
+    assert(outer.valid);
+    assert(ntasi_aic_native_begin_event(&layout, NTASI_AIC_FIQ_GUEST_VIRT,
+                                        &inner, &result) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(!inner.valid && result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT);
+    inner.raw_event = NTASI_AIC_FIQ_GUEST_VIRT;
+    inner.flat_irq = NTASI_AIC_LINE_TIMER_VIRT;
+    inner.valid = true;
+    assert(ntasi_aic_native_complete_event(
+               &layout, &inner, NTASI_AIC_FIQ_GUEST_VIRT, false, &eoi) ==
+           NTASI_AIC_NATIVE_ERR_ACTIVE);
+
+    /* The outer hardware token remains independently completable. */
+    assert(ntasi_aic_native_complete_event(&layout, &outer, raw_hardware,
+                                           true, &eoi) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(!outer.valid && eoi.write_mask_clear);
 }
 
 int main(void)
@@ -334,12 +418,15 @@ int main(void)
 
     test_alias_empty_tail_is_identity();
     test_alias_both_way_mapping();
+    test_active_event_matches_raw_or_published_token();
     test_alias_never_touches_sentinels();
     test_alias_rejects_malformed_or_over_long();
     test_transactional_ipi_active_lifetime();
+    test_nested_timer_active_lifetime();
 
     puts("aic-native: AIC1/AIC2/AIC3 normalized HAL contract passed");
     puts("aic-native: published-GSIV/physical-AIC-line alias translation passed");
     puts("aic-native: transactional Fast-IPI active lifetime passed");
+    puts("aic-native: nested timer/peripheral active lifetime passed");
     return 0;
 }

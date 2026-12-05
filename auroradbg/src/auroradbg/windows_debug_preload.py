@@ -15,13 +15,13 @@ from pathlib import Path
 
 
 WINDOWS_READERS = (
-    "win_modules", "win_threads", "win_pnp", "win_irq", "win_proclist",
+    "win_modules", "win_cpu_states", "win_threads", "win_pnp", "win_irq", "win_proclist",
     "win_proc", "win_cmdline", "win_usermods", "win_vadmods", "win_trap",
     "win_exception_record", "win_usb_darts", "win_ans_liveness",
     "win_wireless_dart", "win_msi", "win_irq_arbiter", "win_aic_aliases",
     "win_ef", "win_capture_framebuffer", "win_push",
 )
-BUILTIN_SOURCE = Path(__file__).with_name("windows_kernel_readers.py")
+BUILTIN_SOURCE = Path(__file__).with_name("windows_kernel_readers.py").resolve()
 
 
 def _loaded_names(node: ast.AST) -> set[str]:

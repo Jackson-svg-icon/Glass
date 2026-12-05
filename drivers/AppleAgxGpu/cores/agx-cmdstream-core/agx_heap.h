@@ -16,6 +16,13 @@
 
 #define NTASI_AGX_HEAP_MAX_BLOCKS 128u
 #define NTASI_AGX_HEAP_MAX_NODES 512u
+#define NTASI_AGX_HEAP_FREE_WORDS (NTASI_AGX_HEAP_MAX_NODES / 64u)
+#define NTASI_AGX_HEAP_SLOT_NONE UINT16_MAX
+
+#if (NTASI_AGX_HEAP_MAX_NODES % 64u) != 0 || \
+    NTASI_AGX_HEAP_FREE_WORDS >= 64u
+#error "AGX heap free-slot bitmap constants are inconsistent"
+#endif
 
 enum ntasi_agx_heap_status {
     NTASI_AGX_HEAP_OK = 0,
@@ -81,11 +88,36 @@ struct ntasi_agx_heap {
     uint64_t next_reservation_sequence;
     uint64_t next_quarantine_sequence;
     uint64_t lifecycle_epoch;
+    uint64_t reserve_calls;
+    uint64_t reserve_node_scans;
+    uint64_t reserve_gap_scans;
+    uint64_t reserve_free_slot_scans;
+    bool reserve_census;
     uint32_t block_count;
     uint32_t active_count;
     uint32_t quarantine_count;
     struct ntasi_agx_heap_block blocks[NTASI_AGX_HEAP_MAX_BLOCKS];
     struct ntasi_agx_heap_node nodes[NTASI_AGX_HEAP_MAX_NODES];
+
+    /*
+     * Host-only indexes. The heap object is private to one compiled driver and
+     * every owner allocates it with sizeof. Tokens, allocations, backing
+     * requests, and all firmware-visible data keep their exact ABI.
+     *
+     * The two-level bitmap returns the lowest free token slot without a
+     * 512-node scan. The DVA links cover every non-free node, including
+     * quarantined nodes, in ascending address order. The quarantine links
+     * preserve retirement order without searching for the oldest object.
+     */
+    uint64_t free_slot_summary;
+    uint64_t free_slot_words[NTASI_AGX_HEAP_FREE_WORDS];
+    uint16_t occupied_head;
+    uint16_t occupied_tail;
+    uint16_t quarantine_head;
+    uint16_t quarantine_tail;
+    uint16_t dva_next[NTASI_AGX_HEAP_MAX_NODES];
+    uint16_t dva_previous[NTASI_AGX_HEAP_MAX_NODES];
+    uint16_t quarantine_next[NTASI_AGX_HEAP_MAX_NODES];
 };
 
 /* Captures the heap-growth boundary before a platform transaction begins.
@@ -146,6 +178,15 @@ int ntasi_agx_heap_publish_many(
 /* Rolls back only unpublished reservations. The complete set is preflighted
  * so an invalid later token cannot partially abort earlier reservations. */
 int ntasi_agx_heap_abort_many(
+    struct ntasi_agx_heap *heap,
+    const struct ntasi_agx_heap_token *tokens,
+    uint32_t count);
+
+/* Frees an exact published token set without entering firmware-cache
+ * quarantine. This is legal only when the platform can prove no pointer to
+ * any token crossed a firmware visibility boundary. The complete set is
+ * preflighted before mutation. */
+int ntasi_agx_heap_discard_published_unobserved_many(
     struct ntasi_agx_heap *heap,
     const struct ntasi_agx_heap_token *tokens,
     uint32_t count);

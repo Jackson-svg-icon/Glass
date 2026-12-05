@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 
 #include "../AppleDockChannel.h"
+#include "../AppleKeyboardFn.h"
 #include "../AppleMtpBootstrap.h"
 #include "../AppleMtpHid.h"
+#include "../AppleMtpPrebootHandoff.h"
 #include "../AppleMtpProtocol.h"
 #include "../AppleMtpStream.h"
 
@@ -233,14 +235,80 @@ TestControlBuildersAndAcks(void)
     assert(command.Kind == AppleMtpControlCommandEnable &&
            command.TargetInterface == 3U);
 
+    /*
+     * Power method 2 on the wire.  Apple's setInterfacePowerHasChanged is
+     * 40 02 <iface> <state> 01 <status le32>; the four-byte method-1 form this
+     * once built is rejected by M5-era firmware with kIOReturnBadArgument
+     * before any field is read, so the length and the method byte are the two
+     * things worth pinning here.
+     */
     assert(AppleMtpBuildResetInterfacePacket(
-               10, 3, 2, packet, sizeof(packet), &length) == AppleMtpSuccess);
+               10, 3, 2, APPLE_MTP_POWER_METHOD_TRANSACTIONAL,
+               APPLE_MTP_POWER_PHASE_HAS_CHANGED, 0U,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
     ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.PayloadLength == 9U);
+    assert(message.Payload[0] == APPLE_MTP_COMMAND_RESET_INTERFACE &&
+           message.Payload[1] == APPLE_MTP_POWER_METHOD_TRANSACTIONAL &&
+           message.Payload[2] == 3U && message.Payload[3] == 2U &&
+           message.Payload[4] == APPLE_MTP_POWER_PHASE_HAS_CHANGED &&
+           message.Payload[5] == 0U && message.Payload[6] == 0U &&
+           message.Payload[7] == 0U && message.Payload[8] == 0U);
     assert(AppleMtpParseControlCommand(&message, &command) == AppleMtpSuccess);
     assert(command.Kind == AppleMtpControlCommandReset &&
-           command.TargetInterface == 3U && command.ResetState == 2U);
+           command.TargetInterface == 3U && command.ResetState == 2U &&
+           command.PowerMethod == APPLE_MTP_POWER_METHOD_TRANSACTIONAL &&
+           command.PowerPhase == APPLE_MTP_POWER_PHASE_HAS_CHANGED &&
+           command.PowerStatus == 0U);
+
     assert(AppleMtpBuildResetInterfacePacket(
-               10, 3, 1, packet, sizeof(packet), &length) ==
+               10, 3, 0, APPLE_MTP_POWER_METHOD_TRANSACTIONAL,
+               APPLE_MTP_POWER_PHASE_WILL_CHANGE, 0U,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.Payload[3] == 0U &&
+           message.Payload[4] == APPLE_MTP_POWER_PHASE_WILL_CHANGE);
+
+    /* The status word round-trips little-endian. */
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 2, APPLE_MTP_POWER_METHOD_TRANSACTIONAL,
+               APPLE_MTP_POWER_PHASE_HAS_CHANGED, 0xdeadbeefU,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.Payload[5] == 0xefU && message.Payload[6] == 0xbeU &&
+           message.Payload[7] == 0xadU && message.Payload[8] == 0xdeU);
+    assert(AppleMtpParseControlCommand(&message, &command) == AppleMtpSuccess);
+    assert(command.PowerStatus == 0xdeadbeefU);
+
+    /* J414s/Asahi direct power transition: exactly 40 01 iface state. */
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 2, APPLE_MTP_POWER_METHOD_DIRECT,
+               APPLE_MTP_POWER_PHASE_WILL_CHANGE, 0U,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.PayloadLength == 4U &&
+           message.Payload[0] == APPLE_MTP_COMMAND_RESET_INTERFACE &&
+           message.Payload[1] == APPLE_MTP_POWER_METHOD_DIRECT &&
+           message.Payload[2] == 3U && message.Payload[3] == 2U);
+    assert(AppleMtpParseControlCommand(&message, &command) == AppleMtpSuccess);
+    assert(command.Kind == AppleMtpControlCommandReset &&
+           command.PowerMethod == APPLE_MTP_POWER_METHOD_DIRECT &&
+           command.PowerPhase == APPLE_MTP_POWER_PHASE_WILL_CHANGE &&
+           command.PowerStatus == 0U);
+
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 1, APPLE_MTP_POWER_METHOD_DIRECT,
+               APPLE_MTP_POWER_PHASE_WILL_CHANGE, 0U,
+               packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 2, APPLE_MTP_POWER_METHOD_TRANSACTIONAL, 2U, 0U,
+               packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 2, APPLE_MTP_POWER_METHOD_DIRECT,
+               APPLE_MTP_POWER_PHASE_HAS_CHANGED, 0U,
+               packet, sizeof(packet), &length) ==
            AppleMtpUnsupportedMessage);
 
     assert(AppleMtpBuildGetReportPacket(
@@ -444,9 +512,11 @@ TestBootstrapStateAndGpio(void)
     APPLE_MTP_BOOTSTRAP_CONTEXT keyboard;
     APPLE_MTP_BOOTSTRAP_CONTEXT stm;
     APPLE_MTP_BOOTSTRAP_CONTEXT touch;
+    APPLE_MTP_BOOTSTRAP_CONTEXT touchMethod2;
     APPLE_MTP_GPIO_REQUIREMENT controlGpio;
     APPLE_MTP_INIT_BLOCK_VIEW block;
     APPLE_MTP_GPIO_EVENT_VIEW event;
+    uint32_t connectionIndex;
 
     memset(&block, 0, sizeof(block));
     block.Type = APPLE_MTP_INIT_GPIO_REQUEST;
@@ -466,8 +536,18 @@ TestBootstrapStateAndGpio(void)
     block.StringLength = 9U;
     assert(AppleMtpRecordGpioRequirement(&controlGpio, &block) ==
            AppleMtpBootstrapSuccess);
+    assert(AppleMtpGpioConnectionIndex(
+               &controlGpio, &connectionIndex) == AppleMtpBootstrapSuccess &&
+           connectionIndex == APPLE_MTP_GPIO_CONNECTION_STM_RESET);
+    /* INIT token values vary by firmware generation; the exact name is the
+     * stable binding key and the tokens remain available for the ACK. */
+    controlGpio.Unknown = 0x55U;
+    controlGpio.Id = 0x44U;
+    assert(AppleMtpGpioConnectionIndex(
+               &controlGpio, &connectionIndex) == AppleMtpBootstrapSuccess &&
+           connectionIndex == APPLE_MTP_GPIO_CONNECTION_STM_RESET);
     event.Interface = 4U;
-    event.Gpio = 0xa8U;
+    event.Gpio = 0x44U;
     assert(AppleMtpGpioRequirementMatches(
                &controlGpio, 4U, &event) == AppleMtpBootstrapSuccess);
     event.Interface = 3U;
@@ -489,6 +569,9 @@ TestBootstrapStateAndGpio(void)
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapCommandComplete(
                &keyboard, AppleMtpBootstrapCommandEnable, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(keyboard.State == AppleMtpBootstrapReady);
+    assert(AppleMtpBootstrapRestart(&keyboard) ==
            AppleMtpBootstrapSuccess);
     assert(keyboard.State == AppleMtpBootstrapReady);
 
@@ -531,6 +614,15 @@ TestBootstrapStateAndGpio(void)
            touch.Gpio.Id == 0xa7U &&
            touch.Gpio.NameLength == sizeof(gpioName) - 1U &&
            memcmp(touch.Gpio.Name, gpioName, sizeof(gpioName) - 1U) == 0);
+    assert(AppleMtpBootstrapResourcesReady(&touch, 0, 0) ==
+           AppleMtpBootstrapMissingResource);
+    assert(touch.State == AppleMtpBootstrapFailed);
+    assert(AppleMtpBootstrapRestart(&touch) ==
+           AppleMtpBootstrapSuccess);
+    assert(touch.State == AppleMtpBootstrapNeedResources &&
+           touch.InterfaceKind == AppleMtpInterfaceMultiTouch &&
+           touch.Interface == 3U && touch.RequiresFirmware &&
+           touch.Gpio.Present && touch.Gpio.Id == 0xa7U);
     assert(AppleMtpBootstrapRecordGpio(&touch, &block) ==
            AppleMtpBootstrapInvalidGpio);
 
@@ -549,6 +641,7 @@ TestBootstrapStateAndGpio(void)
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapResourcesReady(&touch, 1, 1) ==
            AppleMtpBootstrapSuccess);
+    assert(touch.PowerMethod == APPLE_MTP_POWER_METHOD_DIRECT);
     assert(AppleMtpBootstrapCommandSent(
                &touch, AppleMtpBootstrapCommandEnable) ==
            AppleMtpBootstrapSuccess);
@@ -563,19 +656,27 @@ TestBootstrapStateAndGpio(void)
     assert(AppleMtpBootstrapCommandComplete(
                &touch, AppleMtpBootstrapCommandFirmware, 0U) ==
            AppleMtpBootstrapSuccess);
+    /* J414s follows Asahi: method 1 sends one command per reset state. */
+    assert(AppleMtpBootstrapNextCommand(&touch) ==
+           AppleMtpBootstrapCommandResetAssertWill);
     assert(AppleMtpBootstrapCommandSent(
-               &touch, AppleMtpBootstrapCommandResetAssert) ==
+               &touch, AppleMtpBootstrapCommandResetAssertWill) ==
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapCommandComplete(
-               &touch, AppleMtpBootstrapCommandResetAssert, 0U) ==
+               &touch, AppleMtpBootstrapCommandResetAssertWill, 0U) ==
            AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapNextCommand(&touch) ==
+           AppleMtpBootstrapCommandResetReleaseWill);
     assert(AppleMtpBootstrapCommandSent(
-               &touch, AppleMtpBootstrapCommandResetRelease) ==
+               &touch, AppleMtpBootstrapCommandResetReleaseWill) ==
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapCommandComplete(
-               &touch, AppleMtpBootstrapCommandResetRelease, 0U) ==
+               &touch, AppleMtpBootstrapCommandResetReleaseWill, 0U) ==
            AppleMtpBootstrapSuccess);
     assert(touch.State == AppleMtpBootstrapWaitReady);
+    assert(AppleMtpBootstrapCommandSent(
+               &touch, AppleMtpBootstrapCommandResetReleaseHas) ==
+           AppleMtpBootstrapInvalidState);
     assert(AppleMtpBootstrapMatchGpioEvent(&touch, &event) ==
            AppleMtpBootstrapSuccess);
     event.Gpio = 0xa8U;
@@ -585,6 +686,56 @@ TestBootstrapStateAndGpio(void)
     assert(AppleMtpBootstrapObserveReady(&touch, 3U) ==
            AppleMtpBootstrapSuccess);
     assert(touch.State == AppleMtpBootstrapReady);
+
+    /* A firmware endpoint without a reset GPIO retains M5 method 2. */
+    assert(AppleMtpBootstrapInitialize(
+               &touchMethod2, AppleMtpInterfaceMultiTouch, 3U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapResourcesReady(&touchMethod2, 1, 1) ==
+           AppleMtpBootstrapSuccess);
+    assert(touchMethod2.PowerMethod ==
+           APPLE_MTP_POWER_METHOD_TRANSACTIONAL);
+    assert(AppleMtpBootstrapCommandSent(
+               &touchMethod2, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touchMethod2, AppleMtpBootstrapCommandEnable, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &touchMethod2, AppleMtpBootstrapCommandFirmware) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touchMethod2, AppleMtpBootstrapCommandFirmware, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &touchMethod2, AppleMtpBootstrapCommandResetAssertWill) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touchMethod2, AppleMtpBootstrapCommandResetAssertWill, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapNextCommand(&touchMethod2) ==
+           AppleMtpBootstrapCommandResetAssertHas);
+    assert(AppleMtpBootstrapCommandSent(
+               &touchMethod2, AppleMtpBootstrapCommandResetAssertHas) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touchMethod2, AppleMtpBootstrapCommandResetAssertHas, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &touchMethod2, AppleMtpBootstrapCommandResetReleaseWill) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touchMethod2, AppleMtpBootstrapCommandResetReleaseWill, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapNextCommand(&touchMethod2) ==
+           AppleMtpBootstrapCommandResetReleaseHas);
+    assert(AppleMtpBootstrapCommandSent(
+               &touchMethod2, AppleMtpBootstrapCommandResetReleaseHas) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touchMethod2, AppleMtpBootstrapCommandResetReleaseHas, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(touchMethod2.State == AppleMtpBootstrapWaitReady);
 
     assert(AppleMtpBootstrapInitialize(
                &touch, AppleMtpInterfaceMultiTouch, 3U) ==
@@ -646,6 +797,7 @@ TestHidExtraction(void)
     static const uint8_t badId[] = { 0x85, 0x00 };
     static const uint8_t truncated[] = { 0xfe, 4, 1, 0xaa };
     static const uint8_t keyboard[] = { 7, 0x02, 0x04, 0, 0 };
+    static const uint8_t zeroId[] = { 0 };
     static const uint8_t touch[] = { 0x10, 1, 2, 3, 4, 5 };
     uint8_t packet[128];
     APPLE_DOCKCHANNEL_PACKET_VIEW packetView;
@@ -683,6 +835,19 @@ TestHidExtraction(void)
     assert(AppleMtpExtractKeyboardReport(
                &packetView, 2, 1, sizeof(keyboard) - 1U, &report) ==
            AppleMtpInvalidLength);
+
+    assert(AppleMtpBuildMessagePacket(
+               0x12U, 2, 2, AppleMtpInputReport, AppleMtpSetReport, 0,
+               zeroId, sizeof(zeroId), packet, sizeof(packet), &length) ==
+           AppleMtpSuccess);
+    assert(AppleDockChannelParsePacket(packet, length, &packetView) ==
+           AppleDockChannelSuccess);
+    memset(&report, 0xa5, sizeof(report));
+    assert(AppleMtpExtractKeyboardReport(
+               &packetView, 2, 1, sizeof(zeroId), &report) ==
+           AppleMtpMalformedMessage);
+    assert(report.WireReport == NULL && report.ReportPayload == NULL &&
+           report.WireReportLength == 0U && report.ReportPayloadLength == 0U);
 
     assert(AppleMtpBuildMessagePacket(
                0x12U, 2, 3, AppleMtpInputReport, AppleMtpSetReport, 0,
@@ -876,6 +1041,193 @@ TestCapturedEnableInterfaceAck(void)
     assert(message.Payload[0] == APPLE_MTP_COMMAND_ENABLE_INTERFACE);
 }
 
+static void
+TestPrebootHandoffValidation(void)
+{
+    APPLE_MTP_PREBOOT_HANDOFF handoff;
+
+    memset(&handoff, 0, sizeof(handoff));
+    assert(!AppleMtpPrebootHandoffValidate(&handoff));
+
+    handoff.Magic = APPLE_MTP_PREBOOT_HANDOFF_MAGIC;
+    handoff.Version = APPLE_MTP_PREBOOT_HANDOFF_VERSION;
+    handoff.Flags = APPLE_MTP_PREBOOT_FLAG_STM_READY |
+                    APPLE_MTP_PREBOOT_FLAG_KB_READY |
+                    APPLE_MTP_PREBOOT_FLAG_MT_READY;
+    handoff.InitStreamLen = 12U;
+    handoff.TxSeq[0] = 7U;
+    handoff.TxSeq[1] = 2U;
+    memcpy(handoff.InitStream, "AURORA-INIT!", 12U);
+    handoff.Crc32 = AppleMtpPrebootHandoffComputeCrc32(&handoff);
+    assert(AppleMtpPrebootHandoffValidate(&handoff));
+
+    handoff.InitStream[4] ^= 0x55U;
+    assert(!AppleMtpPrebootHandoffValidate(&handoff));
+    handoff.InitStream[4] ^= 0x55U;
+    assert(AppleMtpPrebootHandoffValidate(&handoff));
+
+    handoff.InitStreamLen = APPLE_MTP_PREBOOT_HANDOFF_MAX_INIT + 1U;
+    assert(!AppleMtpPrebootHandoffValidate(&handoff));
+}
+
+static void
+TestKeyboardFnTranslation(void)
+{
+    static const uint8_t baseDesc[] = {
+        0x05U, 0x01U, 0x09U, 0x06U, 0xA1U, 0x01U,
+        0x85U, 0x01U, 0x75U, 0x08U, 0x95U, 0x09U, 0x81U, 0x02U,
+        0xC0U
+    };
+    uint8_t desc[128];
+    size_t newLen = 0U;
+    int usesIds = 0;
+    APPLE_KBD_FN_STATE state;
+    APPLE_KBD_FN_OUTPUT out;
+    uint8_t r[APPLE_KBD_FN_KEYBOARD_REPORT_LEN];
+
+    /* Descriptor augmentation appends Report ID 0x53 Consumer TLC cleanly. */
+    memcpy(desc, baseDesc, sizeof(baseDesc));
+    assert(AppleKeyboardFnAugmentDescriptor(
+               desc, sizeof(baseDesc), sizeof(desc), &newLen) == 1);
+    assert(newLen > sizeof(baseDesc));
+    assert(AppleMtpHidDescriptorUsesReportIds(desc, newLen, &usesIds) ==
+           AppleMtpSuccess);
+    assert(usesIds == 1);
+    /* Reject too-small capacity cleanly. */
+    assert(AppleKeyboardFnAugmentDescriptor(
+               desc, sizeof(baseDesc), sizeof(baseDesc) + 4U, &newLen) == 0);
+
+    /* Non-keyboard reports return 0 (pass through untouched). */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x52U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 0);
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, 8U, &out) == 0);
+
+    /* F1/F2 emit Display Brightness Decrement / Increment on Report ID 0x53. */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[3] = 0x3AU; /* F1 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x00U);
+    assert(out.EmitConsumer == 1);
+    assert(out.ConsumerReport[0] == APPLE_KBD_FN_REPORT_ID_CONSUMER);
+    assert(out.ConsumerReport[1] == (APPLE_KBD_CONS_BRIGHTNESS_DEC & 0xFFU));
+    assert(out.ConsumerReport[2] == 0U);
+    /* Release clears Consumer Control report. */
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitConsumer == 1);
+    assert(out.ConsumerReport[1] == 0U && out.ConsumerReport[2] == 0U);
+
+    /* F2 Brightness Up + F12 Volume Up simultaneously. */
+    r[3] = 0x3BU; /* F2 */
+    r[4] = 0x45U; /* F12 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitConsumer == 1);
+    assert((uint16_t)(out.ConsumerReport[1] | (out.ConsumerReport[2] << 8)) ==
+           (APPLE_KBD_CONS_BRIGHTNESS_INC | APPLE_KBD_CONS_VOL_INC));
+    r[3] = 0x00U;
+    r[4] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitConsumer == 1);
+    assert(out.ConsumerReport[1] == 0U && out.ConsumerReport[2] == 0U);
+
+    /* F3 -> Win+Tab, F4 -> Win+S. */
+    r[3] = 0x3CU; /* F3 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x08U && out.KeyboardReport[3] == 0x2BU);
+    assert(out.EmitConsumer == 0);
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x00U && out.KeyboardReport[3] == 0x00U);
+
+    r[3] = 0x3DU; /* F4 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x08U && out.KeyboardReport[3] == 0x16U);
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+
+    /* Alt+F4 passes through raw F4 (does not open Search). */
+    r[1] = 0x04U; /* Left Alt */
+    r[3] = 0x3DU; /* F4 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x04U && out.KeyboardReport[3] == 0x3DU);
+    assert(out.EmitConsumer == 0);
+    r[1] = 0x00U;
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+
+    /* Fn+F1 sends raw F1, and releasing Fn before F1 stays latched raw! */
+    r[3] = 0x3AU; /* F1 */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x3AU && out.EmitConsumer == 0);
+    r[9] = 0x00U; /* release Fn while F1 still held */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x3AU && out.EmitConsumer == 0);
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x00U && out.EmitConsumer == 0);
+
+    /* F5/F6 drive keyboard backlight step edges + hold-repeat dir. */
+    r[3] = 0x3FU; /* F6 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x00U);
+    assert(out.KblStepDelta == 1 && out.KblRepeatDir == 1);
+    /* Repeated packet while held does not double-fire press edge. */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KblStepDelta == 0 && out.KblRepeatDir == 1);
+    r[3] = 0x3EU; /* switch to F5 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KblStepDelta == -1 && out.KblRepeatDir == -1);
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KblStepDelta == 0 && out.KblRepeatDir == 0);
+
+    /* Fn+Backspace -> Delete, Fn+Arrows -> Home/End/PgUp/PgDn with latch. */
+    r[3] = 0x2AU; /* Backspace */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x4CU); /* Delete */
+    r[9] = 0x00U; /* release Fn early: stays Delete until key up */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x4CU);
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x00U);
+
+    r[3] = 0x52U; /* Up + Fn -> PageUp */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x4BU);
+    r[3] = 0x00U;
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+
+    /* FnMode=2 (F-keys first): plain F11 is raw F11, Fn+F11 is Volume Down. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_FKEYS_FIRST);
+    r[3] = 0x44U; /* F11 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x44U && out.EmitConsumer == 0);
+    r[3] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    r[3] = 0x44U;
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[3] == 0x00U && out.EmitConsumer == 1);
+    assert((uint16_t)(out.ConsumerReport[1] | (out.ConsumerReport[2] << 8)) ==
+           APPLE_KBD_CONS_VOL_DEC);
+
+    /* Rollover error report passes through verbatim. */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    memset(&r[3], 0x01U, 6U);
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+}
+
 int
 main(void)
 {
@@ -891,6 +1243,8 @@ main(void)
     TestActuatorBootstrapAndExtraction();
     TestMalformedSubmessages();
     TestCapturedEnableInterfaceAck();
+    TestPrebootHandoffValidation();
+    TestKeyboardFnTranslation();
     puts("AppleMtpHid host tests passed");
     return 0;
 }

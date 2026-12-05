@@ -272,6 +272,135 @@ bool ntasi_ans_controller_handle_interrupt(
            !queue_head_ready(&controller->admin);
 }
 
+bool ntasi_ans_controller_handle_admin_interrupt(
+    struct ntasi_ans_controller *controller)
+{
+    if (controller == NULL || !controller->enabled ||
+        controller->hw == NULL)
+        return false;
+
+    return queue_stash_hardware_completion(controller, &controller->admin);
+}
+
+bool ntasi_ans_controller_queues_idle(
+    const struct ntasi_ans_controller *controller)
+{
+    if (controller == NULL || !controller->enabled)
+        return false;
+
+    return !queue_head_ready(&controller->io) &&
+           !queue_head_ready(&controller->admin);
+}
+
+int ntasi_ans_controller_submit_io_async(
+    struct ntasi_ans_controller *controller,
+    uint8_t tag,
+    const struct ntasi_ans_sqe *command,
+    enum ntasi_ans_dma_direction direction)
+{
+    struct ntasi_ans_controller_queue *queue;
+    struct ntasi_ans_sqe *slot;
+    uint8_t *command_base;
+
+    if (controller == NULL || command == NULL ||
+        controller->ops.write32 == NULL || controller->hw == NULL ||
+        controller->slots == 0 || (uint32_t)tag >= controller->slots ||
+        (direction != NTASI_ANS_DMA_FROM_DEVICE &&
+         direction != NTASI_ANS_DMA_TO_DEVICE))
+        return NTASI_ANS_CONTROLLER_ERR_ARGUMENT;
+    if (!controller->enabled || !controller->io_queues_created)
+        return NTASI_ANS_CONTROLLER_ERR_NOT_STARTED;
+
+    queue = &controller->io;
+    command_base = queue->memory.commands;
+    if (controller->hw->submission_mode ==
+        NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
+        slot = (struct ntasi_ans_sqe *)(command_base +
+                                        (size_t)tag * queue->command_stride);
+    } else {
+        slot = (struct ntasi_ans_sqe *)(command_base +
+            (size_t)queue->submission_tail * queue->command_stride);
+    }
+    *slot = *command;
+    slot->tag = tag;
+    slot->rsvd = 0;
+    if (controller->hw->submission_mode ==
+        NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
+        ntasi_ans_tcb_fill(&queue->memory.tcbs[tag], slot, direction);
+    }
+    dma_write_barrier(controller);
+    if (controller->hw->submission_mode ==
+        NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
+        write32(controller, ntasi_ans_sq_db_off(false), tag);
+    } else {
+        queue->submission_tail++;
+        if (queue->submission_tail == queue->depth)
+            queue->submission_tail = 0;
+        write32(controller, ntasi_ans_conventional_sq_db_off(false),
+                queue->submission_tail);
+    }
+    return NTASI_ANS_CONTROLLER_OK;
+}
+
+uint32_t ntasi_ans_controller_drain_io_completions(
+    struct ntasi_ans_controller *controller,
+    struct ntasi_ans_io_completion *completions,
+    uint32_t max_count)
+{
+    struct ntasi_ans_controller_queue *queue;
+    uint32_t drained = 0;
+
+    if (controller == NULL || completions == NULL || max_count == 0 ||
+        !controller->enabled || !controller->io_queues_created ||
+        controller->hw == NULL)
+        return 0;
+
+    queue = &controller->io;
+    if (queue->memory.completions == NULL || queue->depth == 0)
+        return 0;
+
+    while (drained < max_count && queue->completion.head < queue->depth) {
+        struct ntasi_ans_cqe *entry =
+            &queue->memory.completions[queue->completion.head];
+        struct ntasi_ans_cqe cqe;
+        uint16_t status;
+        uint32_t tcb_status = 0;
+
+        memcpy(&status, &entry->status, sizeof(status));
+        if (!ntasi_ans_cqe_ready(status, queue->completion.phase))
+            break;
+        dma_read_barrier(controller);
+        memcpy(&cqe, entry, sizeof(cqe));
+        if (cqe.status != status ||
+            !ntasi_ans_cqe_ready(cqe.status, queue->completion.phase))
+            break;
+
+        if (controller->hw->submission_mode ==
+            NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
+            write32(controller, NTASI_ANS_REG_NVMMU_TCB_INVAL, cqe.tag);
+            tcb_status = read32(controller, NTASI_ANS_REG_NVMMU_TCB_STAT);
+        }
+        ntasi_ans_cq_advance(&queue->completion, queue->depth);
+        completions[drained].tag = cqe.tag;
+        completions[drained].status = cqe.status;
+        completions[drained].tcb_status = tcb_status;
+        completions[drained].result = cqe.result;
+        drained++;
+    }
+
+    if (drained > 0) {
+        controller->last_queue_admin = 0u;
+        controller->last_cq_head = queue->completion.head;
+        controller->last_cq_phase = queue->completion.phase ? 1u : 0u;
+        controller->last_completion_tag = completions[drained - 1u].tag;
+        controller->last_completion_status = completions[drained - 1u].status;
+        controller->last_tcb_status = completions[drained - 1u].tcb_status;
+        write32(controller, ntasi_ans_cq_db_off(false),
+                queue->completion.head);
+    }
+    return drained;
+}
+
 int ntasi_ans_controller_execute(
     struct ntasi_ans_controller *controller,
     struct ntasi_ans_controller_queue *queue,
@@ -474,14 +603,19 @@ int ntasi_ans_controller_start_variant(
         if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
                            NTASI_ANS_REG_LINEAR_SQ_CTRL))
             return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
-        value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
-        write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
-                value | NTASI_ANS_LINEAR_SQ_EN);
-        value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
-        write32(controller, NTASI_ANS_REG_UNKNOWN_CTRL,
-                value & ~NTASI_ANS_UNKCTRL_PRP_NULL_CHECK);
-        write32(controller, NTASI_ANS_REG_MAX_PEND_CMDS,
-                ntasi_ans_max_pend_cmds(slots));
+        if (hw->linear_sq_ctrl_present) {
+            value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
+            write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
+                    value | NTASI_ANS_LINEAR_SQ_EN);
+        }
+        if (hw->prp_null_check_ctrl_present) {
+            value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
+            write32(controller, NTASI_ANS_REG_UNKNOWN_CTRL,
+                    value & ~NTASI_ANS_UNKCTRL_PRP_NULL_CHECK);
+        }
+        if (hw->max_pend_cmds_ctrl_present)
+            write32(controller, NTASI_ANS_REG_MAX_PEND_CMDS,
+                    ntasi_ans_max_pend_cmds(slots));
         write32(controller, NTASI_ANS_REG_NVMMU_NUM,
                 ntasi_ans_nvmmu_num(slots));
     }
@@ -517,6 +651,31 @@ int ntasi_ans_controller_start_variant(
                       admin->tcbs_dma);
         write64_lo_hi(controller, NTASI_ANS_REG_NVMMU_IOSQ_BASE,
                       io->tcbs_dma);
+        if (hw->secure_io_queue_registers) {
+            /* Match the ordering used by Apple's SPTM path and m1n1: queue
+             * geometry, completion queue, then submission queue, with an
+             * ordering barrier after each low/high register write. */
+            controller->last_substage =
+                NTASI_ANS_SUBSTAGE_SECURE_IO_QUEUE_PROGRAM;
+            if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
+                               NTASI_ANS_REG_SECURE_IOQA))
+                return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
+            write32(controller, NTASI_ANS_REG_SECURE_IOQA,
+                    ntasi_ans_aqa(slots));
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOCQ_ADDR,
+                    (uint32_t)io->completions_dma);
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOCQ_ADDR + 4u,
+                    (uint32_t)(io->completions_dma >> 32));
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOSQ_ADDR,
+                    (uint32_t)io->commands_dma);
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOSQ_ADDR + 4u,
+                    (uint32_t)(io->commands_dma >> 32));
+            dma_write_barrier(controller);
+        }
     }
 
     /*

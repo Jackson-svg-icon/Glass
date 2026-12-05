@@ -84,10 +84,23 @@ echo "-- generation-neutral native HAL contract --"
 build_and_run "$compiler" aic_target \
     aic_target.c tests/test_aic_target.c --
 build_and_run "$compiler" aic_forward_queue \
-    aic_target.c tests/test_aic_forward_queue.c --
+    aic_target.c tests/test_aic_forward_queue.c -- \
+    -pthread
 build_and_run "$compiler" aic_native \
     aic1_layout.c aic1_platform.c aic2_layout.c aic2_platform.c \
     aic3_layout.c aic3_platform.c aic_native.c tests/test_aic_native.c --
+build_and_run "$compiler" aic_native_transport \
+    aic_native_transport.c tests/test_aic_native_transport.c --
+build_and_run "$compiler" aic_native_doorbell \
+    aic_native_doorbell.c tests/test_aic_native_doorbell.c --
+build_and_run "$compiler" aic_timer_priority_bridge \
+    tests/test_aic_timer_priority_bridge.c --
+
+echo "-- dynamic ntoskrnl resolution --"
+build_and_run "$compiler" nt_kernel_resolve \
+    nt_kernel_resolve.c tests/test_nt_kernel_resolve.c --
+build_only "$compiler" nt_resolve_check \
+    nt_kernel_resolve.c nt_resolve_check.c --
 
 echo "-- vGIC-under-EL2 track --"
 build_and_run "$compiler" vgic_lr_model \
@@ -133,12 +146,21 @@ if command -v clang >/dev/null 2>&1; then
         aic1_layout.c aic1_platform.c aic2_layout.c aic2_platform.c \
         aic3_layout.c aic3_platform.c aic_native.c tests/test_aic_native.c -- \
         -fsanitize=address,undefined
+    build_and_run clang aic_native_transport-sanitize \
+        aic_native_transport.c tests/test_aic_native_transport.c -- \
+        -fsanitize=address,undefined
+    build_and_run clang aic_native_doorbell-sanitize \
+        aic_native_doorbell.c tests/test_aic_native_doorbell.c -- \
+        -fsanitize=address,undefined
+    build_and_run clang aic_timer_priority_bridge-sanitize \
+        tests/test_aic_timer_priority_bridge.c -- \
+        -fsanitize=address,undefined
     build_and_run clang aic_target-sanitize \
         aic_target.c tests/test_aic_target.c -- \
         -fsanitize=address,undefined
     build_and_run clang aic_forward_queue-sanitize \
         aic_target.c tests/test_aic_forward_queue.c -- \
-        -fsanitize=address,undefined
+        -fsanitize=address,undefined -pthread
     build_and_run clang vgic_lr_model-sanitize \
         vgic_lr_model.c tests/test_vgic_lr_model.c -- \
         -fsanitize=address,undefined
@@ -148,6 +170,45 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang vgic_acpi-sanitize \
         vgic_acpi.c tests/test_vgic_acpi.c -- \
         -fsanitize=address,undefined
+    build_and_run clang nt_kernel_resolve-sanitize \
+        nt_kernel_resolve.c tests/test_nt_kernel_resolve.c -- \
+        -fsanitize=address,undefined
+fi
+
+# --- real-kernel corpus gate ----------------------------------------------
+# The synthetic tests above prove each matcher in isolation; only a real
+# ntoskrnl.exe proves the matchers are unique against 11 MB of unrelated code.
+# Point AURORA_NT_KERNEL_CORPUS at a directory of ntoskrnl.exe images (nested
+# directories are searched) to run every one of them. Builds listed in
+# nt_resolve_check's table are asserted field by field; any other build must
+# still resolve cleanly and unambiguously.  Skipped, not failed, when no
+# corpus is available, so the suite still runs on a machine without one.
+corpus_dirs="${AURORA_NT_KERNEL_CORPUS:-}"
+if [ -z "$corpus_dirs" ]; then
+    # Every known location is searched, not just the first: the whole value of
+    # this gate is running the resolver over more than one build.
+    for candidate in \
+        "$root/../../build/nt-kernel-corpus" \
+        "$(cd "$root/../../.." && pwd)/../Asahi/windows-on-apple-silicon/artifacts/windows-kernel"
+    do
+        if [ -d "$candidate" ]; then
+            corpus_dirs="$corpus_dirs $candidate"
+        fi
+    done
+fi
+found=0
+for corpus in $corpus_dirs; do
+    [ -d "$corpus" ] || continue
+    # shellcheck disable=SC2044
+    for kernel in $(find "$corpus" -iname 'ntoskrnl*.exe' | sort); do
+        found=$((found + 1))
+        "$out/nt_resolve_check" "$kernel"
+    done
+done
+if [ "$found" -eq 0 ]; then
+    printf 'nt-resolve: SKIP corpus gate (set AURORA_NT_KERNEL_CORPUS)\n'
+else
+    printf 'nt-resolve: %d kernel image(s) checked\n' "$found"
 fi
 
 # --- published-GSIV allocation proof --------------------------------------

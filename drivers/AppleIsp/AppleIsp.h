@@ -58,6 +58,8 @@
 #include "AppleIspCore.h"
 #include "AppleIspIovaCore.h"
 #include "AppleIspIpcCore.h"
+#include "AppleIspStreamCore.h"
+#include "AppleIspT8142.h"
 #include "../AppleDart/AppleDartCore.h"
 
 #define NTASI_ISP_POOL_TAG 'psIA' /* "AIsp" */
@@ -112,11 +114,29 @@ typedef enum _NTASI_ISP_PHASE {
     NtasiIspPhaseSensorIdentified,
     NtasiIspPhaseConfigSelected,
     NtasiIspPhaseCaptureConfigured,
+    /* Frame buffers allocated, DART-mapped and handed to the firmware.  This
+     * is a distinct phase from Streaming because it happens BEFORE CH_START --
+     * the reference submits the first batch and only then starts the channel
+     * (isp-v4l2.c:344-360), and "we could not allocate 4 MiB of contiguous
+     * memory" must not be reported as "the firmware refused to start". */
+    NtasiIspPhaseBuffersSubmitted,
     NtasiIspPhaseStreaming,
+    /* The firmware handed a buffer back on BUF_T2H.  THE measurement that says
+     * the frame loop closed; everything before it is the host talking to
+     * itself. */
+    NtasiIspPhaseFirstBufferReturned,
+    /* ...and that buffer came back flagged RENDER, i.e. with valid contents. */
+    NtasiIspPhaseFirstFrameRendered,
     NtasiIspPhaseCount
 } NTASI_ISP_PHASE;
 
-#define NTASI_ISP_TELEMETRY_VERSION 1u
+/*
+ * Version 2 adds the frame-loop counters and the luma instrument.  Bumped, not
+ * extended in place: a decoder that reads a v1 record and a v2 record with the
+ * same version number would silently mis-report the new fields as zero on the
+ * one boot they were added to answer.
+ */
+#define NTASI_ISP_TELEMETRY_VERSION 2u
 
 typedef struct _NTASI_ISP_TELEMETRY {
     ULONG Version;
@@ -147,11 +167,68 @@ typedef struct _NTASI_ISP_TELEMETRY {
     ULONG FramesDropped;
     ULONG CommandTimeouts;
 
+    /*
+     * The frame loop, counted at each stage it can fail at.  These four are
+     * deliberately separate rather than one "frames" number, because each gap
+     * between them names a different bug:
+     *
+     *   Submitted   > 0, Returned  == 0 -- the firmware never finished a frame:
+     *                                      wrong pool type, or the sensor never
+     *                                      lit up, or CH_START did nothing.
+     *   Returned    > 0, Rendered  == 0 -- buffers come back but always flagged
+     *                                      something other than RENDER: the
+     *                                      contents are not valid.
+     *   Rendered    > 0, Delivered == 0 -- frames are arriving and nothing is
+     *                                      reading them: no KS client, or the
+     *                                      Process handler is not being called.
+     *   Unmatched   > 0                 -- a returned IOVA matched no slot,
+     *                                      which is the low-32-bit rule going
+     *                                      wrong.  Should always be 0.
+     */
+    ULONG BuffersSubmitted;
+    ULONG BuffersReturned;
+    ULONG FramesRendered;
+    ULONG ReturnsUnmatched;
+    ULONG SubmitFailures;
+    ULONG ShortKsBuffers;   /* a KS buffer smaller than the frame */
+    /* Process calls that ended with frames ready and no client buffer to put
+     * them in.  Distinguishes "the camera is not producing" from "the
+     * application is not collecting", which FramesDelivered alone cannot. */
+    ULONG ClientStarved;
+
+    /*
+     * The luma instrument, from the most recent delivered frame.  On a machine
+     * with no working display driver this is the only way to tell "a frame
+     * arrived" from "a frame arrived with an image in it": an all-zero frame
+     * means the firmware returned a buffer it never wrote.
+     * LumaMean/Min/Max are 0/255/0 until the first frame.
+     */
+    ULONG LumaValid;
+    ULONG LumaMean;
+    ULONG LumaMin;
+    ULONG LumaMax;
+
+    /* What the firmware said it rendered, from isp_bufexc_stat.  Compare with
+     * the mode's output size: a mismatch means the crop/output config did not
+     * take, which is otherwise invisible. */
+    ULONG BesWidth;
+    ULONG BesHeight;
+
     /* Static posture, so a reader does not have to trust the build. */
     ULONG ConfigIndexPinned;    /* always 1: CAMERA_CONFIG_SELECT is 0-only */
     ULONG PublishedModeCount;   /* always 5: landscape only */
     ULONG InterruptConnected;
     ULONG Gsiv;
+    /* 0 always, in this revision: the IMX558 setfile is Apple-proprietary and
+     * is not shipped.  The reference treats its absence as non-fatal (isp-cam.c
+     * :348-355) -- frames still arrive, without lens-shading or colour
+     * calibration.  Recorded so a washed-out picture is not mistaken for a bug
+     * in the frame loop. */
+    ULONG CalibrationLoaded;
+    /* 1 when the poll timer is what drains BUF_T2H, which is the expected
+     * state on this machine -- the AIC line has never been observed to fire. */
+    ULONG PollTimerActive;
+    ULONG ServiceTicks;
 } NTASI_ISP_TELEMETRY, *PNTASI_ISP_TELEMETRY;
 
 /*
@@ -160,8 +237,7 @@ typedef struct _NTASI_ISP_TELEMETRY {
  * KsSynchronousDeviceControl without a kernel debugger attached.
  *
  * {0d5b2f21-9e31-4f7a-9c2e-4b1f1c9a5d80}
- */
-/*
+ *
  * Declared, not DEFINE_GUIDSTRUCT'd.  ks.h's DEFINE_GUIDSTRUCT only emits a
  * declaration unless INITGUID is set, and setting INITGUID here would emit
  * every GUID in ks.h and ksmedia.h into this driver's image to obtain one.
@@ -201,6 +277,55 @@ typedef struct _NTASI_ISP_SURFACE {
 #define NTASI_ISP_FRAME_BUFFERS 4u
 
 /*
+ * Meta buffers, and why there are four times as many of them as frames.
+ *
+ * The firmware fills these with its own 3A statistics and the host never reads
+ * them; the only requirement is that it never runs out.  The reference keeps
+ * ISP_MAX_BUFFERS of them (isp-v4l2.c isp->meta_surfs[]) while capping frames
+ * at whatever userspace asked for, so meta and render pool depths are two
+ * numbers, not one.  Each is ISP_META_SIZE (0x4840) rounded up to a DART page
+ * so every slot stays 16 KiB aligned inside one allocation -- 16 * 0x8000 is
+ * 512 KiB, which is cheap enough not to be worth sub-page packing.
+ */
+#define NTASI_ISP_META_BUFFERS NTASI_ISP_MAX_BUFFERS
+#define NTASI_ISP_META_STRIDE                                                      \
+    (((NTASI_ISP_META_SIZE + NTASI_ISP_DART_PAGE_SIZE - 1u) /                      \
+      NTASI_ISP_DART_PAGE_SIZE) *                                                  \
+     NTASI_ISP_DART_PAGE_SIZE)
+
+/*
+ * Surfaces the firmware asks for at run time over SHAREDMALLOC.  Retained
+ * rather than leaked, for two reasons that are really one: the buffer-return
+ * list arrives as an IOVA into one of them, so the host needs its virtual
+ * address to read the list at all, and a surface whose address is remembered
+ * can also be freed at teardown instead of lost until reboot.
+ *
+ * The firmware asks for a handful (a log ring, the 0xc000 return surface, and
+ * some MISC scratch).  Sixteen is generous; exhausting it refuses the
+ * allocation rather than growing an array at DISPATCH_LEVEL.
+ */
+#define NTASI_ISP_SHARED_SURFACES_MAX NTASI_ISP_T8142_SHARED_MAX
+
+/*
+ * How often the service thread wakes when nothing else has poked it.  The AIC
+ * line is connected but has never been seen to fire on this machine, so this
+ * poll is what actually drains BUF_T2H.  4 ms is ~8 wakeups per frame at 30
+ * fps: fast enough that the poll adds under half a frame of latency, slow
+ * enough that an idle camera costs 250 short PASSIVE_LEVEL passes a second.
+ */
+#define NTASI_ISP_SERVICE_POLL_MS 4u
+
+/* How long the stop path waits for the firmware to give every buffer back
+ * after CISP_CMD_CH_BUFFER_RETURN.  Expiry is logged, not fatal. */
+#define NTASI_ISP_STREAM_DRAIN_MS 50u
+
+/* How long a BUF_H2T submission waits for its acknowledgement.  Shorter than
+ * the 3 s CISP timeout: a submission that has not been taken in a tenth of a
+ * second means the firmware has stopped consuming buffers, and blocking a
+ * capture pin for three seconds to discover that helps nobody. */
+#define NTASI_ISP_SUBMIT_TIMEOUT_MS 100u
+
+/*
  * Ceiling on L2 tables.  apple,dart-vm-size is 0xa0000000 and one L2 covers
  * 32 MiB, so a complete aperture would want 80 of them.  This driver maps far
  * less than that -- the IPC and data surfaces, a meta pool and four frames,
@@ -208,6 +333,19 @@ typedef struct _NTASI_ISP_SURFACE {
  * clean failure rather than an allocation at raised IRQL.
  */
 #define NTASI_ISP_DART_L2_TABLES_MAX 8u
+
+/*
+ * The pool depths are stated in four places -- here, the two
+ * CISP_CMD_CH_BUFFER_POOL_CONFIG_SET calls, the slot tables, and the
+ * submission builder's own ceilings -- and the firmware's response to a
+ * mismatch is to time out rather than to complain.  These are the build-time
+ * checks that keep the four in agreement.
+ */
+C_ASSERT(NTASI_ISP_FRAME_BUFFERS <= NTASI_ISP_STREAM_MAX_FRAMES);
+C_ASSERT(NTASI_ISP_FRAME_BUFFERS >= NTASI_ISP_MIN_BUFFERS);
+C_ASSERT(NTASI_ISP_META_BUFFERS <= NTASI_ISP_STREAM_META_BUFFERS);
+C_ASSERT(NTASI_ISP_META_STRIDE >= NTASI_ISP_META_SIZE);
+C_ASSERT((NTASI_ISP_META_STRIDE % NTASI_ISP_DART_PAGE_SIZE) == 0u);
 
 /* ------------------------------------------------------------- device state */
 
@@ -251,6 +389,15 @@ typedef struct _NTASI_ISP_DEVICE {
     NTASI_ISP_SURFACE CommandSurface; /* not separate: a view into IpcSurface */
     NTASI_ISP_SURFACE Frame[NTASI_ISP_FRAME_BUFFERS];
     NTASI_ISP_SURFACE MetaSurface;
+    NTASI_ISP_SURFACE CapMetaSurface;
+
+    BOOLEAN IsT8142;
+    APPLE_ISP_T8142_STATE T8142;
+
+    /* SHAREDMALLOC surfaces, kept so the buffer-return list can be read out of
+     * one of them and so all of them can be freed at teardown. */
+    NTASI_ISP_SURFACE SharedSurface[NTASI_ISP_SHARED_SURFACES_MAX];
+    ULONG SharedSurfaceCount;
 
     struct ntasi_isp_stage2_layout Layout;
     struct ntasi_isp_channel_table Channels;
@@ -269,6 +416,53 @@ typedef struct _NTASI_ISP_DEVICE {
     PKSPIN CapturePin;
     ULONG ActiveModeIndex;
     BOOLEAN Streaming;
+
+    /* ------------------------------------------------------- the frame loop */
+
+    /* Geometry of the mode the surfaces below were sized for.  Recomputed at
+     * every allocation rather than cached from the pin's format, because the
+     * plane offsets are what the submission encodes and they must come from
+     * the same place the allocation size did. */
+    struct ntasi_isp_frame_geometry Geometry;
+    BOOLEAN SurfacesAllocated;
+
+    struct ntasi_isp_stream_slot MetaSlot[NTASI_ISP_META_BUFFERS];
+    struct ntasi_isp_stream_slot CapMetaSlot[NTASI_ISP_T8142_CAPMETA_BUFFERS];
+    struct ntasi_isp_stream_slot FrameSlot[NTASI_ISP_FRAME_BUFFERS];
+
+    /*
+     * Frames the firmware has handed back with valid contents, oldest first,
+     * waiting for the Process handler to copy them out.  A ring rather than a
+     * "newest wins" single slot: dropping an already-rendered frame to hold a
+     * newer one costs the same memory and loses motion.
+     */
+    ULONG ReadyQueue[NTASI_ISP_FRAME_BUFFERS];
+    ULONG ReadyHead;
+    ULONG ReadyCount;
+
+    /* Set by the return path, cleared by the service thread, meaning "some
+     * slot is free and the firmware does not have it". */
+    LONG ResubmitPending;
+
+    /*
+     * Everything that touches the firmware rings runs on this one thread at
+     * PASSIVE_LEVEL.  The ISR/DPC and the poll timer only signal it, and the
+     * Process handler only frees slots and signals it -- so the rings have
+     * exactly one writer outside of AppleIspCommandSend, which serialises
+     * against it on CommandLock.
+     */
+    PVOID ServiceThread;
+    KEVENT ServiceWake;
+    KEVENT ServiceExit;
+    BOOLEAN ServiceRunning;
+    KTIMER PollTimer;
+    KDPC PollDpc;
+    BOOLEAN PollActive;
+
+    /* KeQueryInterruptTime() at the moment the pin entered RUN, so the
+     * presentation times handed to KS start near zero instead of at machine
+     * uptime. */
+    ULONGLONG StreamStartTime;
 } NTASI_ISP_DEVICE, *PNTASI_ISP_DEVICE;
 
 /* ------------------------------------------------------------------ helpers */
@@ -331,8 +525,34 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspCommandSend(_Inout_ PNTASI_ISP_DEVICE Device, _In_ ULONG InSize,
                              _In_ ULONG OutSize);
 
-/* Drain every firmware-to-host channel once.  Safe to call from a DPC. */
+/*
+ * Drain every firmware-to-host channel once, including the buffer returns on
+ * BUF_T2H.  PASSIVE_LEVEL only: a SHAREDMALLOC request is answered with
+ * MmAllocateContiguousMemory, and the frame return path reads a whole luma
+ * plane.  Serialises on CommandLock, which AppleIspCommandSend also holds, so
+ * the two never interleave on a ring.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device);
+
+/* Milliseconds, at PASSIVE_LEVEL.  Shared with the stream layer. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDelayMs(_In_ ULONG Milliseconds);
+
+/* Raw ring access, shared with AppleIspStream.c.  The caller owns
+ * CommandLock; none of these takes it. */
+VOID AppleIspRingDoorbell(_In_ PNTASI_ISP_DEVICE Device,
+                          _In_ const struct ntasi_isp_channel *Channel);
+VOID AppleIspReadMessage(_In_ PNTASI_ISP_DEVICE Device,
+                         _In_ const struct ntasi_isp_channel *Channel,
+                         _In_ ULONG Index,
+                         _Out_ struct ntasi_isp_message *Message);
+VOID AppleIspWriteMessage(_In_ PNTASI_ISP_DEVICE Device,
+                          _In_ const struct ntasi_isp_channel *Channel,
+                          _In_ ULONG Index,
+                          _In_ const struct ntasi_isp_message *Message);
+PUCHAR AppleIspRing(_In_ PNTASI_ISP_DEVICE Device,
+                    _In_ const struct ntasi_isp_channel *Channel);
 
 /* ------------------------------------------------------- AppleIspDart.c ---- */
 
@@ -370,6 +590,64 @@ NTSTATUS AppleIspSurfaceCreate(_Inout_ PNTASI_ISP_DEVICE Device,
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspSurfaceDestroy(_Inout_ PNTASI_ISP_DEVICE Device,
                             _Inout_ PNTASI_ISP_SURFACE Surface);
+
+/* ---------------------------------------------------- AppleIspStream.c ---- */
+
+/*
+ * Allocate the meta pool and NTASI_ISP_FRAME_BUFFERS frame surfaces for
+ * `Geometry`, DART-map them, and reset the slot tables.  Idempotent only in
+ * the sense that it refuses when surfaces are already allocated.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspStreamAllocate(_Inout_ PNTASI_ISP_DEVICE Device,
+                                _In_ const struct ntasi_isp_frame_geometry *Geometry);
+
+/* Unmap and free everything AppleIspStreamAllocate made.  The caller must have
+ * stopped the channel first: these pages are DMA targets. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspStreamRelease(_Inout_ PNTASI_ISP_DEVICE Device);
+
+/*
+ * Hand the firmware every slot it does not already own.  Sends nothing when
+ * there is nothing to give, which is the common case once the pipeline is
+ * full.  Takes CommandLock.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device);
+
+/*
+ * Handle one BUF_T2H request and build its reply.  Called from
+ * AppleIspServiceChannels with CommandLock held.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspStreamHandleReturn(_Inout_ PNTASI_ISP_DEVICE Device,
+                                _In_ const struct ntasi_isp_message *Request,
+                                _Out_ struct ntasi_isp_message *Reply);
+
+/* Start/stop the PASSIVE_LEVEL service thread that owns the rings. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspServiceStart(_Inout_ PNTASI_ISP_DEVICE Device);
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspServiceStop(_Inout_ PNTASI_ISP_DEVICE Device);
+
+/* Wake the service thread.  Safe at any IRQL. */
+VOID AppleIspServiceSignal(_Inout_ PNTASI_ISP_DEVICE Device);
+
+/* Arm/disarm the periodic wake that stands in for the untested AIC line. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID AppleIspPollStart(_Inout_ PNTASI_ISP_DEVICE Device);
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspPollStop(_Inout_ PNTASI_ISP_DEVICE Device);
+
+/* Translate a firmware IOVA into a host pointer, or NULL when `Iova`..+`Size`
+ * is not entirely inside a surface this driver mapped. */
+PVOID AppleIspIovaToVirtual(_In_ PNTASI_ISP_DEVICE Device, _In_ ULONGLONG Iova,
+                            _In_ ULONGLONG Size);
+
+/* The KS Process handler.  Copies ready frames into client buffers.  Matches
+ * PFNKSPIN; ks.h names the pointer type but not the function type. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspPinProcess(_In_ PKSPIN Pin);
 
 /* ---------------------------------------------------------- AppleIsp.c ---- */
 

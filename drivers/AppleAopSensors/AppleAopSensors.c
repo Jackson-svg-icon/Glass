@@ -1,0 +1,2017 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * AppleAopSensors.sys - Apple M5 (T8142 / J813) AOP Coprocessor Sensors Driver.
+ *
+ * Exposes all live Apple Always-On Processor (AOP) sensors to Windows 11
+ * natively via a single Virtual HID Framework (VHF) HID Sensor Collection V2
+ * (USAGE_PAGE 0x20, USAGE 0x0001), bound by Windows inbox SensorsHid.dll:
+ *   1. Lid / Hinge Angle      (las)        -> Windows.Devices.Sensors.HingeAngleSensor
+ *   2. 3D Accelerometer       (accel)      -> Windows.Devices.Sensors.Accelerometer
+ *   3. 3D Gyrometer           (gyro)       -> Windows.Devices.Sensors.Gyrometer
+ *   4. Device Orientation     (devmotion6) -> Windows.Devices.Sensors.OrientationSensor
+ *   5. Ambient Light + CCT    (als)        -> Windows.Devices.Sensors.LightSensor
+ *   6. AOP Board Temperature  (als-temp)   -> Environmental Temperature Sensor
+ *
+ * Architecture:
+ *   - Binds ACPI\AURA8156 (\_SB.AOPS) with 4 MMIO windows:
+ *       0: AOP ASC + Mailbox (0x390600000, 0xC000)
+ *       1: AOP SRAM          (0x390C00000, 0x1E0000)
+ *       2: DART-AOP          (0x390FC0000, 0xC000)
+ *       3: AOP Setup Mailbox (0x3D067C000, 0x4000)
+ *   - Maps DMA buffers into locked 4-level DART-AOP SID 0 (0x110_0000_0000)
+ *     and SID 1 (0x200_0000_0000) using exact 42-bit PTEs without modifying
+ *     firmware-owned L0 slots.
+ *   - Dynamically parses live Aura EL2 ADT (0x5300000000) for per-machine
+ *     accelerometer and gyrometer factory calibration packets, and loads
+ *     optional \SystemRoot\System32\drivers\aop-als-cal.bin for VD6286 ALS.
+ */
+
+#include <ntddk.h>
+#include <wdf.h>
+#include <initguid.h>
+#include <vhf.h>
+#include <stdint.h>
+
+#include "AppleAopSensorsIoctl.h"
+#include "AppleAopSensorsHid.h"
+
+#define AOP_POOL_TAG               'spOA'
+#define AOP_PAGE_SIZE              0x4000u
+#define AOP_MAX_DMA_ALLOCS         64u
+#define AOP_MAX_L2_TABLES          8u
+#define AOP_AFK_EP_FIRST           0x20u
+#define AOP_AFK_EP_COUNT           0x11u /* 0x20..0x30 */
+#define AOP_MAX_SERVICES           32u
+#define AOP_MAX_CAL_BYTES          128u
+
+/* Aura EL2 live ADT window */
+#define AOP_ADT_PA                 0x5300000000ULL
+#define AOP_ADT_MAP_BYTES          0x7C000u
+
+/* AOP ASC & Mailbox register offsets */
+#define AOP_ASC_CPU_CTRL           0x0044u
+#define AOP_ASC_CPU_RUN            0x0010u
+#define AOP_MBOX_OFF               0x8000u
+#define AOP_MBOX_A2I_CTRL          (AOP_MBOX_OFF + 0x110u)
+#define AOP_MBOX_I2A_CTRL          (AOP_MBOX_OFF + 0x114u)
+#define AOP_MBOX_SEND0             (AOP_MBOX_OFF + 0x800u)
+#define AOP_MBOX_SEND1             (AOP_MBOX_OFF + 0x808u)
+#define AOP_MBOX_RECV0             (AOP_MBOX_OFF + 0x830u)
+#define AOP_MBOX_RECV1             (AOP_MBOX_OFF + 0x838u)
+#define AOP_MBOX_FULL_BIT          (1u << 16)
+#define AOP_MBOX_EMPTY_BIT         (1u << 17)
+
+/* AOP Setup Port Mailbox register offsets */
+#define AOP_SETUP_A2I_CTRL         0x000u
+#define AOP_SETUP_I2A_CTRL         0x004u
+#define AOP_SETUP_SEND0            0x180u
+#define AOP_SETUP_SEND1            0x188u
+#define AOP_SETUP_RECV0            0x1B0u
+#define AOP_SETUP_RECV1            0x1B8u
+
+/* T8142 DART-AOP (rev 0x204, locked 4-level 42-bit) */
+#define AOP_DART_PARAMS2           0x0004u
+#define AOP_DART_TLB_CMD           0x0080u
+#define AOP_DART_CTC_FLUSH         0x0084u
+#define AOP_DART_ERROR             0x0100u
+#define AOP_DART_TTBR_BASE         0x1400u
+#define AOP_DART_V2_EXC0           0x4204u
+#define AOP_DART2_ADDR_MASK        0x3FFFFFFC00ULL
+
+/* AFK / EPIC v4 */
+#define AOP_QE_MAGIC1              0x20504F49u /* "IOP " */
+#define AOP_QE_MAGIC2              0x20504F41u /* "AOP " */
+#define AOP_EPIC_HDR_LEN           40u
+#define AOP_EPIC_CAT_REPORT        0x00u
+#define AOP_EPIC_CAT_NOTIFY        0x10u
+#define AOP_EPIC_CAT_REPLY         0x20u
+#define AOP_EPIC_SUB_STD_SVC       0x00C0u
+#define AOP_EPIC_SUB_GYRO          0x00C1u
+#define AOP_EPIC_SUB_ACCEL         0x00C2u
+#define AOP_EPIC_SUB_FAKEHID       0x00C4u
+#define AOP_EPIC_SUB_SET_PROP      0x0004u
+#define AOP_EPIC_SUB_GET_PROP      0x000Au
+#define AOP_EPIC_SUB_CLIENT_OPEN   0x0019u
+#define AOP_EPIC_SUB_CLIENT_CLOSE  0x001Au
+#define AOP_IDENTITY_W_F32         0x3F800000u
+
+typedef struct _AOP_DMA_ALLOC {
+    PVOID    RawVa;
+    PUCHAR   Va;
+    uint64_t Phys;
+    uint64_t Iova;
+    size_t   Size;
+} AOP_DMA_ALLOC;
+
+typedef struct _AOP_DART_STREAM {
+    uint32_t           Sid;
+    uint64_t           L0Phys;
+    volatile uint64_t *L0Va;
+    uint64_t           NextIova;
+    uint32_t           L0Index;
+    uint64_t           L1Phys;
+    volatile uint64_t *L1Va;
+    uint32_t           L2Count;
+    uint32_t           L2Index[AOP_MAX_L2_TABLES];
+    uint64_t           L2Phys[AOP_MAX_L2_TABLES];
+    volatile uint64_t *L2Va[AOP_MAX_L2_TABLES];
+} AOP_DART_STREAM;
+
+typedef struct _AOP_AFK_EP {
+    BOOLEAN  Active;
+    BOOLEAN  HasTx;
+    BOOLEAN  HasRx;
+    BOOLEAN  Started;
+    uint64_t BufIova;
+    PUCHAR   BufVa;
+    size_t   BufSize;
+    uint32_t TxOff, TxBlk, TxBufSz;
+    uint32_t RxOff, RxBlk, RxBufSz;
+    uint16_t Seq;
+} AOP_AFK_EP;
+
+typedef struct _AOP_SERVICE_ENTRY {
+    BOOLEAN  Used;
+    uint8_t  Ep;
+    uint32_t Chan;
+    char     Name[32];
+} AOP_SERVICE_ENTRY;
+
+typedef struct _AOP_CAL_BLOB {
+    BOOLEAN Valid;
+    uint32_t Len;
+    uint8_t  Data[AOP_MAX_CAL_BYTES];
+} AOP_CAL_BLOB;
+
+typedef struct _AOP_DEVICE_CONTEXT {
+    WDFDEVICE       Device;
+    WDFSPINLOCK     StateLock;
+    VHFHANDLE       VhfHandle;
+    BOOLEAN         VhfStarted;
+    UCHAR           HidDescriptor[AOP_HID_MAX_DESC_BYTES];
+    ULONG           HidDescriptorLen;
+
+    /* Mapped MMIO apertures */
+    PUCHAR          AscBase;
+    SIZE_T          AscLen;
+    PUCHAR          SramBase;
+    SIZE_T          SramLen;
+    PUCHAR          DartBase;
+    SIZE_T          DartLen;
+    PUCHAR          SetupBase;
+    SIZE_T          SetupLen;
+
+    /* Locked 4-level DART streams */
+    AOP_DART_STREAM Dart0;
+    AOP_DART_STREAM Dart1;
+    AOP_DMA_ALLOC   DmaAllocs[AOP_MAX_DMA_ALLOCS];
+    uint32_t        DmaAllocCount;
+
+    /* Setup port state */
+    AOP_DMA_ALLOC   SetupArena;
+    uint32_t        SetupNextPage;
+    uint8_t         SetupExpected[16];
+    uint32_t        SetupExpectedCount;
+    uint32_t        SetupReadyMask;
+    BOOLEAN         SetupMapDone;
+    BOOLEAN         SetupApReady;
+    BOOLEAN         SetupPwrSent;
+
+    /* RTKit + AFK state */
+    uint64_t        RtkEpBitmap;
+    BOOLEAN         RtkApReady;
+    AOP_AFK_EP      Afk[AOP_AFK_EP_COUNT];
+    AOP_SERVICE_ENTRY Services[AOP_MAX_SERVICES];
+    uint32_t        ServiceCount;
+
+    /* Synchronous EPIC v4 reply capture */
+    BOOLEAN         ReplyReceived;
+    uint8_t         ReplyEp;
+    uint32_t        ReplyChan;
+    uint16_t        ReplySub;
+    uint32_t        ReplyRc;
+    uint32_t        ReplyExtraLen;
+    uint8_t         ReplyExtra[64];
+
+    /* devmotion6 fastpath ring */
+    AOP_DMA_ALLOC   DmRing;
+    uint32_t        DmPayloadLen;
+    uint32_t        DmStride;
+    uint64_t        DmLastTs;
+    BOOLEAN         DmOpened;
+
+    /* Calibration data from live ADT & optional ALS file */
+    AOP_CAL_BLOB    AccelCal[3];
+    AOP_CAL_BLOB    GyroCal[3];
+    BOOLEAN         AlsCalValid;
+    uint32_t        AlsCalLen;
+    uint8_t         AlsCalData[256];
+
+    /* Live telemetry + HID feature/input state (protected by StateLock) */
+    APPLE_AOP_SENSORS_STATE Live;
+    AOP_HID_FEATURE_U16 FeatHinge;
+    AOP_HID_FEATURE_32  FeatAccel;
+    AOP_HID_FEATURE_32  FeatGyro;
+    AOP_HID_FEATURE_16  FeatOrient;
+    AOP_HID_FEATURE_32  FeatAls;
+    AOP_HID_FEATURE_16  FeatTemp;
+    AOP_HID_INPUT_HINGE  InHinge;
+    AOP_HID_INPUT_XYZ32  InAccel;
+    AOP_HID_INPUT_XYZ32  InGyro;
+    AOP_HID_INPUT_ORIENT InOrient;
+    AOP_HID_INPUT_ALS    InAls;
+    AOP_HID_INPUT_TEMP   InTemp;
+
+    /* Background worker thread */
+    PKTHREAD        PollThread;
+    KEVENT          StopEvent;
+    volatile LONG   Stopping;
+} AOP_DEVICE_CONTEXT, *PAOP_DEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AOP_DEVICE_CONTEXT, AopGetContext)
+
+/* ---------------------------------------------------------------- Helpers */
+
+static __forceinline uint32_t AopRd32(PUCHAR Base, uint32_t Off)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(Base + Off));
+}
+
+static __forceinline void AopWr32(PUCHAR Base, uint32_t Off, uint32_t Val)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + Off), Val);
+}
+
+static __forceinline uint64_t AopRd64(PUCHAR Base, uint32_t Off)
+{
+    return READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + Off));
+}
+
+static __forceinline void AopWr64(PUCHAR Base, uint32_t Off, uint64_t Val)
+{
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Off), Val);
+}
+
+static __forceinline uint16_t Le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static __forceinline uint32_t Le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static __forceinline void PutLe16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static __forceinline void PutLe32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static __forceinline void PutLe64(uint8_t *p, uint64_t v)
+{
+    PutLe32(p, (uint32_t)v);
+    PutLe32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void AopSleepMs(uint32_t Ms)
+{
+    LARGE_INTEGER delay;
+    delay.QuadPart = -((LONGLONG)Ms * 10000LL);
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+/* Pure-integer IEEE-754 float -> signed scaled integer (no FPU in kernel). */
+static BOOLEAN AopDecodeFloatScaled(uint32_t Bits, int64_t Scale, int64_t *OutVal)
+{
+    int32_t exp = (int32_t)((Bits >> 23) & 0xFFu);
+    uint64_t mant;
+    int32_t shift;
+    int64_t mag;
+
+    if (exp == 0xFF)
+        return FALSE;
+    if (exp == 0) {
+        *OutVal = 0;
+        return TRUE;
+    }
+
+    mant = (uint64_t)((Bits & 0x7FFFFFu) | 0x800000u) * (uint64_t)Scale;
+    shift = exp - 127 - 23;
+    if (shift >= 38) {
+        mag = 0x7FFFFFFFLL;
+    } else if (shift >= 0) {
+        mag = (int64_t)(mant << (uint32_t)shift);
+    } else if (shift <= -63) {
+        mag = 0;
+    } else {
+        mag = (int64_t)(mant >> (uint32_t)(-shift));
+    }
+
+    if ((Bits & 0x80000000u) != 0u)
+        mag = -mag;
+
+    *OutVal = mag;
+    return TRUE;
+}
+
+static int32_t AopClampI32(int64_t v, int32_t lo, int32_t hi)
+{
+    if (v < (int64_t)lo) return lo;
+    if (v > (int64_t)hi) return hi;
+    return (int32_t)v;
+}
+
+static BOOLEAN AopAsciiEq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (*a != *b) return FALSE;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0') ? TRUE : FALSE;
+}
+
+/* ----------------------------------------------------- DART-AOP Mapper */
+
+static NTSTATUS AopAllocAlignedDma(
+    PAOP_DEVICE_CONTEXT Dev,
+    size_t Size,
+    AOP_DMA_ALLOC *OutAlloc)
+{
+    PHYSICAL_ADDRESS low, high, boundary;
+    size_t alignedSz, rawSz;
+    PVOID rawVa;
+    uint64_t rawPa, alignedPa;
+    size_t delta;
+
+    if (Dev->DmaAllocCount >= AOP_MAX_DMA_ALLOCS)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    alignedSz = (Size + (AOP_PAGE_SIZE - 1u)) & ~(size_t)(AOP_PAGE_SIZE - 1u);
+    if (alignedSz == 0)
+        alignedSz = AOP_PAGE_SIZE;
+    rawSz = alignedSz + AOP_PAGE_SIZE;
+
+    low.QuadPart = 0;
+    high.QuadPart = (LONGLONG)((1ULL << 42) - 1ULL);
+    boundary.QuadPart = 0;
+
+    rawVa = MmAllocateContiguousMemorySpecifyCache(rawSz, low, high, boundary, MmNonCached);
+    if (!rawVa)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    rawPa = (uint64_t)MmGetPhysicalAddress(rawVa).QuadPart;
+    alignedPa = (rawPa + (AOP_PAGE_SIZE - 1ULL)) & ~(uint64_t)(AOP_PAGE_SIZE - 1ULL);
+    delta = (size_t)(alignedPa - rawPa);
+
+    OutAlloc->RawVa = rawVa;
+    OutAlloc->Va = (PUCHAR)rawVa + delta;
+    OutAlloc->Phys = alignedPa;
+    OutAlloc->Iova = 0;
+    OutAlloc->Size = alignedSz;
+
+    RtlZeroMemory(OutAlloc->Va, alignedSz);
+    __dsb(_ARM64_BARRIER_SY);
+
+    Dev->DmaAllocs[Dev->DmaAllocCount++] = *OutAlloc;
+    return STATUS_SUCCESS;
+}
+
+static __forceinline uint64_t AopDartTableDesc(uint64_t Phys)
+{
+    return ((Phys >> 4) & AOP_DART2_ADDR_MASK) | 1ULL;
+}
+
+static __forceinline uint64_t AopDartLeafPte(uint64_t Phys)
+{
+    return (0xFFFULL << 40) | ((Phys >> 4) & AOP_DART2_ADDR_MASK) | 1ULL;
+}
+
+static void AopDartFlushSid(PAOP_DEVICE_CONTEXT Dev, uint32_t Sid)
+{
+    uint32_t t;
+    __dsb(_ARM64_BARRIER_SY);
+    for (t = 0; t < 2000u; t++) {
+        if ((AopRd32(Dev->DartBase, AOP_DART_TLB_CMD) & (1u << 31)) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    AopWr32(Dev->DartBase, AOP_DART_TLB_CMD, (1u << 20) | (1u << 8) | Sid);
+    for (t = 0; t < 2000u; t++) {
+        if ((AopRd32(Dev->DartBase, AOP_DART_TLB_CMD) & (1u << 31)) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    if ((AopRd32(Dev->DartBase, AOP_DART_PARAMS2) & (1u << 4)) != 0u) {
+        AopWr32(Dev->DartBase, AOP_DART_CTC_FLUSH, 0u);
+    }
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+static NTSTATUS AopDartInitStream(
+    PAOP_DEVICE_CONTEXT Dev,
+    AOP_DART_STREAM *St,
+    uint32_t Sid,
+    uint64_t IovaBase)
+{
+    uint32_t ttbr;
+    PHYSICAL_ADDRESS pa;
+
+    RtlZeroMemory(St, sizeof(*St));
+    St->Sid = Sid;
+    St->NextIova = IovaBase;
+    St->L0Index = (uint32_t)((IovaBase >> 36) & 0x7FFu);
+
+    ttbr = AopRd32(Dev->DartBase, AOP_DART_TTBR_BASE + 4u * Sid);
+    if ((ttbr & 1u) == 0u)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    St->L0Phys = ((uint64_t)(ttbr & ~1u) >> 2) << 14;
+    pa.QuadPart = (LONGLONG)St->L0Phys;
+    St->L0Va = (volatile uint64_t *)MmMapIoSpace(pa, AOP_PAGE_SIZE, MmNonCached);
+    if (!St->L0Va)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AopDartMapBuf(
+    PAOP_DEVICE_CONTEXT Dev,
+    AOP_DART_STREAM *St,
+    size_t Size,
+    AOP_DMA_ALLOC *OutAlloc)
+{
+    NTSTATUS status;
+    size_t pages, i;
+    uint64_t baseIova;
+
+    status = AopAllocAlignedDma(Dev, Size, OutAlloc);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    pages = OutAlloc->Size / AOP_PAGE_SIZE;
+    baseIova = St->NextIova;
+    St->NextIova += (uint64_t)pages * AOP_PAGE_SIZE;
+    OutAlloc->Iova = baseIova;
+
+    if (!St->L1Va) {
+        AOP_DMA_ALLOC l1;
+        status = AopAllocAlignedDma(Dev, AOP_PAGE_SIZE, &l1);
+        if (!NT_SUCCESS(status))
+            return status;
+        St->L1Phys = l1.Phys;
+        St->L1Va = (volatile uint64_t *)l1.Va;
+        St->L0Va[St->L0Index] = AopDartTableDesc(St->L1Phys);
+    }
+
+    for (i = 0; i < pages; i++) {
+        uint64_t va = baseIova + (uint64_t)i * AOP_PAGE_SIZE;
+        uint64_t pa = OutAlloc->Phys + (uint64_t)i * AOP_PAGE_SIZE;
+        uint32_t l1i = (uint32_t)((va >> 25) & 0x7FFu);
+        uint32_t l2i = (uint32_t)((va >> 14) & 0x7FFu);
+        volatile uint64_t *l2va = NULL;
+        uint32_t k;
+
+        for (k = 0; k < St->L2Count; k++) {
+            if (St->L2Index[k] == l1i) {
+                l2va = St->L2Va[k];
+                break;
+            }
+        }
+        if (!l2va) {
+            AOP_DMA_ALLOC l2;
+            if (St->L2Count >= AOP_MAX_L2_TABLES)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            status = AopAllocAlignedDma(Dev, AOP_PAGE_SIZE, &l2);
+            if (!NT_SUCCESS(status))
+                return status;
+            St->L2Index[St->L2Count] = l1i;
+            St->L2Phys[St->L2Count] = l2.Phys;
+            St->L2Va[St->L2Count] = (volatile uint64_t *)l2.Va;
+            St->L2Count++;
+            St->L1Va[l1i] = AopDartTableDesc(l2.Phys);
+            l2va = (volatile uint64_t *)l2.Va;
+        }
+        l2va[l2i] = AopDartLeafPte(pa);
+    }
+
+    AopDartFlushSid(Dev, St->Sid);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------- ADT + ALS Cal Loader */
+
+static BOOLEAN AopExtractLoc0Packet(
+    const uint8_t *Prop,
+    uint32_t PropLen,
+    AOP_CAL_BLOB *Out)
+{
+    uint32_t at, count, i;
+    if (PropLen < 4u || Prop[3] != 1u)
+        return FALSE;
+    count = Prop[2];
+    at = 4u;
+    for (i = 0; i < count; i++) {
+        uint32_t loc, len;
+        if (at + 8u > PropLen)
+            return FALSE;
+        loc = Le32(Prop + at);
+        len = Le32(Prop + at + 4u);
+        if (len > PropLen - (at + 8u))
+            return FALSE;
+        if (loc == 0u) {
+            if (len == 0u || len > AOP_MAX_CAL_BYTES)
+                return FALSE;
+            RtlCopyMemory(Out->Data, Prop + at + 8u, len);
+            Out->Len = len;
+            Out->Valid = TRUE;
+            return TRUE;
+        }
+        at += 8u + len;
+    }
+    return FALSE;
+}
+
+static size_t AopAdtWalkNode(
+    PAOP_DEVICE_CONTEXT Dev,
+    const uint8_t *Buf,
+    size_t BufLen,
+    size_t Off,
+    uint32_t Depth,
+    BOOLEAN InAopNub)
+{
+    uint32_t nProps, nChildren, i;
+    size_t cur;
+    char nodeName[32];
+    BOOLEAN isAopNub = FALSE;
+    BOOLEAN isAccel = FALSE;
+    BOOLEAN isGyro = FALSE;
+
+    if (Depth > 12u || Off + 8u > BufLen)
+        return BufLen;
+
+    nProps = Le32(Buf + Off);
+    nChildren = Le32(Buf + Off + 4u);
+    cur = Off + 8u;
+    RtlZeroMemory(nodeName, sizeof(nodeName));
+
+    /* First pass: find node name */
+    {
+        size_t scan = cur;
+        for (i = 0; i < nProps; i++) {
+            uint32_t plen, padded;
+            if (scan + 36u > BufLen)
+                return BufLen;
+            plen = Le32(Buf + scan + 32u) & 0x7FFFFFFFu;
+            padded = (plen + 3u) & ~3u;
+            if (scan + 36u + padded > BufLen)
+                return BufLen;
+            if (AopAsciiEq((const char *)(Buf + scan), "name") && plen > 0u) {
+                uint32_t copyLen = plen < 31u ? plen : 31u;
+                RtlCopyMemory(nodeName, Buf + scan + 36u, copyLen);
+                nodeName[copyLen] = '\0';
+            }
+            scan += 36u + padded;
+        }
+    }
+
+    if (AopAsciiEq(nodeName, "iop-aop-nub"))
+        isAopNub = TRUE;
+    if (InAopNub && AopAsciiEq(nodeName, "accel"))
+        isAccel = TRUE;
+    if (InAopNub && AopAsciiEq(nodeName, "gyro"))
+        isGyro = TRUE;
+
+    /* Second pass: extract calibration properties */
+    for (i = 0; i < nProps; i++) {
+        const char *pname = (const char *)(Buf + cur);
+        uint32_t plen = Le32(Buf + cur + 32u) & 0x7FFFFFFFu;
+        uint32_t padded = (plen + 3u) & ~3u;
+        const uint8_t *pval = Buf + cur + 36u;
+
+        if (isAccel) {
+            if (AopAsciiEq(pname, "accel-range-intr-cal"))
+                AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[0]);
+            else if (AopAsciiEq(pname, "accel-nominal-extr-cal"))
+                AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[1]);
+            else if (AopAsciiEq(pname, "accel-range-extr-cal"))
+                AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[2]);
+        } else if (isGyro) {
+            if (AopAsciiEq(pname, "gyro-range-intr-cal"))
+                AopExtractLoc0Packet(pval, plen, &Dev->GyroCal[0]);
+            else if (AopAsciiEq(pname, "gyro-nominal-extr-cal"))
+                AopExtractLoc0Packet(pval, plen, &Dev->GyroCal[1]);
+            else if (AopAsciiEq(pname, "gyro-range-extr-cal"))
+                AopExtractLoc0Packet(pval, plen, &Dev->GyroCal[2]);
+        }
+        cur += 36u + padded;
+    }
+
+    for (i = 0; i < nChildren; i++) {
+        cur = AopAdtWalkNode(Dev, Buf, BufLen, cur, Depth + 1u, InAopNub || isAopNub);
+        if (cur >= BufLen)
+            break;
+    }
+    return cur;
+}
+
+static void AopLoadAdtCalibration(PAOP_DEVICE_CONTEXT Dev)
+{
+    PHYSICAL_ADDRESS pa;
+    PVOID va;
+
+    pa.QuadPart = (LONGLONG)AOP_ADT_PA;
+    va = MmMapIoSpace(pa, AOP_ADT_MAP_BYTES, MmCached);
+    if (!va)
+        return;
+
+    (void)AopAdtWalkNode(Dev, (const uint8_t *)va, AOP_ADT_MAP_BYTES, 0u, 0u, FALSE);
+    MmUnmapIoSpace(va, AOP_ADT_MAP_BYTES);
+
+    if (Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid)
+        Dev->Live.AdtCalLoaded |= 1u;
+    if (Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid)
+        Dev->Live.AdtCalLoaded |= 2u;
+}
+
+static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
+{
+    static const PCWSTR paths[2] = {
+        L"\\SystemRoot\\System32\\drivers\\aop-als-cal.bin",
+        L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin"
+    };
+    uint32_t i;
+
+    for (i = 0; i < 2u; i++) {
+        UNICODE_STRING uPath;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK iosb;
+        HANDLE hFile = NULL;
+        NTSTATUS st;
+
+        RtlInitUnicodeString(&uPath, paths[i]);
+        InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        st = ZwCreateFile(&hFile, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                          FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+        if (NT_SUCCESS(st)) {
+            LARGE_INTEGER off;
+            off.QuadPart = 0;
+            st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, Dev->AlsCalData,
+                            sizeof(Dev->AlsCalData), &off, NULL);
+            ZwClose(hFile);
+            if (NT_SUCCESS(st) && iosb.Information > 0 && iosb.Information <= sizeof(Dev->AlsCalData)) {
+                Dev->AlsCalLen = (uint32_t)iosb.Information;
+                Dev->AlsCalValid = TRUE;
+                Dev->Live.AdtCalLoaded |= 4u;
+                return;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------ Mailbox / AFK / EPIC v4 */
+
+static BOOLEAN AopMboxRecv(PAOP_DEVICE_CONTEXT Dev, uint8_t *OutEp, uint64_t *OutMsg)
+{
+    uint64_t m0, m1;
+    if ((AopRd32(Dev->AscBase, AOP_MBOX_I2A_CTRL) & AOP_MBOX_EMPTY_BIT) != 0u)
+        return FALSE;
+    /* MUST read RECV0 before RECV1 (RECV1 pops the hardware FIFO). */
+    m0 = AopRd64(Dev->AscBase, AOP_MBOX_RECV0);
+    m1 = AopRd64(Dev->AscBase, AOP_MBOX_RECV1);
+    *OutEp = (uint8_t)(m1 & 0xFFu);
+    *OutMsg = m0;
+    return TRUE;
+}
+
+static void AopMboxSend(PAOP_DEVICE_CONTEXT Dev, uint8_t Ep, uint64_t Msg)
+{
+    uint32_t t;
+    for (t = 0; t < 50000u; t++) {
+        if ((AopRd32(Dev->AscBase, AOP_MBOX_A2I_CTRL) & AOP_MBOX_FULL_BIT) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    AopWr64(Dev->AscBase, AOP_MBOX_SEND0, Msg);
+    AopWr64(Dev->AscBase, AOP_MBOX_SEND1, (uint64_t)Ep);
+}
+
+static BOOLEAN AopSetupRecv(PAOP_DEVICE_CONTEXT Dev, uint8_t *OutEp, uint64_t *OutWord)
+{
+    uint64_t m0, m1;
+    if ((AopRd32(Dev->SetupBase, AOP_SETUP_I2A_CTRL) & AOP_MBOX_EMPTY_BIT) != 0u)
+        return FALSE;
+    m0 = AopRd64(Dev->SetupBase, AOP_SETUP_RECV0);
+    m1 = AopRd64(Dev->SetupBase, AOP_SETUP_RECV1);
+    *OutEp = (uint8_t)(m1 & 0xFFu);
+    *OutWord = m0;
+    return TRUE;
+}
+
+static void AopSetupSend(PAOP_DEVICE_CONTEXT Dev, uint8_t Ep, uint64_t Word)
+{
+    uint32_t t;
+    for (t = 0; t < 50000u; t++) {
+        if ((AopRd32(Dev->SetupBase, AOP_SETUP_A2I_CTRL) & AOP_MBOX_FULL_BIT) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    AopWr64(Dev->SetupBase, AOP_SETUP_SEND0, Word);
+    AopWr64(Dev->SetupBase, AOP_SETUP_SEND1, (uint64_t)Ep);
+}
+
+static const AOP_SERVICE_ENTRY *AopFindServiceByEpChan(
+    PAOP_DEVICE_CONTEXT Dev, uint8_t Ep, uint32_t Chan)
+{
+    uint32_t i;
+    for (i = 0; i < Dev->ServiceCount; i++) {
+        if (Dev->Services[i].Used && Dev->Services[i].Ep == Ep && Dev->Services[i].Chan == Chan)
+            return &Dev->Services[i];
+    }
+    return NULL;
+}
+
+static const AOP_SERVICE_ENTRY *AopFindServiceByName(
+    PAOP_DEVICE_CONTEXT Dev, const char *Name)
+{
+    uint32_t i;
+    for (i = 0; i < Dev->ServiceCount; i++) {
+        if (Dev->Services[i].Used && AopAsciiEq(Dev->Services[i].Name, Name))
+            return &Dev->Services[i];
+    }
+    return NULL;
+}
+
+static void AopUpdateQuaternion(PAOP_DEVICE_CONTEXT Dev, const uint8_t *Rep, uint32_t Len)
+{
+    uint32_t off;
+    uint32_t bx, by, bz, bw;
+    int64_t sx, sy, sz, sw;
+
+    if (Len < 28u)
+        return;
+    if (Rep[0] == 2u)
+        off = 28u;
+    else if (Rep[0] == 3u || Rep[0] == 4u)
+        off = 12u;
+    else
+        return;
+
+    if (off + 16u > Len)
+        return;
+
+    bx = Le32(Rep + off);
+    by = Le32(Rep + off + 4u);
+    bz = Le32(Rep + off + 8u);
+    bw = Le32(Rep + off + 12u);
+
+    /* Firmware publishes exact identity [0,0,0,1.0] until fusion converges. */
+    if (bx == 0u && by == 0u && bz == 0u && bw == AOP_IDENTITY_W_F32)
+        return;
+
+    if (!AopDecodeFloatScaled(bx, 10000, &sx) ||
+        !AopDecodeFloatScaled(by, 10000, &sy) ||
+        !AopDecodeFloatScaled(bz, 10000, &sz) ||
+        !AopDecodeFloatScaled(bw, 10000, &sw))
+        return;
+
+    WdfSpinLockAcquire(Dev->StateLock);
+    Dev->Live.QuatX_1e4 = (int16_t)AopClampI32(sx, -10000, 10000);
+    Dev->Live.QuatY_1e4 = (int16_t)AopClampI32(sy, -10000, 10000);
+    Dev->Live.QuatZ_1e4 = (int16_t)AopClampI32(sz, -10000, 10000);
+    Dev->Live.QuatW_1e4 = (int16_t)AopClampI32(sw, -10000, 10000);
+    Dev->Live.DevMotionSamples++;
+    Dev->Live.ServicesValid |= AOP_SVC_BIT_DEVMOTION6;
+    Dev->InOrient.SensorState = AOP_SEL_STATE_READY;
+    Dev->InOrient.SensorEvent = AOP_SEL_EVENT_DATA_UPD;
+    Dev->InOrient.Quat[0] = Dev->Live.QuatX_1e4;
+    Dev->InOrient.Quat[1] = Dev->Live.QuatY_1e4;
+    Dev->InOrient.Quat[2] = Dev->Live.QuatZ_1e4;
+    Dev->InOrient.Quat[3] = Dev->Live.QuatW_1e4;
+    Dev->FeatOrient.SensorStatus = AOP_SEL_STATE_READY;
+    WdfSpinLockRelease(Dev->StateLock);
+}
+
+static void AopHandleSensorReport(
+    PAOP_DEVICE_CONTEXT Dev,
+    const char *Sname,
+    const uint8_t *Data,
+    uint32_t Len)
+{
+    if (AopAsciiEq(Sname, "las")) {
+        if (Len >= 3u && Data[0] == 1u) {
+            uint16_t deg = (uint16_t)(Le16(Data + 1u) & 0x1FFu);
+            if (deg <= 360u) {
+                WdfSpinLockAcquire(Dev->StateLock);
+                Dev->Live.HingeAngleCentiDeg = (uint32_t)deg * 100u;
+                Dev->Live.LasSamples++;
+                Dev->Live.ServicesValid |= AOP_SVC_BIT_LAS;
+                Dev->InHinge.SensorState = AOP_SEL_STATE_READY;
+                Dev->InHinge.SensorEvent = AOP_SEL_EVENT_DATA_UPD;
+                Dev->InHinge.AngleCentiDeg = (uint16_t)(deg * 100u);
+                Dev->FeatHinge.SensorStatus = AOP_SEL_STATE_READY;
+                WdfSpinLockRelease(Dev->StateLock);
+            }
+        }
+    } else if (AopAsciiEq(Sname, "accel")) {
+        if (Len == 22u) {
+            int64_t rx = (int32_t)Le32(Data + 6u);
+            int64_t ry = (int32_t)Le32(Data + 10u);
+            int64_t rz = (int32_t)Le32(Data + 14u);
+            int32_t gx = AopClampI32((rx * 10000LL) / 65536LL, -160000, 160000);
+            int32_t gy = AopClampI32((ry * 10000LL) / 65536LL, -160000, 160000);
+            int32_t gz = AopClampI32((rz * 10000LL) / 65536LL, -160000, 160000);
+            WdfSpinLockAcquire(Dev->StateLock);
+            Dev->Live.AccelX_1e4G = gx;
+            Dev->Live.AccelY_1e4G = gy;
+            Dev->Live.AccelZ_1e4G = gz;
+            Dev->Live.AccelSamples++;
+            Dev->Live.ServicesValid |= AOP_SVC_BIT_ACCEL;
+            Dev->InAccel.SensorState = AOP_SEL_STATE_READY;
+            Dev->InAccel.SensorEvent = AOP_SEL_EVENT_DATA_UPD;
+            Dev->InAccel.X = gx;
+            Dev->InAccel.Y = gy;
+            Dev->InAccel.Z = gz;
+            Dev->FeatAccel.SensorStatus = AOP_SEL_STATE_READY;
+            WdfSpinLockRelease(Dev->StateLock);
+        }
+    } else if (AopAsciiEq(Sname, "gyro")) {
+        if (Len == 22u) {
+            int64_t rx = (int32_t)Le32(Data + 6u);
+            int64_t ry = (int32_t)Le32(Data + 10u);
+            int64_t rz = (int32_t)Le32(Data + 14u);
+            int32_t vx = AopClampI32((rx * 100LL) / 65536LL, -200000, 200000);
+            int32_t vy = AopClampI32((ry * 100LL) / 65536LL, -200000, 200000);
+            int32_t vz = AopClampI32((rz * 100LL) / 65536LL, -200000, 200000);
+            WdfSpinLockAcquire(Dev->StateLock);
+            Dev->Live.GyroX_1e2Dps = vx;
+            Dev->Live.GyroY_1e2Dps = vy;
+            Dev->Live.GyroZ_1e2Dps = vz;
+            Dev->Live.GyroSamples++;
+            Dev->Live.ServicesValid |= AOP_SVC_BIT_GYRO;
+            Dev->InGyro.SensorState = AOP_SEL_STATE_READY;
+            Dev->InGyro.SensorEvent = AOP_SEL_EVENT_DATA_UPD;
+            Dev->InGyro.X = vx;
+            Dev->InGyro.Y = vy;
+            Dev->InGyro.Z = vz;
+            Dev->FeatGyro.SensorStatus = AOP_SEL_STATE_READY;
+            WdfSpinLockRelease(Dev->StateLock);
+        }
+    } else if (AopAsciiEq(Sname, "devmotion6")) {
+        AopUpdateQuaternion(Dev, Data, Len);
+    } else if (AopAsciiEq(Sname, "als-temp")) {
+        if (Len >= 6u) {
+            int64_t raw = (int32_t)Le32(Data + 2u);
+            int32_t cC = AopClampI32((raw * 100LL) / 65536LL, -4000, 15000);
+            WdfSpinLockAcquire(Dev->StateLock);
+            Dev->Live.AlsTemp_1e2C = cC;
+            Dev->Live.AlsTempSamples++;
+            Dev->Live.ServicesValid |= AOP_SVC_BIT_ALS_TEMP;
+            Dev->InTemp.SensorState = AOP_SEL_STATE_READY;
+            Dev->InTemp.SensorEvent = AOP_SEL_EVENT_DATA_UPD;
+            Dev->InTemp.TempCentiC = (int16_t)cC;
+            Dev->FeatTemp.SensorStatus = AOP_SEL_STATE_READY;
+            WdfSpinLockRelease(Dev->StateLock);
+        }
+    } else if (AopAsciiEq(Sname, "als")) {
+        uint32_t luxOff = (Dev->Live.AlsModelId == 2u) ? 0x1Cu :
+                          ((Dev->Live.AlsModelId == 3u) ? 0x1Du : 0x28u);
+        if (Len >= luxOff + 4u) {
+            int64_t luxCenti = 0, cctCenti = 0;
+            if (AopDecodeFloatScaled(Le32(Data + luxOff), 100, &luxCenti)) {
+                if (luxCenti < 0) luxCenti = 0;
+                if (luxCenti > 10000000LL) luxCenti = 10000000LL;
+                if (Dev->Live.AlsModelId == 1u && Len == 122u) {
+                    if (!AopDecodeFloatScaled(Le32(Data + 0x45u), 100, &cctCenti) || cctCenti < 0)
+                        cctCenti = 0;
+                    if (cctCenti > 1000000LL) cctCenti = 1000000LL;
+                }
+                WdfSpinLockAcquire(Dev->StateLock);
+                Dev->Live.AlsLux_1e2 = (uint32_t)luxCenti;
+                Dev->Live.AlsCct_1e2K = (uint32_t)cctCenti;
+                Dev->Live.AlsSamples++;
+                Dev->Live.ServicesValid |= AOP_SVC_BIT_ALS;
+                Dev->InAls.SensorState = AOP_SEL_STATE_READY;
+                Dev->InAls.SensorEvent = AOP_SEL_EVENT_DATA_UPD;
+                Dev->InAls.IlluminanceCentiLux = (uint32_t)luxCenti;
+                Dev->InAls.ColorTempCentiK = (uint32_t)cctCenti;
+                Dev->FeatAls.SensorStatus = AOP_SEL_STATE_READY;
+                WdfSpinLockRelease(Dev->StateLock);
+            }
+        }
+    }
+}
+
+static void AopDrainAfkRx(PAOP_DEVICE_CONTEXT Dev, uint8_t Ep)
+{
+    AOP_AFK_EP *st;
+    PUCHAR ringHdr, base;
+    uint32_t rptr, wptr, budget;
+
+    if (Ep < AOP_AFK_EP_FIRST || Ep >= AOP_AFK_EP_FIRST + AOP_AFK_EP_COUNT)
+        return;
+    st = &Dev->Afk[Ep - AOP_AFK_EP_FIRST];
+    if (!st->HasRx || !st->BufVa || st->RxBufSz < 32u || st->RxBlk == 0u)
+        return;
+
+    ringHdr = st->BufVa + st->RxOff;
+    base = ringHdr + 3u * st->RxBlk;
+    __dmb(_ARM64_BARRIER_ISHLD);
+    rptr = *(volatile uint32_t *)(ringHdr + st->RxBlk);
+    wptr = *(volatile uint32_t *)(ringHdr + 2u * st->RxBlk);
+
+    budget = 128u;
+    while (rptr != wptr && budget > 0u) {
+        uint32_t magic, size, chan, entry, nextPtr;
+        const uint8_t *payload;
+        budget--;
+
+        if (rptr + 16u > st->RxBufSz)
+            break;
+        magic = Le32(base + rptr);
+        size  = Le32(base + rptr + 4u);
+        chan  = Le32(base + rptr + 8u);
+        if (magic != AOP_QE_MAGIC1 && magic != AOP_QE_MAGIC2)
+            break;
+        entry = (rptr + 16u + size > st->RxBufSz) ? 0u : rptr;
+        if (entry + 16u + size > st->RxBufSz)
+            break;
+
+        payload = base + entry + 16u;
+        nextPtr = (entry + 16u + size + st->RxBlk - 1u) & ~(st->RxBlk - 1u);
+        if (nextPtr >= st->RxBufSz)
+            nextPtr = 0u;
+
+        if (size >= AOP_EPIC_HDR_LEN) {
+            uint8_t cat = payload[21];
+            uint16_t sub = Le16(payload + 22u);
+            const uint8_t *data = payload + AOP_EPIC_HDR_LEN;
+            uint32_t dataLen = size - AOP_EPIC_HDR_LEN;
+
+            if (cat == AOP_EPIC_CAT_REPORT && sub == AOP_EPIC_SUB_STD_SVC && dataLen >= 44u) {
+                uint32_t sc = Le32(data + 32u);
+                if (!AopFindServiceByEpChan(Dev, Ep, sc) && Dev->ServiceCount < AOP_MAX_SERVICES) {
+                    AOP_SERVICE_ENTRY *se = &Dev->Services[Dev->ServiceCount++];
+                    uint32_t k;
+                    se->Used = TRUE;
+                    se->Ep = Ep;
+                    se->Chan = sc;
+                    for (k = 0; k < 31u && data[k] != 0u; k++)
+                        se->Name[k] = (char)data[k];
+                    se->Name[k] = '\0';
+                    Dev->Live.TotalServices = Dev->ServiceCount;
+                    if (AopAsciiEq(se->Name, "las"))             Dev->Live.ServicesFound |= AOP_SVC_BIT_LAS;
+                    else if (AopAsciiEq(se->Name, "accel"))      Dev->Live.ServicesFound |= AOP_SVC_BIT_ACCEL;
+                    else if (AopAsciiEq(se->Name, "gyro"))       Dev->Live.ServicesFound |= AOP_SVC_BIT_GYRO;
+                    else if (AopAsciiEq(se->Name, "devmotion6")) Dev->Live.ServicesFound |= AOP_SVC_BIT_DEVMOTION6;
+                    else if (AopAsciiEq(se->Name, "als"))        Dev->Live.ServicesFound |= AOP_SVC_BIT_ALS;
+                    else if (AopAsciiEq(se->Name, "als-temp"))   Dev->Live.ServicesFound |= AOP_SVC_BIT_ALS_TEMP;
+                }
+            } else if (cat == AOP_EPIC_CAT_REPORT &&
+                       (sub == AOP_EPIC_SUB_FAKEHID || sub == AOP_EPIC_SUB_ACCEL || sub == AOP_EPIC_SUB_GYRO)) {
+                const AOP_SERVICE_ENTRY *se = AopFindServiceByEpChan(Dev, Ep, chan);
+                if (se)
+                    AopHandleSensorReport(Dev, se->Name, data, dataLen);
+            } else if (cat == AOP_EPIC_CAT_REPLY) {
+                Dev->ReplyReceived = TRUE;
+                Dev->ReplyEp = Ep;
+                Dev->ReplyChan = chan;
+                Dev->ReplySub = sub;
+                Dev->ReplyRc = (dataLen >= 4u) ? Le32(data) : 0xFFFFFFFFu;
+                Dev->ReplyExtraLen = (dataLen > 4u) ? (dataLen - 4u) : 0u;
+                if (Dev->ReplyExtraLen > sizeof(Dev->ReplyExtra))
+                    Dev->ReplyExtraLen = sizeof(Dev->ReplyExtra);
+                if (Dev->ReplyExtraLen > 0u)
+                    RtlCopyMemory(Dev->ReplyExtra, data + 4u, Dev->ReplyExtraLen);
+            }
+        }
+
+        rptr = nextPtr;
+        __dsb(_ARM64_BARRIER_SY);
+        *(volatile uint32_t *)(ringHdr + st->RxBlk) = rptr;
+        __dsb(_ARM64_BARRIER_SY);
+        wptr = *(volatile uint32_t *)(ringHdr + 2u * st->RxBlk);
+    }
+}
+
+static void AopPollDevMotionFastpath(PAOP_DEVICE_CONTEXT Dev)
+{
+    PUCHAR base;
+    uint32_t slot, slot2, len;
+    uint64_t ts;
+    uint8_t copy[112];
+
+    if (!Dev->DmOpened || !Dev->DmRing.Va || Dev->DmStride == 0u)
+        return;
+
+    base = Dev->DmRing.Va;
+    slot = *(volatile uint32_t *)base;
+    if (slot != 64u && slot != 64u + Dev->DmStride)
+        return;
+    __dmb(_ARM64_BARRIER_ISHLD);
+
+    ts = *(volatile uint64_t *)(base + slot);
+    len = *(volatile uint32_t *)(base + slot + 8u);
+    if (ts == 0ULL || ts == Dev->DmLastTs || len < 28u || len > sizeof(copy) ||
+        slot + 12u + len > Dev->DmRing.Size)
+        return;
+
+    RtlCopyMemory(copy, base + slot + 12u, len);
+    __dmb(_ARM64_BARRIER_ISHLD);
+    slot2 = *(volatile uint32_t *)base;
+    if (slot2 != slot)
+        return;
+
+    Dev->DmLastTs = ts;
+    AopUpdateQuaternion(Dev, copy, len);
+}
+
+static void AopHandleSetupMsg(PAOP_DEVICE_CONTEXT Dev, uint8_t Ep, uint64_t Word)
+{
+    if (Ep == 0u) {
+        uint8_t ty = (uint8_t)((Word >> 52) & 0xFFu);
+        if (ty == 1u) {
+            AopSetupSend(Dev, 0u, (2ULL << 52) | 0xC000CULL);
+        } else if (ty == 8u) {
+            uint8_t base = (uint8_t)(((Word >> 32) & 7u) * 32u);
+            uint8_t b;
+            AopSetupSend(Dev, 0u, Word);
+            for (b = 0; b < 32u; b++) {
+                if ((Word & (1ULL << b)) != 0ULL) {
+                    uint8_t e = (uint8_t)(base + b);
+                    if (e != 0u && Dev->SetupExpectedCount < 16u) {
+                        BOOLEAN dup = FALSE;
+                        uint32_t k;
+                        for (k = 0; k < Dev->SetupExpectedCount; k++)
+                            if (Dev->SetupExpected[k] == e) dup = TRUE;
+                        if (!dup)
+                            Dev->SetupExpected[Dev->SetupExpectedCount++] = e;
+                    }
+                }
+            }
+            if ((Word & (1ULL << 51)) != 0ULL)
+                Dev->SetupMapDone = TRUE;
+        } else if (ty == 3u) {
+            AopSetupSend(Dev, 0u, 4ULL << 52);
+        } else if (ty == 0xBu) {
+            if ((Word & 0xFFFFu) == 0x20u)
+                Dev->SetupApReady = TRUE;
+        }
+    } else if ((Word >> 56) == 0x12u) {
+        uint32_t req = (uint32_t)(Word & 0xFFFFFFFFu);
+        uint32_t rxPages = (req * 16u + AOP_PAGE_SIZE - 1u) / AOP_PAGE_SIZE;
+        uint64_t txIova, rxIova;
+        uint32_t k;
+
+        if (Dev->SetupNextPage + 1u + rxPages > 13u)
+            return;
+        txIova = Dev->SetupArena.Iova + (uint64_t)Dev->SetupNextPage * AOP_PAGE_SIZE;
+        rxIova = txIova + AOP_PAGE_SIZE;
+        Dev->SetupNextPage += 1u + rxPages;
+
+        AopSetupSend(Dev, Ep, 0x12ULL << 56);
+        AopSetupSend(Dev, Ep, (5ULL << 60) | (1ULL << 54) | (1ULL << 48) | (txIova >> 4));
+        AopSetupSend(Dev, Ep, (5ULL << 60) | ((uint64_t)rxPages << 48) | (rxIova >> 4));
+        for (k = 0; k < Dev->SetupExpectedCount; k++) {
+            if (Dev->SetupExpected[k] == Ep)
+                Dev->SetupReadyMask |= (1u << k);
+        }
+    }
+}
+
+static void AopHandleMboxMsg(PAOP_DEVICE_CONTEXT Dev, uint8_t Ep, uint64_t Msg)
+{
+    if (Ep == 0u) {
+        uint8_t ty = (uint8_t)((Msg >> 52) & 0xFFu);
+        if (ty == 1u) {
+            uint16_t maxv = (uint16_t)((Msg >> 16) & 0xFFFFu);
+            uint16_t v = (maxv < 12u) ? maxv : 12u;
+            AopMboxSend(Dev, 0u, (2ULL << 52) | ((uint64_t)v << 16) | v);
+        } else if (ty == 8u) {
+            uint32_t baseIdx = (uint32_t)((Msg >> 32) & 7u);
+            BOOLEAN isLast = ((Msg & (1ULL << 51)) != 0ULL);
+            if (baseIdx < 2u)
+                Dev->RtkEpBitmap |= ((Msg & 0xFFFFFFFFULL) << (baseIdx * 32u));
+            AopMboxSend(Dev, 0u, (8ULL << 52) | ((uint64_t)baseIdx << 32) |
+                                 (isLast ? (1ULL << 51) : 1ULL));
+            if (isLast) {
+                static const uint8_t sysEps[] = { 1u, 2u, 3u, 4u, 8u, 10u };
+                uint32_t k;
+                for (k = 0; k < sizeof(sysEps); k++) {
+                    if ((Dev->RtkEpBitmap & (1ULL << sysEps[k])) != 0ULL)
+                        AopMboxSend(Dev, 0u, (5ULL << 52) | ((uint64_t)sysEps[k] << 32) | 2ULL);
+                }
+            }
+        } else if (ty == 7u) {
+            if ((Msg & 0xFFu) == 0x20u)
+                AopMboxSend(Dev, 0u, (0xBULL << 52) | 0x20ULL);
+        } else if (ty == 0xBu) {
+            if ((Msg & 0xFFu) == 0x20u)
+                Dev->RtkApReady = TRUE;
+        }
+    } else if (Ep == 8u) {
+        uint8_t ty = (uint8_t)((Msg >> 56) & 0xFFu);
+        if (ty == 1u) {
+            uint64_t sz = (Msg >> 36) & 0xFFFFFULL;
+            uint64_t iova = (Msg & 0xFFFFFFFFFULL) << 12;
+            if (iova == 0ULL) {
+                AOP_DMA_ALLOC buf;
+                if (NT_SUCCESS(AopDartMapBuf(Dev, &Dev->Dart0, (size_t)(sz > AOP_PAGE_SIZE ? sz : AOP_PAGE_SIZE), &buf)))
+                    AopMboxSend(Dev, 8u, (1ULL << 56) | (sz << 36) | (buf.Iova >> 12));
+            } else {
+                AopMboxSend(Dev, 8u, Msg);
+            }
+        } else if (ty == 2u) {
+            AopMboxSend(Dev, 8u, Msg);
+        }
+    } else if (Ep >= 1u && Ep <= 4u) {
+        uint8_t ty = (uint8_t)((Msg >> 52) & 0xFFu);
+        if (ty == 1u) {
+            if ((Msg & ((1ULL << 44) - 1ULL)) == 0ULL) {
+                size_t sz = (size_t)(((Msg >> 44) & 0xFFu) << 12);
+                AOP_DMA_ALLOC buf;
+                if (NT_SUCCESS(AopDartMapBuf(Dev, &Dev->Dart0, sz > AOP_PAGE_SIZE ? sz : AOP_PAGE_SIZE, &buf)))
+                    AopMboxSend(Dev, Ep, (1ULL << 52) | (((uint64_t)(sz >> 12)) << 44) | buf.Iova);
+            } else {
+                AopMboxSend(Dev, Ep, Msg);
+            }
+        } else if (Ep == 4u && (ty == 0x8u || ty == 0xCu)) {
+            AopMboxSend(Dev, Ep, Msg);
+        } else if (Ep == 2u && ty == 5u) {
+            AopMboxSend(Dev, Ep, Msg);
+        }
+    } else if (Ep >= AOP_AFK_EP_FIRST && Ep < AOP_AFK_EP_FIRST + AOP_AFK_EP_COUNT) {
+        uint16_t opc = (uint16_t)(Msg >> 48);
+        AOP_AFK_EP *st = &Dev->Afk[Ep - AOP_AFK_EP_FIRST];
+        if (opc == 0x80u) {
+            AopMboxSend(Dev, Ep, 0xA0ULL << 48);
+        } else if (opc == 0x89u) {
+            size_t sz = (size_t)(((Msg >> 16) & 0xFFFFu) * 0x40u);
+            AOP_DMA_ALLOC buf;
+            if (NT_SUCCESS(AopDartMapBuf(Dev, &Dev->Dart0, sz, &buf))) {
+                st->BufIova = buf.Iova;
+                st->BufVa = buf.Va;
+                st->BufSize = buf.Size;
+                AopMboxSend(Dev, Ep, (0xA1ULL << 48) | buf.Iova);
+            }
+        } else if (opc == 0x8Au || opc == 0x8Bu) {
+            uint32_t sz = (uint32_t)(((Msg >> 16) & 0xFFFFu) * 0x40u);
+            uint32_t off = (uint32_t)(((Msg >> 32) & 0xFFFFu) * 0x40u);
+            if (st->BufVa && off + 4u <= st->BufSize) {
+                uint32_t bufsz = *(volatile uint32_t *)(st->BufVa + off);
+                uint32_t blk = (sz > bufsz) ? ((sz - bufsz) / 3u) : 0u;
+                if (opc == 0x8Au) {
+                    st->TxOff = off; st->TxBlk = blk; st->TxBufSz = bufsz; st->HasTx = TRUE;
+                } else {
+                    st->RxOff = off; st->RxBlk = blk; st->RxBufSz = bufsz; st->HasRx = TRUE;
+                }
+                if (st->HasTx && st->HasRx && !st->Started) {
+                    st->Started = TRUE;
+                    AopMboxSend(Dev, Ep, 0xA3ULL << 48);
+                }
+            }
+        } else if (opc == 0x85u) {
+            AopDrainAfkRx(Dev, Ep);
+        }
+    }
+}
+
+static void AopPumpOnce(PAOP_DEVICE_CONTEXT Dev)
+{
+    uint8_t ep;
+    uint64_t msg;
+    uint32_t lim = 64u;
+
+    while (lim-- > 0u && AopSetupRecv(Dev, &ep, &msg))
+        AopHandleSetupMsg(Dev, ep, msg);
+
+    lim = 128u;
+    while (lim-- > 0u && AopMboxRecv(Dev, &ep, &msg))
+        AopHandleMboxMsg(Dev, ep, msg);
+}
+
+static BOOLEAN AopSendEpicV4Sync(
+    PAOP_DEVICE_CONTEXT Dev,
+    uint8_t Ep,
+    uint32_t Chan,
+    uint16_t Subtype,
+    const uint8_t *Body,
+    uint32_t BodyLen,
+    uint32_t RetLen,
+    uint32_t TimeoutMs)
+{
+    AOP_AFK_EP *st;
+    PUCHAR ringHdr, base;
+    uint32_t wptr, totalPayload, entry, nextPtr, waited;
+    uint8_t qeh[16];
+    uint8_t ehdr[AOP_EPIC_HDR_LEN];
+
+    if (Ep < AOP_AFK_EP_FIRST || Ep >= AOP_AFK_EP_FIRST + AOP_AFK_EP_COUNT)
+        return FALSE;
+    st = &Dev->Afk[Ep - AOP_AFK_EP_FIRST];
+    if (!st->HasTx || !st->BufVa || st->TxBufSz < 64u || st->TxBlk == 0u)
+        return FALSE;
+
+    totalPayload = AOP_EPIC_HDR_LEN + BodyLen;
+    if (16u + totalPayload > st->TxBufSz)
+        return FALSE;
+
+    ringHdr = st->BufVa + st->TxOff;
+    base = ringHdr + 3u * st->TxBlk;
+    wptr = *(volatile uint32_t *)(ringHdr + 2u * st->TxBlk);
+
+    RtlZeroMemory(ehdr, sizeof(ehdr));
+    ehdr[0] = 2u; /* version */
+    PutLe16(ehdr + 1u, st->Seq++);
+    PutLe32(ehdr + 16u, BodyLen);
+    ehdr[20] = 4u; /* sub_version 4 */
+    ehdr[21] = AOP_EPIC_CAT_NOTIFY;
+    PutLe16(ehdr + 22u, Subtype);
+    PutLe16(ehdr + 32u, 1u); /* tag */
+    PutLe32(ehdr + 36u, RetLen);
+
+    PutLe32(qeh + 0u, AOP_QE_MAGIC1);
+    PutLe32(qeh + 4u, totalPayload);
+    PutLe32(qeh + 8u, Chan);
+    PutLe32(qeh + 12u, 0u);
+
+    entry = wptr;
+    if (entry + 16u + totalPayload > st->TxBufSz) {
+        RtlCopyMemory(base + wptr, qeh, 16u);
+        entry = 0u;
+    }
+    RtlCopyMemory(base + entry, qeh, 16u);
+    RtlCopyMemory(base + entry + 16u, ehdr, AOP_EPIC_HDR_LEN);
+    if (BodyLen > 0u)
+        RtlCopyMemory(base + entry + 16u + AOP_EPIC_HDR_LEN, Body, BodyLen);
+
+    nextPtr = (entry + 16u + totalPayload + st->TxBlk - 1u) & ~(st->TxBlk - 1u);
+    if (nextPtr >= st->TxBufSz)
+        nextPtr = 0u;
+
+    Dev->ReplyReceived = FALSE;
+    __dsb(_ARM64_BARRIER_SY);
+    *(volatile uint32_t *)(ringHdr + 2u * st->TxBlk) = nextPtr;
+    __dsb(_ARM64_BARRIER_SY);
+    AopMboxSend(Dev, Ep, (0xA2ULL << 48) | nextPtr);
+
+    for (waited = 0; waited < TimeoutMs; waited += 2u) {
+        AopPumpOnce(Dev);
+        if (Dev->ReplyReceived && Dev->ReplyEp == Ep && Dev->ReplyChan == Chan)
+            return TRUE;
+        AopSleepMs(2u);
+    }
+    return FALSE;
+}
+
+static BOOLEAN AopSetPropU32(PAOP_DEVICE_CONTEXT Dev, const AOP_SERVICE_ENTRY *Se, uint32_t Prop, uint32_t Val)
+{
+    uint8_t body[12];
+    PutLe32(body + 0u, 0u);
+    PutLe32(body + 4u, Prop);
+    PutLe32(body + 8u, Val);
+    return AopSendEpicV4Sync(Dev, Se->Ep, Se->Chan, AOP_EPIC_SUB_SET_PROP, body, sizeof(body), 0u, 250u);
+}
+
+static BOOLEAN AopSetPropBlob(PAOP_DEVICE_CONTEXT Dev, const AOP_SERVICE_ENTRY *Se, uint32_t Prop,
+                              const uint8_t *Blob, uint32_t BlobLen)
+{
+    uint8_t body[8 + 256];
+    if (BlobLen > 256u)
+        return FALSE;
+    PutLe32(body + 0u, 0u);
+    PutLe32(body + 4u, Prop);
+    if (BlobLen > 0u)
+        RtlCopyMemory(body + 8u, Blob, BlobLen);
+    return AopSendEpicV4Sync(Dev, Se->Ep, Se->Chan, AOP_EPIC_SUB_SET_PROP, body, 8u + BlobLen, 0u, 250u);
+}
+
+static BOOLEAN AopGetProp(PAOP_DEVICE_CONTEXT Dev, const AOP_SERVICE_ENTRY *Se, uint32_t Prop, uint32_t RetLen)
+{
+    uint8_t body[8];
+    PutLe32(body + 0u, 0u);
+    PutLe32(body + 4u, Prop);
+    return AopSendEpicV4Sync(Dev, Se->Ep, Se->Chan, AOP_EPIC_SUB_GET_PROP, body, sizeof(body), RetLen, 250u);
+}
+
+/* ----------------------------------------------------- Boot + Poll Thread */
+
+static BOOLEAN AopAllSetupSvcReady(PAOP_DEVICE_CONTEXT Dev)
+{
+    uint32_t k;
+    if (!Dev->SetupApReady || !Dev->SetupMapDone)
+        return FALSE;
+    for (k = 0; k < Dev->SetupExpectedCount; k++) {
+        if (Dev->SetupExpected[k] >= 0x20u && ((Dev->SetupReadyMask & (1u << k)) == 0u))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
+{
+    NTSTATUS st;
+    uint32_t t, ep;
+    const AOP_SERVICE_ENTRY *se;
+
+    AopLoadAdtCalibration(Dev);
+    AopLoadAlsCalFile(Dev);
+
+    st = AopDartInitStream(Dev, &Dev->Dart0, 0u, 0x11000000000ULL);
+    if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+    st = AopDartInitStream(Dev, &Dev->Dart1, 1u, 0x20000000000ULL);
+    if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+
+    st = AopDartMapBuf(Dev, &Dev->Dart1, 13u * AOP_PAGE_SIZE, &Dev->SetupArena);
+    if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+    st = AopDartMapBuf(Dev, &Dev->Dart0, AOP_PAGE_SIZE, &Dev->DmRing);
+    if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+
+    if ((AopRd32(Dev->AscBase, AOP_ASC_CPU_CTRL) & AOP_ASC_CPU_RUN) != 0u) {
+        Dev->Live.LastError = (uint32_t)STATUS_DEVICE_BUSY;
+        return;
+    }
+
+    /* Release AOP CPU and kick RTKit INIT handshake */
+    Dev->Live.BootStage = 1u;
+    AopWr32(Dev->AscBase, AOP_ASC_CPU_CTRL, AopRd32(Dev->AscBase, AOP_ASC_CPU_CTRL) | AOP_ASC_CPU_RUN);
+    AopMboxSend(Dev, 0u, (6ULL << 52) | 0x220ULL);
+
+    /* Wait for RTKit AP ON + Setup Port buffers (up to 4s) */
+    for (t = 0; t < 2000u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); t++) {
+        AopPumpOnce(Dev);
+        if (Dev->RtkApReady && Dev->SetupMapDone && !Dev->SetupPwrSent) {
+            Dev->Live.BootStage = 2u;
+            AopSetupSend(Dev, 0u, (0xBULL << 52) | 0x220ULL);
+            Dev->SetupPwrSent = TRUE;
+        }
+        if (Dev->RtkApReady && AopAllSetupSvcReady(Dev))
+            break;
+        AopSleepMs(2u);
+    }
+    if (!Dev->RtkApReady || !AopAllSetupSvcReady(Dev)) {
+        Dev->Live.LastError = (uint32_t)STATUS_IO_TIMEOUT;
+        return;
+    }
+
+    /* Start all advertised AFK endpoints (0x20..0x30) */
+    Dev->Live.BootStage = 3u;
+    for (ep = AOP_AFK_EP_FIRST; ep < AOP_AFK_EP_FIRST + AOP_AFK_EP_COUNT; ep++) {
+        if ((Dev->RtkEpBitmap & (1ULL << ep)) != 0ULL) {
+            AopMboxSend(Dev, 0u, (5ULL << 52) | ((uint64_t)ep << 32) | 2ULL);
+            AopMboxSend(Dev, (uint8_t)ep, 0x80ULL << 48);
+        }
+    }
+
+    /* Pump 1.2s for AFK rings + service announcements */
+    for (t = 0; t < 600u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); t++) {
+        AopPumpOnce(Dev);
+        AopSleepMs(2u);
+    }
+
+    /* Configure Accelerometer (ADT props 75/76/77 + cal_state 61=2 + 20 Hz) */
+    se = AopFindServiceByName(Dev, "accel");
+    if (se && Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid) {
+        (void)AopSetPropBlob(Dev, se, 75u, Dev->AccelCal[0].Data, Dev->AccelCal[0].Len);
+        (void)AopSetPropBlob(Dev, se, 76u, Dev->AccelCal[1].Data, Dev->AccelCal[1].Len);
+        (void)AopSetPropBlob(Dev, se, 77u, Dev->AccelCal[2].Data, Dev->AccelCal[2].Len);
+        (void)AopSetPropU32(Dev, se, 61u, 2u);
+        (void)AopSetPropU32(Dev, se, 0u, 50000u);
+    }
+
+    /* Configure Gyrometer (ADT props 75/76/77 + cal_state 61=2 + 20 Hz) */
+    se = AopFindServiceByName(Dev, "gyro");
+    if (se && Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid) {
+        (void)AopSetPropBlob(Dev, se, 75u, Dev->GyroCal[0].Data, Dev->GyroCal[0].Len);
+        (void)AopSetPropBlob(Dev, se, 76u, Dev->GyroCal[1].Data, Dev->GyroCal[1].Len);
+        (void)AopSetPropBlob(Dev, se, 77u, Dev->GyroCal[2].Data, Dev->GyroCal[2].Len);
+        (void)AopSetPropU32(Dev, se, 61u, 2u);
+        (void)AopSetPropU32(Dev, se, 0u, 50000u);
+    }
+
+    /* Configure AOP Board Temperature (als-temp: cal_state 61=1 + 1 Hz) */
+    se = AopFindServiceByName(Dev, "als-temp");
+    if (se) {
+        (void)AopSetPropU32(Dev, se, 61u, 1u);
+        (void)AopSetPropU32(Dev, se, 0u, 1000000u);
+    }
+
+    /* Configure Device Orientation Fusion (devmotion6 fastpath ring + 20 Hz) */
+    se = AopFindServiceByName(Dev, "devmotion6");
+    if (se) {
+        if (AopGetProp(Dev, se, 81u, 8u) && Dev->ReplyRc == 0u && Dev->ReplyExtraLen >= 4u) {
+            uint32_t plen = Le32(Dev->ReplyExtra);
+            if (plen >= 5u && plen <= 108u) {
+                uint8_t openBody[4 + 84];
+                Dev->DmPayloadLen = plen;
+                Dev->DmStride = (plen + 75u) & ~63u;
+                (void)AopSetPropU32(Dev, se, 61u, 1u);
+                RtlZeroMemory(openBody, sizeof(openBody));
+                PutLe64(openBody + 4u, 1ULL);
+                PutLe64(openBody + 16u, Dev->DmRing.Iova);
+                PutLe32(openBody + 24u, (uint32_t)Dev->DmRing.Size);
+                PutLe32(openBody + 28u, plen);
+                if (AopSendEpicV4Sync(Dev, se->Ep, se->Chan, AOP_EPIC_SUB_CLIENT_OPEN,
+                                      openBody, sizeof(openBody), 0u, 250u) && Dev->ReplyRc == 0u) {
+                    Dev->DmOpened = TRUE;
+                    (void)AopSetPropU32(Dev, se, 0u, 50000u);
+                }
+            }
+        }
+    }
+
+    /* Configure Ambient Light Sensor (als: identify model + optional calibration + 5 Hz) */
+    se = AopFindServiceByName(Dev, "als");
+    if (se) {
+        if (AopGetProp(Dev, se, 0xFu, 16u) && Dev->ReplyRc == 0u && Dev->ReplyExtraLen > 0u) {
+            uint32_t n = Dev->ReplyExtraLen < 15u ? Dev->ReplyExtraLen : 15u;
+            RtlZeroMemory(Dev->Live.AlsModel, sizeof(Dev->Live.AlsModel));
+            RtlCopyMemory(Dev->Live.AlsModel, Dev->ReplyExtra, n);
+            if (AopAsciiEq(Dev->Live.AlsModel, "Redbird"))        Dev->Live.AlsModelId = 1u;
+            else if (AopAsciiEq(Dev->Live.AlsModel, "CT817"))     Dev->Live.AlsModelId = 2u;
+            else if (AopAsciiEq(Dev->Live.AlsModel, "FireFish2")) Dev->Live.AlsModelId = 3u;
+        }
+        if (Dev->Live.AlsModelId == 2u) {
+            (void)AopSetPropU32(Dev, se, 0xE1u, 6u);
+            (void)AopSetPropU32(Dev, se, 0x16u, 1u);
+            (void)AopSetPropU32(Dev, se, 0x5Cu, 0u);
+        } else if (Dev->AlsCalValid) {
+            (void)AopSetPropBlob(Dev, se, 0x0Bu, Dev->AlsCalData, Dev->AlsCalLen);
+        }
+        (void)AopSetPropU32(Dev, se, 0u, 200000u);
+    }
+
+    Dev->Live.BootStage = 4u;
+}
+
+static void AopSubmitVhfInput(PAOP_DEVICE_CONTEXT Dev, UCHAR ReportId, PVOID Buf, ULONG Len)
+{
+    HID_XFER_PACKET pkt;
+    if (!Dev->VhfHandle || !Dev->VhfStarted)
+        return;
+    pkt.reportId = ReportId;
+    pkt.reportBuffer = (PUCHAR)Buf;
+    pkt.reportBufferLen = Len;
+    (void)VhfReadReportSubmit(Dev->VhfHandle, &pkt);
+}
+
+static void AopPollThreadRoutine(_In_ PVOID StartContext)
+{
+    PAOP_DEVICE_CONTEXT dev = (PAOP_DEVICE_CONTEXT)StartContext;
+    LARGE_INTEGER waitTimeout;
+    uint32_t tick = 0;
+
+    AopBootAndConfigureSensors(dev);
+
+    waitTimeout.QuadPart = -50LL * 10000LL; /* 50 ms (20 Hz) */
+
+    while (!InterlockedCompareExchange(&dev->Stopping, 0, 0)) {
+        if (dev->Live.BootStage == 4u) {
+            AopPumpOnce(dev);
+            AopPollDevMotionFastpath(dev);
+
+            dev->Live.DartError0 = AopRd32(dev->DartBase, AOP_DART_ERROR);
+            dev->Live.DartExc0 = AopRd32(dev->DartBase, AOP_DART_V2_EXC0);
+
+            tick++;
+            if ((tick % 4u) == 0u) {
+                /* 200 ms cadence for motion/orientation VHF push */
+                AOP_HID_INPUT_XYZ32 acc, gyr;
+                AOP_HID_INPUT_ORIENT ori;
+                uint32_t valid;
+                WdfSpinLockAcquire(dev->StateLock);
+                valid = dev->Live.ServicesValid;
+                acc = dev->InAccel;
+                gyr = dev->InGyro;
+                ori = dev->InOrient;
+                WdfSpinLockRelease(dev->StateLock);
+
+                if (valid & AOP_SVC_BIT_ACCEL)
+                    AopSubmitVhfInput(dev, AOP_HID_REPORT_ID_ACCEL, &acc, sizeof(acc));
+                if (valid & AOP_SVC_BIT_GYRO)
+                    AopSubmitVhfInput(dev, AOP_HID_REPORT_ID_GYRO, &gyr, sizeof(gyr));
+                if (valid & AOP_SVC_BIT_DEVMOTION6)
+                    AopSubmitVhfInput(dev, AOP_HID_REPORT_ID_ORIENT, &ori, sizeof(ori));
+            }
+            if ((tick % 10u) == 0u) {
+                /* 500 ms cadence for hinge / ALS / temp VHF push */
+                AOP_HID_INPUT_HINGE hng;
+                AOP_HID_INPUT_ALS als;
+                AOP_HID_INPUT_TEMP tmp;
+                uint32_t valid;
+                WdfSpinLockAcquire(dev->StateLock);
+                valid = dev->Live.ServicesValid;
+                hng = dev->InHinge;
+                als = dev->InAls;
+                tmp = dev->InTemp;
+                WdfSpinLockRelease(dev->StateLock);
+
+                if (valid & AOP_SVC_BIT_LAS)
+                    AopSubmitVhfInput(dev, AOP_HID_REPORT_ID_HINGE, &hng, sizeof(hng));
+                if (valid & AOP_SVC_BIT_ALS)
+                    AopSubmitVhfInput(dev, AOP_HID_REPORT_ID_ALS, &als, sizeof(als));
+                if (valid & AOP_SVC_BIT_ALS_TEMP)
+                    AopSubmitVhfInput(dev, AOP_HID_REPORT_ID_TEMP, &tmp, sizeof(tmp));
+            }
+        }
+
+        if (KeWaitForSingleObject(&dev->StopEvent, Executive, KernelMode, FALSE, &waitTimeout) == STATUS_SUCCESS)
+            break;
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* ----------------------------------------------------- VHF HID Callbacks */
+
+static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
+{
+    RtlZeroMemory(&Dev->Live, sizeof(Dev->Live));
+    Dev->Live.StructSize = sizeof(Dev->Live);
+
+    /* 1. Hinge Angle */
+    RtlZeroMemory(&Dev->FeatHinge, sizeof(Dev->FeatHinge));
+    Dev->FeatHinge.ReportId = AOP_HID_REPORT_ID_HINGE;
+    Dev->FeatHinge.ConnectionType = AOP_SEL_CONN_INTEGRATED;
+    Dev->FeatHinge.ReportingState = AOP_SEL_REPORT_ALL_EVENTS;
+    Dev->FeatHinge.PowerState = AOP_SEL_POWER_D0;
+    Dev->FeatHinge.SensorStatus = AOP_SEL_STATE_INIT;
+    Dev->FeatHinge.ReportIntervalMs = 500u;
+    Dev->FeatHinge.MinReportIntervalMs = 100u;
+    Dev->FeatHinge.ChangeSensitivity = 100u; /* 1.00 deg */
+    Dev->FeatHinge.Maximum = 36000u;
+    Dev->FeatHinge.Minimum = 0u;
+    AppleAopSensorsFillUtf16(Dev->FeatHinge.FriendlyName, AOP_HID_STR_CHARS, "Apple Lid Hinge Angle");
+    AppleAopSensorsFillUtf16(Dev->FeatHinge.Manufacturer, AOP_HID_STR_CHARS, "Apple");
+    AppleAopSensorsFillUtf16(Dev->FeatHinge.Model, AOP_HID_STR_CHARS, "J813 AOP LAS");
+
+    Dev->InHinge.ReportId = AOP_HID_REPORT_ID_HINGE;
+    Dev->InHinge.SensorState = AOP_SEL_STATE_NO_DATA;
+    Dev->InHinge.SensorEvent = AOP_SEL_EVENT_STATE_CHG;
+
+    /* 2. 3D Accelerometer */
+    RtlZeroMemory(&Dev->FeatAccel, sizeof(Dev->FeatAccel));
+    Dev->FeatAccel.ReportId = AOP_HID_REPORT_ID_ACCEL;
+    Dev->FeatAccel.ConnectionType = AOP_SEL_CONN_INTEGRATED;
+    Dev->FeatAccel.ReportingState = AOP_SEL_REPORT_ALL_EVENTS;
+    Dev->FeatAccel.PowerState = AOP_SEL_POWER_D0;
+    Dev->FeatAccel.SensorStatus = AOP_SEL_STATE_INIT;
+    Dev->FeatAccel.ReportIntervalMs = 100u;
+    Dev->FeatAccel.MinReportIntervalMs = 20u;
+    Dev->FeatAccel.ChangeSensitivity = 100u; /* 0.01 G */
+    Dev->FeatAccel.Maximum = 160000;
+    Dev->FeatAccel.Minimum = -160000;
+    AppleAopSensorsFillUtf16(Dev->FeatAccel.FriendlyName, AOP_HID_STR_CHARS, "Apple 3D Accelerometer");
+    AppleAopSensorsFillUtf16(Dev->FeatAccel.Manufacturer, AOP_HID_STR_CHARS, "Apple");
+    AppleAopSensorsFillUtf16(Dev->FeatAccel.Model, AOP_HID_STR_CHARS, "J813 AOP Accel");
+
+    Dev->InAccel.ReportId = AOP_HID_REPORT_ID_ACCEL;
+    Dev->InAccel.SensorState = AOP_SEL_STATE_NO_DATA;
+    Dev->InAccel.SensorEvent = AOP_SEL_EVENT_STATE_CHG;
+
+    /* 3. 3D Gyrometer */
+    RtlZeroMemory(&Dev->FeatGyro, sizeof(Dev->FeatGyro));
+    Dev->FeatGyro.ReportId = AOP_HID_REPORT_ID_GYRO;
+    Dev->FeatGyro.ConnectionType = AOP_SEL_CONN_INTEGRATED;
+    Dev->FeatGyro.ReportingState = AOP_SEL_REPORT_ALL_EVENTS;
+    Dev->FeatGyro.PowerState = AOP_SEL_POWER_D0;
+    Dev->FeatGyro.SensorStatus = AOP_SEL_STATE_INIT;
+    Dev->FeatGyro.ReportIntervalMs = 100u;
+    Dev->FeatGyro.MinReportIntervalMs = 20u;
+    Dev->FeatGyro.ChangeSensitivity = 50u; /* 0.50 deg/s */
+    Dev->FeatGyro.Maximum = 200000;
+    Dev->FeatGyro.Minimum = -200000;
+    AppleAopSensorsFillUtf16(Dev->FeatGyro.FriendlyName, AOP_HID_STR_CHARS, "Apple 3D Gyrometer");
+    AppleAopSensorsFillUtf16(Dev->FeatGyro.Manufacturer, AOP_HID_STR_CHARS, "Apple");
+    AppleAopSensorsFillUtf16(Dev->FeatGyro.Model, AOP_HID_STR_CHARS, "J813 AOP Gyro");
+
+    Dev->InGyro.ReportId = AOP_HID_REPORT_ID_GYRO;
+    Dev->InGyro.SensorState = AOP_SEL_STATE_NO_DATA;
+    Dev->InGyro.SensorEvent = AOP_SEL_EVENT_STATE_CHG;
+
+    /* 4. Device Orientation Fusion */
+    RtlZeroMemory(&Dev->FeatOrient, sizeof(Dev->FeatOrient));
+    Dev->FeatOrient.ReportId = AOP_HID_REPORT_ID_ORIENT;
+    Dev->FeatOrient.ConnectionType = AOP_SEL_CONN_INTEGRATED;
+    Dev->FeatOrient.ReportingState = AOP_SEL_REPORT_ALL_EVENTS;
+    Dev->FeatOrient.PowerState = AOP_SEL_POWER_D0;
+    Dev->FeatOrient.SensorStatus = AOP_SEL_STATE_INIT;
+    Dev->FeatOrient.ReportIntervalMs = 100u;
+    Dev->FeatOrient.MinReportIntervalMs = 20u;
+    Dev->FeatOrient.ChangeSensitivity = 100u;
+    Dev->FeatOrient.Maximum = 10000;
+    Dev->FeatOrient.Minimum = -10000;
+    AppleAopSensorsFillUtf16(Dev->FeatOrient.FriendlyName, AOP_HID_STR_CHARS, "Apple Orientation");
+    AppleAopSensorsFillUtf16(Dev->FeatOrient.Manufacturer, AOP_HID_STR_CHARS, "Apple");
+    AppleAopSensorsFillUtf16(Dev->FeatOrient.Model, AOP_HID_STR_CHARS, "J813 AOP DevMotion6");
+
+    Dev->InOrient.ReportId = AOP_HID_REPORT_ID_ORIENT;
+    Dev->InOrient.SensorState = AOP_SEL_STATE_NO_DATA;
+    Dev->InOrient.SensorEvent = AOP_SEL_EVENT_STATE_CHG;
+    Dev->InOrient.Quat[3] = 10000; /* W = 1.0 until fused */
+
+    /* 5. Ambient Light Sensor */
+    RtlZeroMemory(&Dev->FeatAls, sizeof(Dev->FeatAls));
+    Dev->FeatAls.ReportId = AOP_HID_REPORT_ID_ALS;
+    Dev->FeatAls.ConnectionType = AOP_SEL_CONN_INTEGRATED;
+    Dev->FeatAls.ReportingState = AOP_SEL_REPORT_ALL_EVENTS;
+    Dev->FeatAls.PowerState = AOP_SEL_POWER_D0;
+    Dev->FeatAls.SensorStatus = AOP_SEL_STATE_NO_DATA;
+    Dev->FeatAls.ReportIntervalMs = 500u;
+    Dev->FeatAls.MinReportIntervalMs = 200u;
+    Dev->FeatAls.ChangeSensitivity = 100u;
+    Dev->FeatAls.Maximum = 10000000;
+    Dev->FeatAls.Minimum = 0;
+    AppleAopSensorsFillUtf16(Dev->FeatAls.FriendlyName, AOP_HID_STR_CHARS, "Apple Ambient Light");
+    AppleAopSensorsFillUtf16(Dev->FeatAls.Manufacturer, AOP_HID_STR_CHARS, "Apple");
+    AppleAopSensorsFillUtf16(Dev->FeatAls.Model, AOP_HID_STR_CHARS, "J813 AOP VD6286");
+
+    Dev->InAls.ReportId = AOP_HID_REPORT_ID_ALS;
+    Dev->InAls.SensorState = AOP_SEL_STATE_NO_DATA;
+    Dev->InAls.SensorEvent = AOP_SEL_EVENT_STATE_CHG;
+
+    /* 6. AOP Board Temperature */
+    RtlZeroMemory(&Dev->FeatTemp, sizeof(Dev->FeatTemp));
+    Dev->FeatTemp.ReportId = AOP_HID_REPORT_ID_TEMP;
+    Dev->FeatTemp.ConnectionType = AOP_SEL_CONN_INTEGRATED;
+    Dev->FeatTemp.ReportingState = AOP_SEL_REPORT_ALL_EVENTS;
+    Dev->FeatTemp.PowerState = AOP_SEL_POWER_D0;
+    Dev->FeatTemp.SensorStatus = AOP_SEL_STATE_INIT;
+    Dev->FeatTemp.ReportIntervalMs = 1000u;
+    Dev->FeatTemp.MinReportIntervalMs = 500u;
+    Dev->FeatTemp.ChangeSensitivity = 10u; /* 0.10 C */
+    Dev->FeatTemp.Maximum = 12500;
+    Dev->FeatTemp.Minimum = -4000;
+    AppleAopSensorsFillUtf16(Dev->FeatTemp.FriendlyName, AOP_HID_STR_CHARS, "Apple AOP Board Temp");
+    AppleAopSensorsFillUtf16(Dev->FeatTemp.Manufacturer, AOP_HID_STR_CHARS, "Apple");
+    AppleAopSensorsFillUtf16(Dev->FeatTemp.Model, AOP_HID_STR_CHARS, "J813 AOP ALS-Temp");
+
+    Dev->InTemp.ReportId = AOP_HID_REPORT_ID_TEMP;
+    Dev->InTemp.SensorState = AOP_SEL_STATE_NO_DATA;
+    Dev->InTemp.SensorEvent = AOP_SEL_EVENT_STATE_CHG;
+}
+
+static VOID AopVhfGetFeature(
+    _In_ PVOID VhfClientContext,
+    _In_ VHFOPERATIONHANDLE VhfOperationHandle,
+    _In_opt_ PVOID VhfOperationContext,
+    _In_ PHID_XFER_PACKET HidTransferPacket)
+{
+    PAOP_DEVICE_CONTEXT dev = (PAOP_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_SUCCESS;
+    PVOID src = NULL;
+    ULONG need = 0;
+
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    WdfSpinLockAcquire(dev->StateLock);
+    switch (HidTransferPacket->reportId) {
+    case AOP_HID_REPORT_ID_HINGE:  src = &dev->FeatHinge;  need = sizeof(dev->FeatHinge);  break;
+    case AOP_HID_REPORT_ID_ACCEL:  src = &dev->FeatAccel;  need = sizeof(dev->FeatAccel);  break;
+    case AOP_HID_REPORT_ID_GYRO:   src = &dev->FeatGyro;   need = sizeof(dev->FeatGyro);   break;
+    case AOP_HID_REPORT_ID_ORIENT: src = &dev->FeatOrient; need = sizeof(dev->FeatOrient); break;
+    case AOP_HID_REPORT_ID_ALS:    src = &dev->FeatAls;    need = sizeof(dev->FeatAls);    break;
+    case AOP_HID_REPORT_ID_TEMP:   src = &dev->FeatTemp;   need = sizeof(dev->FeatTemp);   break;
+    default: status = STATUS_INVALID_PARAMETER; break;
+    }
+
+    if (NT_SUCCESS(status)) {
+        if (HidTransferPacket->reportBufferLen < need) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(HidTransferPacket->reportBuffer, src, need);
+            HidTransferPacket->reportBufferLen = need;
+        }
+    }
+    WdfSpinLockRelease(dev->StateLock);
+
+    (void)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+static VOID AopVhfSetFeature(
+    _In_ PVOID VhfClientContext,
+    _In_ VHFOPERATIONHANDLE VhfOperationHandle,
+    _In_opt_ PVOID VhfOperationContext,
+    _In_ PHID_XFER_PACKET HidTransferPacket)
+{
+    PAOP_DEVICE_CONTEXT dev = (PAOP_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    WdfSpinLockAcquire(dev->StateLock);
+    if (HidTransferPacket->reportBufferLen >= 9u) {
+        const UCHAR *in = HidTransferPacket->reportBuffer;
+        UCHAR repState = in[2];
+        UCHAR pwrState = in[3];
+        uint32_t interval = Le32(in + 5u);
+        if (interval < 20u) interval = 20u;
+        if (interval > 60000u) interval = 60000u;
+
+        switch (HidTransferPacket->reportId) {
+        case AOP_HID_REPORT_ID_HINGE:
+            dev->FeatHinge.ReportingState = repState;
+            dev->FeatHinge.PowerState = pwrState;
+            dev->FeatHinge.ReportIntervalMs = interval;
+            if (HidTransferPacket->reportBufferLen >= 15u)
+                dev->FeatHinge.ChangeSensitivity = Le16(in + 13u);
+            break;
+        case AOP_HID_REPORT_ID_ACCEL:
+            dev->FeatAccel.ReportingState = repState;
+            dev->FeatAccel.PowerState = pwrState;
+            dev->FeatAccel.ReportIntervalMs = interval;
+            if (HidTransferPacket->reportBufferLen >= 17u)
+                dev->FeatAccel.ChangeSensitivity = Le32(in + 13u);
+            break;
+        case AOP_HID_REPORT_ID_GYRO:
+            dev->FeatGyro.ReportingState = repState;
+            dev->FeatGyro.PowerState = pwrState;
+            dev->FeatGyro.ReportIntervalMs = interval;
+            if (HidTransferPacket->reportBufferLen >= 17u)
+                dev->FeatGyro.ChangeSensitivity = Le32(in + 13u);
+            break;
+        case AOP_HID_REPORT_ID_ORIENT:
+            dev->FeatOrient.ReportingState = repState;
+            dev->FeatOrient.PowerState = pwrState;
+            dev->FeatOrient.ReportIntervalMs = interval;
+            if (HidTransferPacket->reportBufferLen >= 15u)
+                dev->FeatOrient.ChangeSensitivity = Le16(in + 13u);
+            break;
+        case AOP_HID_REPORT_ID_ALS:
+            dev->FeatAls.ReportingState = repState;
+            dev->FeatAls.PowerState = pwrState;
+            dev->FeatAls.ReportIntervalMs = interval;
+            if (HidTransferPacket->reportBufferLen >= 17u)
+                dev->FeatAls.ChangeSensitivity = Le32(in + 13u);
+            break;
+        case AOP_HID_REPORT_ID_TEMP:
+            dev->FeatTemp.ReportingState = repState;
+            dev->FeatTemp.PowerState = pwrState;
+            dev->FeatTemp.ReportIntervalMs = interval;
+            if (HidTransferPacket->reportBufferLen >= 15u)
+                dev->FeatTemp.ChangeSensitivity = Le16(in + 13u);
+            break;
+        default:
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+    } else {
+        status = STATUS_BUFFER_TOO_SMALL;
+    }
+    WdfSpinLockRelease(dev->StateLock);
+
+    (void)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+static VOID AopVhfGetInputReport(
+    _In_ PVOID VhfClientContext,
+    _In_ VHFOPERATIONHANDLE VhfOperationHandle,
+    _In_opt_ PVOID VhfOperationContext,
+    _In_ PHID_XFER_PACKET HidTransferPacket)
+{
+    PAOP_DEVICE_CONTEXT dev = (PAOP_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_SUCCESS;
+    PVOID src = NULL;
+    ULONG need = 0;
+
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    WdfSpinLockAcquire(dev->StateLock);
+    switch (HidTransferPacket->reportId) {
+    case AOP_HID_REPORT_ID_HINGE:  src = &dev->InHinge;  need = sizeof(dev->InHinge);  break;
+    case AOP_HID_REPORT_ID_ACCEL:  src = &dev->InAccel;  need = sizeof(dev->InAccel);  break;
+    case AOP_HID_REPORT_ID_GYRO:   src = &dev->InGyro;   need = sizeof(dev->InGyro);   break;
+    case AOP_HID_REPORT_ID_ORIENT: src = &dev->InOrient; need = sizeof(dev->InOrient); break;
+    case AOP_HID_REPORT_ID_ALS:    src = &dev->InAls;    need = sizeof(dev->InAls);    break;
+    case AOP_HID_REPORT_ID_TEMP:   src = &dev->InTemp;   need = sizeof(dev->InTemp);   break;
+    default: status = STATUS_INVALID_PARAMETER; break;
+    }
+
+    if (NT_SUCCESS(status)) {
+        if (HidTransferPacket->reportBufferLen < need) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(HidTransferPacket->reportBuffer, src, need);
+            HidTransferPacket->reportBuffer[2] = AOP_SEL_EVENT_POLL_RESP;
+            HidTransferPacket->reportBufferLen = need;
+        }
+    }
+    WdfSpinLockRelease(dev->StateLock);
+
+    (void)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+/* ----------------------------------------------------- KMDF Device / IO */
+
+static VOID AopEvtIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(WdfIoQueueGetDevice(Queue));
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t bytes = 0;
+
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (IoControlCode == IOCTL_APPLE_AOP_SENSORS_GET_STATE) {
+        APPLE_AOP_SENSORS_STATE *out = NULL;
+        if (OutputBufferLength < sizeof(APPLE_AOP_SENSORS_STATE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_AOP_SENSORS_STATE), (PVOID *)&out, NULL);
+            if (NT_SUCCESS(status)) {
+                WdfSpinLockAcquire(dev->StateLock);
+                *out = dev->Live;
+                WdfSpinLockRelease(dev->StateLock);
+                bytes = sizeof(APPLE_AOP_SENSORS_STATE);
+            }
+        }
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, bytes);
+}
+
+static NTSTATUS AopEvtPrepareHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
+    ULONG count, i, memIdx = 0;
+    VHF_CONFIG vhfCfg;
+    HANDLE hThread = NULL;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    for (i = 0; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (desc->Type != CmResourceTypeMemory)
+            continue;
+        {
+            PVOID mapped = MmMapIoSpace(desc->u.Memory.Start, desc->u.Memory.Length, MmNonCached);
+            if (!mapped)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            if (memIdx == 0u)      { dev->AscBase = (PUCHAR)mapped;   dev->AscLen = desc->u.Memory.Length; }
+            else if (memIdx == 1u) { dev->SramBase = (PUCHAR)mapped;  dev->SramLen = desc->u.Memory.Length; }
+            else if (memIdx == 2u) { dev->DartBase = (PUCHAR)mapped;  dev->DartLen = desc->u.Memory.Length; }
+            else if (memIdx == 3u) { dev->SetupBase = (PUCHAR)mapped; dev->SetupLen = desc->u.Memory.Length; }
+            else { MmUnmapIoSpace(mapped, desc->u.Memory.Length); }
+            memIdx++;
+        }
+    }
+
+    if (!dev->AscBase || !dev->DartBase || !dev->SetupBase)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    AopInitHidState(dev);
+
+    dev->HidDescriptorLen = (ULONG)AppleAopSensorsBuildHidDescriptor(
+        dev->HidDescriptor, sizeof(dev->HidDescriptor));
+    if (dev->HidDescriptorLen == 0u)
+        return STATUS_INTERNAL_ERROR;
+
+    VHF_CONFIG_INIT(&vhfCfg, WdfDeviceWdmGetDeviceObject(Device),
+                    (USHORT)dev->HidDescriptorLen, dev->HidDescriptor);
+    vhfCfg.VendorID = 0x05ACu;
+    vhfCfg.ProductID = 0x8156u;
+    vhfCfg.VersionNumber = 0x0100u;
+    vhfCfg.VhfClientContext = dev;
+    vhfCfg.EvtVhfAsyncOperationGetFeature = AopVhfGetFeature;
+    vhfCfg.EvtVhfAsyncOperationSetFeature = AopVhfSetFeature;
+    vhfCfg.EvtVhfAsyncOperationGetInputReport = AopVhfGetInputReport;
+
+    status = VhfCreate(&vhfCfg, &dev->VhfHandle);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = VhfStart(dev->VhfHandle);
+    if (!NT_SUCCESS(status)) {
+        VhfDelete(dev->VhfHandle, TRUE);
+        dev->VhfHandle = NULL;
+        return status;
+    }
+    dev->VhfStarted = TRUE;
+
+    KeInitializeEvent(&dev->StopEvent, NotificationEvent, FALSE);
+    InterlockedExchange(&dev->Stopping, 0);
+
+    status = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                  AopPollThreadRoutine, dev);
+    if (NT_SUCCESS(status)) {
+        status = ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType,
+                                           KernelMode, (PVOID *)&dev->PollThread, NULL);
+        ZwClose(hThread);
+    }
+
+    return status;
+}
+
+static NTSTATUS AopEvtReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
+
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    InterlockedExchange(&dev->Stopping, 1);
+    KeSetEvent(&dev->StopEvent, IO_NO_INCREMENT, FALSE);
+    if (dev->PollThread) {
+        KeWaitForSingleObject(dev->PollThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(dev->PollThread);
+        dev->PollThread = NULL;
+    }
+
+    if (dev->VhfHandle) {
+        VhfDelete(dev->VhfHandle, TRUE);
+        dev->VhfHandle = NULL;
+        dev->VhfStarted = FALSE;
+    }
+
+    if (dev->Dart0.L0Va) { MmUnmapIoSpace((PVOID)dev->Dart0.L0Va, AOP_PAGE_SIZE); dev->Dart0.L0Va = NULL; }
+    if (dev->Dart1.L0Va) { MmUnmapIoSpace((PVOID)dev->Dart1.L0Va, AOP_PAGE_SIZE); dev->Dart1.L0Va = NULL; }
+
+    /* Note: retain DMA buffers if AOP CPU is still running so DMA never hits freed RAM. */
+    if (dev->Live.BootStage == 0u) {
+        uint32_t i;
+        for (i = 0; i < dev->DmaAllocCount; i++) {
+            if (dev->DmaAllocs[i].RawVa)
+                MmFreeContiguousMemory(dev->DmaAllocs[i].RawVa);
+        }
+        dev->DmaAllocCount = 0;
+    }
+
+    if (dev->AscBase)   { MmUnmapIoSpace(dev->AscBase, dev->AscLen);     dev->AscBase = NULL; }
+    if (dev->SramBase)  { MmUnmapIoSpace(dev->SramBase, dev->SramLen);   dev->SramBase = NULL; }
+    if (dev->DartBase)  { MmUnmapIoSpace(dev->DartBase, dev->DartLen);   dev->DartBase = NULL; }
+    if (dev->SetupBase) { MmUnmapIoSpace(dev->SetupBase, dev->SetupLen); dev->SetupBase = NULL; }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AopEvtDeviceAdd(
+    _In_ WDFDRIVER Driver,
+    _Inout_ PWDFDEVICE_INIT DeviceInit)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_IO_QUEUE_CONFIG qCfg;
+    WDFDEVICE device;
+    PAOP_DEVICE_CONTEXT dev;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Driver);
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = AopEvtPrepareHardware;
+    pnp.EvtDeviceReleaseHardware = AopEvtReleaseHardware;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, AOP_DEVICE_CONTEXT);
+    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    dev = AopGetContext(device);
+    dev->Device = device;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    status = WdfSpinLockCreate(&attrs, &dev->StateLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_APPLE_AOP_SENSORS, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.EvtIoDeviceControl = AopEvtIoDeviceControl;
+    status = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    return status;
+}
+
+NTSTATUS DriverEntry(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG cfg;
+    WDF_DRIVER_CONFIG_INIT(&cfg, AopEvtDeviceAdd);
+    cfg.DriverPoolTag = AOP_POOL_TAG;
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+}

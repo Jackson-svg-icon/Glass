@@ -138,20 +138,95 @@ TestProvenWindowAllowsTheTopOfRamWord(void)
           "a proven window must allow the whole firmware image copy");
 }
 
+static void
+TestNativeTcmBackendSelection(void)
+{
+    struct apple_bcm_wifi_tcm_bounds bounds = ProvenBounds();
+
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_BAR2,
+          "a full derived RAM window inside BAR2 selects direct BAR2");
+    CHECK(AppleBcmWifiSelectTcmBackend(NULL, 0) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "a missing geometry selects no route");
+    bounds.window_proven = 0;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "an underived RAM window selects no route");
+    bounds = ProvenBounds();
+    bounds.bar2_length = bounds.ram_base + bounds.ram_size - 1u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "a translated BAR2 grant one byte short selects no route");
+    bounds = ProvenBounds();
+    bounds.ram_size = 0u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "zero RAM selects no route");
+
+    /* The backplane route needs a derived RAM window and NOTHING about BAR2:
+     * it never issues a BAR2 transaction. MEASURED 2026-08-06 in m1n1, both
+     * directions, after the sys_mem edge. */
+    bounds = ProvenBounds();
+    bounds.bar2_length = 0x1000u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 1) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE,
+          "the backplane route ignores a BAR2 grant too small for the window");
+    bounds.window_proven = 0;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 1) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "but it still requires a RAM window derived from the memory core");
+    bounds = ProvenBounds();
+    bounds.ram_size = 0u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 1) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "and zero RAM selects no route on either path");
+}
+
+static void
+TestMsiClaimSemantics(void)
+{
+    const uint32_t understood = 0x0000ffffu;
+
+    CHECK(AppleBcmWifiShouldClaimInterrupt(1, 1, 0u, understood),
+          "a dedicated MSI is claimed after firmware clears mailbox status");
+    CHECK(AppleBcmWifiShouldClaimInterrupt(1, 0, 0u, understood),
+          "a dedicated MSI does not depend on a BAR read");
+    CHECK(AppleBcmWifiShouldClaimInterrupt(1, 1, 0x80000000u, understood),
+          "a dedicated MSI cannot belong to a sharing partner");
+    CHECK(!AppleBcmWifiShouldClaimInterrupt(0, 1, 0u, understood),
+          "a shared line with zero status is not claimed");
+    CHECK(!AppleBcmWifiShouldClaimInterrupt(0, 0, 1u, understood),
+          "a shared line with an unreadable status is not claimed");
+    CHECK(!AppleBcmWifiShouldClaimInterrupt(0, 1, 0x80000000u, understood),
+          "a shared line with no understood bit is not claimed");
+    CHECK(AppleBcmWifiShouldClaimInterrupt(0, 1, 1u, understood),
+          "a shared line with an understood bit is claimed");
+}
+
 /*
  * The reset vector goes to TCM offset ZERO, outside [rambase, rambase+size)
- * -- brcmf_pcie_buscore_activate(), pcie.c:1900-1906. It is the one such
- * access the reference driver makes, so it is the one exception here.
+ * -- brcmf_pcie_buscore_activate(), pcie.c:1900-1906. It used to be the one
+ * exemption here.
+ *
+ * MEASURED 2026-08-06, and the exemption is now REFUSED. With the aperture
+ * proven open in m1n1 by the sys_mem reset->up edge, the whole window was
+ * swept: BAR2+0x000000 and BAR2+0x100000 abort, while BAR2+0x200000
+ * (0xdd404082), +0x280000 and +0x3ffffc return varied SRAM. The aperture is
+ * live from RamBase upward and DEAD BELOW IT even when everything works, so
+ * offset 0 is not "the base of RAM" -- it is outside the decode. Upstream's
+ * unconditional write_tcm32(0, rstvec) would be a posted write into nothing,
+ * which this driver has already seen hang a machine once.
  */
 static void
-TestResetVectorAtOffsetZeroIsAllowed(void)
+TestResetVectorAtOffsetZeroIsRefused(void)
 {
     struct apple_bcm_wifi_tcm_bounds bounds = ProvenBounds();
     enum apple_bcm_wifi_tcm_verdict verdict = APPLE_BCM_WIFI_TCM_UNMAPPED;
 
-    CHECK(AppleBcmWifiPlanTcmAccess(&bounds, 0, 4, &verdict),
-          "the reset vector at TCM offset 0 must be allowed");
-    CHECK(verdict == APPLE_BCM_WIFI_TCM_OK, "and say so");
+    CHECK(!AppleBcmWifiPlanTcmAccess(&bounds, 0, 4, &verdict),
+          "TCM offset 0 is outside the measured decode and must be refused");
+    CHECK(verdict == APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW, "and say so");
 
     /* But only those four bytes. Everything else below rambase is not a
      * documented access and must not become one by accident. */
@@ -627,13 +702,13 @@ TestBackplaneRouteKeepsTheRamWindowRule(void)
     CHECK(verdict == APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW,
           "and named");
 
-    /* The reset vector at offset 0 is the one documented exemption, and it
-     * exists on BOTH routes for the same reason: it is the single access
-     * brcmf_pcie_buscore_activate() makes outside the RAM window. */
+    /* Offset 0 is refused on BOTH routes as of 0.41.0.0, for the same
+     * measured reason: the aperture does not decode below RamBase even when
+     * it is fully open. The two planners must agree, and they must agree on
+     * what was measured rather than on what upstream assumes. */
     CHECK(AppleBcmWifiPlanTcmBackplaneAccess(0u, J414S_RAM_BASE, J414S_RAM_SIZE,
-                                             0u, 4u, &address, &verdict) == 1,
-          "the reset vector at TCM offset 0 is allowed on this route too");
-    CHECK(address == 0u, "and translates to backplane 0 under the flat model");
+                                             0u, 4u, &address, &verdict) == 0,
+          "TCM offset 0 is refused on the backplane route too");
 }
 
 static void
@@ -731,7 +806,9 @@ main(void)
 {
     TestUnprovenWindowRefusesTheAccessThatFroze();
     TestProvenWindowAllowsTheTopOfRamWord();
-    TestResetVectorAtOffsetZeroIsAllowed();
+    TestNativeTcmBackendSelection();
+    TestMsiClaimSemantics();
+    TestResetVectorAtOffsetZeroIsRefused();
     TestRamWindowLargerThanTheGrantedBarIsRefused();
     TestApertureEdgeArithmetic();
     TestDegenerateInputsFailClosed();

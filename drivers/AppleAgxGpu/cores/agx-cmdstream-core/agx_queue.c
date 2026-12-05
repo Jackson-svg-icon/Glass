@@ -99,20 +99,50 @@ static int allocate_slot(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                          uint32_t generation, uint8_t pipe, uint8_t *slot_out)
 {
     uint32_t i;
+    uint32_t best = NTASI_AGX_QUEUE_EVENT_SLOTS;
+    uint64_t best_age = UINT64_MAX;
 
+    /* Token pass: the same (queue, pipe) gets its previous slot back, with
+     * its stamp continuity intact -- Asahi's slotalloc token reuse. */
     for (i = 0; i < NTASI_AGX_QUEUE_EVENT_SLOTS; i++) {
         struct ntasi_agx_queue_slot_state *slot = &store->slots[i];
 
-        if (slot->in_use)
+        if (slot->in_use || slot->freed_seq == 0)
             continue;
+        if (slot->owner_queue_id == queue_id && slot->owner_pipe == pipe) {
+            best = i;
+            break;
+        }
+    }
+    /* Cold pass: otherwise take the LEAST recently freed free slot.
+     * Never-freed slots (freed_seq 0) are coldest of all and preserve the
+     * old lowest-index-first behavior on a fresh store. */
+    if (best == NTASI_AGX_QUEUE_EVENT_SLOTS) {
+        for (i = 0; i < NTASI_AGX_QUEUE_EVENT_SLOTS; i++) {
+            struct ntasi_agx_queue_slot_state *slot = &store->slots[i];
+
+            if (slot->in_use)
+                continue;
+            if (slot->freed_seq < best_age) {
+                best_age = slot->freed_seq;
+                best = i;
+            }
+        }
+    }
+    if (best == NTASI_AGX_QUEUE_EVENT_SLOTS)
+        return NTASI_AGX_QUEUE_ERR_NO_SPACE;
+    {
+        struct ntasi_agx_queue_slot_state *slot = &store->slots[best];
+
         slot->in_use = true;
         slot->queue_id = queue_id;
         slot->queue_generation = generation;
         slot->pipe = pipe;
-        *slot_out = (uint8_t)i;
-        return NTASI_AGX_QUEUE_OK;
+        slot->owner_queue_id = queue_id;
+        slot->owner_pipe = pipe;
     }
-    return NTASI_AGX_QUEUE_ERR_NO_SPACE;
+    *slot_out = (uint8_t)best;
+    return NTASI_AGX_QUEUE_OK;
 }
 
 static void release_slot(struct ntasi_agx_queue_store *store, uint8_t slot_index)
@@ -126,6 +156,8 @@ static void release_slot(struct ntasi_agx_queue_store *store, uint8_t slot_index
     slot->queue_id = 0;
     slot->queue_generation = 0;
     slot->pipe = 0;
+    /* owner_queue_id/owner_pipe survive: they are the reuse token. */
+    slot->freed_seq = ++store->release_counter;
 }
 
 static void release_idle_slots(struct ntasi_agx_queue_store *store,
@@ -143,7 +175,12 @@ static void release_idle_slots(struct ntasi_agx_queue_store *store,
             continue;
         release_slot(store, p->event_slot);
         p->event_slot = NTASI_AGX_QUEUE_NO_SLOT;
-        p->is_new = true;
+        /* The event is idle, not the WorkQueue. Linux Asahi drops
+         * WorkQueueInner::event here but never resets WorkQueueInner::new;
+         * RunWorkQueueMsg.is_new is true exactly once for the lifetime of the
+         * persistent QueueInfo. Re-registering the same QueueInfo after every
+         * idle outcome leaks firmware queue-registration state and eventually
+         * leaves a later pipe-channel message published but unconsumed. */
     }
 }
 
@@ -230,6 +267,34 @@ int ntasi_agx_queue_can_destroy(
     return NTASI_AGX_QUEUE_OK;
 }
 
+int ntasi_agx_queue_destroy_blockers(
+    const struct ntasi_agx_queue_store *store, uint32_t queue_id,
+    uint32_t *out_live_records, uint32_t *out_prepared_record,
+    uint32_t *out_pending_commands, uint32_t *out_pending_events)
+{
+    const struct ntasi_agx_queue_state *queue =
+        get_queue_const(store, queue_id);
+    uint32_t pipe;
+    uint32_t commands = 0;
+    uint32_t events = 0;
+
+    if (queue == NULL)
+        return NTASI_AGX_QUEUE_ERR_NOT_FOUND;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        commands += queue->pipes[pipe].pending_commands;
+        events += queue->pipes[pipe].pending_events;
+    }
+    if (out_live_records != NULL)
+        *out_live_records = queue->live_records;
+    if (out_prepared_record != NULL)
+        *out_prepared_record = queue->prepared_record;
+    if (out_pending_commands != NULL)
+        *out_pending_commands = commands;
+    if (out_pending_events != NULL)
+        *out_pending_events = events;
+    return NTASI_AGX_QUEUE_OK;
+}
+
 int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             uint32_t *out_generation)
 {
@@ -259,6 +324,38 @@ int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_
         queue->pipes[pipe].is_new = true;
     }
     *out_generation = generation;
+    return NTASI_AGX_QUEUE_OK;
+}
+
+int ntasi_agx_queue_resume_after_halt(
+    struct ntasi_agx_queue_store *store, uint32_t queue_id)
+{
+    struct ntasi_agx_queue_state *queue = get_queue(store, queue_id);
+    uint32_t pipe;
+
+    if (queue == NULL)
+        return NTASI_AGX_QUEUE_ERR_NOT_FOUND;
+    if (!queue->faulted)
+        return NTASI_AGX_QUEUE_ERR_BAD_STATE;
+    if (queue->prepared_record != NTASI_AGX_QUEUE_NO_RECORD ||
+        queue->live_records != 0)
+        return NTASI_AGX_QUEUE_ERR_BUSY;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        const struct ntasi_agx_queue_pipe_state *p = &queue->pipes[pipe];
+
+        if (p->pending_commands != 0 || p->pending_events != 0 ||
+            p->event_slot != NTASI_AGX_QUEUE_NO_SLOT)
+            return NTASI_AGX_QUEUE_ERR_BUSY;
+    }
+
+    /* queue_fail() already invalidated every event owner and advanced each
+     * freed slot through the last published stamp.  Preserve both that stamp
+     * continuity and each pipe's current wptr: the retained firmware ring was
+     * not recreated, so starting at zero would overwrite commands firmware
+     * can still name after resume. */
+    queue->faulted = false;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++)
+        queue->pipes[pipe].is_new = true;
     return NTASI_AGX_QUEUE_OK;
 }
 
@@ -383,7 +480,9 @@ int ntasi_agx_queue_prepare(struct ntasi_agx_queue_store *store, uint32_t queue_
         p->event_slot = allocated_slots[allocated_count++];
         p->submitted_stamp = store->slots[p->event_slot].last_stamp;
         p->completed_stamp = p->submitted_stamp;
-        p->is_new = true;
+        /* Reacquiring an Event slot does not recreate the persistent
+         * WorkQueue/QueueInfo. Preserve is_new=false after the first accepted
+         * RunWorkQueueMsg, matching Asahi WorkQueue::new_job()/run(). */
     }
 
     clear_record(record);
@@ -657,6 +756,82 @@ int ntasi_agx_queue_fail(struct ntasi_agx_queue_store *store, uint32_t queue_id,
         p->pending_events = 0;
         p->is_new = true;
     }
+    return NTASI_AGX_QUEUE_OK;
+}
+
+int ntasi_agx_queue_channel_error(
+    struct ntasi_agx_queue_store *store, uint8_t event_slot,
+    uint32_t observed_stamp, uint32_t event_value,
+    enum ntasi_agx_queue_fault fault)
+{
+    struct ntasi_agx_queue_slot_state *slot;
+    struct ntasi_agx_queue_state *queue;
+    struct ntasi_agx_queue_pipe_state *pipe_state;
+    uint32_t i;
+
+    if (store == NULL || event_slot >= NTASI_AGX_QUEUE_EVENT_SLOTS ||
+        fault == NTASI_AGX_QUEUE_FAULT_NONE ||
+        fault > NTASI_AGX_QUEUE_FAULT_INVALID_STAMP)
+        return NTASI_AGX_QUEUE_ERR_ARGUMENT;
+    slot = &store->slots[event_slot];
+    if (!slot->in_use || slot->queue_id == 0 ||
+        slot->queue_id > NTASI_AGX_QUEUE_MAX_LOGICAL ||
+        slot->pipe >= NTASI_AGX_QUEUE_PIPE_COUNT)
+        return NTASI_AGX_QUEUE_ERR_STALE;
+    queue = &store->queues[slot->queue_id - 1u];
+    if (!queue->in_use || queue->faulted ||
+        queue->generation != slot->queue_generation)
+        return NTASI_AGX_QUEUE_ERR_FAULTED;
+    pipe_state = &queue->pipes[slot->pipe];
+    if (pipe_state->event_slot != event_slot)
+        return NTASI_AGX_QUEUE_ERR_STALE;
+    if (!ntasi_agx_stamp_reached(pipe_state->submitted_stamp,
+                                 observed_stamp) ||
+        !ntasi_agx_stamp_reached(pipe_state->submitted_stamp,
+                                 event_value))
+        return NTASI_AGX_QUEUE_ERR_STALE;
+
+    /* Asahi calls WorkQueue::signal() before marking the failing range. The
+     * event-channel stamp is the same shared notification value, so reuse the
+     * normal completion primitive to retire any work already observed. */
+    if (ntasi_agx_queue_complete_slot(store, event_slot, observed_stamp) !=
+        NTASI_AGX_QUEUE_OK)
+        return NTASI_AGX_QUEUE_ERR_STALE;
+    pipe_state = &queue->pipes[slot->pipe];
+
+    /* A duplicate or an error value already covered by the observed stamp is
+     * harmless. Keep the queue live and avoid replaying failed outcomes. */
+    if (ntasi_agx_stamp_reached(pipe_state->completed_stamp, event_value))
+        return NTASI_AGX_QUEUE_OK;
+
+    for (i = 0; i < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; i++) {
+        struct ntasi_agx_queue_record *record = &store->records[i];
+        uint8_t pipe_bit = (uint8_t)(1u << slot->pipe);
+
+        if ((record->state != NTASI_AGX_QUEUE_RECORD_ARMED &&
+             record->state != NTASI_AGX_QUEUE_RECORD_PUBLISHED) ||
+            record->queue_id != slot->queue_id ||
+            record->queue_generation != slot->queue_generation ||
+            (record->pipe_mask & pipe_bit) == 0 ||
+            (record->pipe_done_mask & pipe_bit) != 0 ||
+            !ntasi_agx_stamp_reached(event_value,
+                                     record->target_stamp[slot->pipe]))
+            continue;
+        if (record->state == NTASI_AGX_QUEUE_RECORD_ARMED &&
+            queue->prepared_record != NTASI_AGX_QUEUE_NO_RECORD)
+            queue->prepared_record = NTASI_AGX_QUEUE_NO_RECORD;
+        fail_record(queue, record, fault);
+    }
+
+    /* The reported error value is now the logical completion boundary for
+     * this pipe. Later Flag messages can still advance it to later work after
+     * firmware consumes RecoverChannel. */
+    pipe_state->completed_stamp = event_value;
+    /* If the queue becomes idle after its failed outcome is consumed, the
+     * event slot may be reused. Preserve the full error boundary, not merely
+     * the last successfully observed stamp, so a late Event message from this
+     * generation cannot retire the next owner's first submission. */
+    slot->last_stamp = event_value;
     return NTASI_AGX_QUEUE_OK;
 }
 

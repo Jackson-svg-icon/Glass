@@ -1,3 +1,4 @@
+AURORADBG_NOT_IMPORTABLE = 'AST-filtered snapshot exec-ed into run_guest\'s globals by windows_debug_preload.load(); it imports m1n1.proxy, which only exists once the proxyclient is on sys.path'
 import bisect
 import datetime as _datetime
 import hashlib
@@ -14,7 +15,7 @@ import zlib
 from pathlib import Path
 from m1n1.proxy import GUARD, ProxyCommandError
 from m1n1.sysreg import DBGBCR, DBGBCRn_EL1, DBGBVRn_EL1, TCR_EL12, TTBR0_EL12, TTBR1_EL12, VBAR_EL12
-_PDB_GLOB = 'build/m2-pro-readiness/symbols/**/ntkrnlmp.pdb'
+_PDB_GLOB = 'build/**/symbols/**/ntkrnlmp.pdb'
 _VECTORS_RVA = 6486016
 _KERNEL_WINDOW = 33554432
 _CANONICAL_MASK = 18446462598732840960
@@ -82,7 +83,7 @@ def _derive_wireless_reservation():
 
     m1n1 installs the handoff before Mu exists, so neither side can be told the
     address; both derive it from the same boot_args fields.  Mu's copy of the
-    formula is NtasiDeriveWirelessReservation() in mu-j414s-windows-unified,
+    formula is NtasiDeriveWirelessReservation() in the Mu target package,
     Silicon/Apple/T602XFamilyPkg/Library/MemoryInitPeiLib/MemoryInitPeiLib.c.
 
     The two structs involved are NOT the same struct, which is why this is
@@ -434,11 +435,24 @@ def _get_symbols():
 
 def _kernel_base():
     vbar = u.mrs(VBAR_EL12)
+
+    def is_kernel_image(address):
+        if _read(address, 2) != b'MZ':
+            return False
+        try:
+            identity = _read_pe_codeview(
+                lambda offset, size: _read(address + offset, size),
+                loaded_image=True,
+            )
+        except Exception:
+            return False
+        return identity.get('pdb_name', '').lower() == 'ntkrnlmp.pdb'
+
     candidate = vbar - _VECTORS_RVA
-    if _read(candidate, 2) == b'MZ':
+    if is_kernel_image(candidate):
         return (candidate, vbar)
     for address in range(vbar & ~65535, max(0, vbar - _KERNEL_WINDOW), -65536):
-        if _read(address, 2) == b'MZ':
+        if is_kernel_image(address):
             return (address, vbar)
     raise RuntimeError(f'cannot derive ntoskrnl base from VBAR_EL1={vbar:#x}')
 
@@ -548,6 +562,157 @@ def win_modules():
         print(f"{module['base']:#018x}-{module['base'] + module['size']:#018x} {module['name']}")
     return len(modules)
 
+def win_cpu_states(symbols=True, max_frames=16):
+    """Capture every active guest CPU with symbolized PC and backtrace.
+
+    This is read-only apart from the existing m1n1 debug CPU-context switch.
+    The caller must keep the guest paused while this function runs; the ABG
+    transient HV-call wrapper provides that pause and restores the original
+    running/paused state afterward.
+    """
+    if not isinstance(max_frames, int) or not 1 <= max_frames <= 128:
+        raise ValueError('max_frames must be between 1 and 128')
+
+    kernel_base = None
+    modules = []
+    symbol_error = None
+    if symbols:
+        try:
+            kernel_base, _ = _kernel_base()
+            modules = _loaded_modules(kernel_base)
+        except Exception as error:
+            symbol_error = f'{type(error).__name__}: {error}'
+
+    try:
+        cpu_ids = sorted({int(item.cpu_id) for item in hv.adt['/cpus']})
+    except Exception:
+        cpu_ids = [int(hv.ctx.cpu_id)]
+    if not cpu_ids:
+        cpu_ids = [int(hv.ctx.cpu_id)]
+
+    original_cpu = int(hv.ctx.cpu_id)
+    mode_names = {
+        0x0: 'EL0t', 0x4: 'EL1t', 0x5: 'EL1h',
+        0x8: 'EL2t', 0x9: 'EL2h', 0xD: 'EL3h',
+    }
+
+    def integer(value):
+        return int(getattr(value, 'value', value))
+
+    def symbol_for(address):
+        if not symbols:
+            return None
+        if kernel_base is not None:
+            try:
+                label = _symbolize(address, kernel_base, modules)
+                if label:
+                    return label
+            except Exception:
+                pass
+        try:
+            return hv.addr(address)
+        except Exception:
+            return None
+
+    def backtrace(ctx):
+        frames = []
+        frame = int(ctx.regs[29])
+        link = int(ctx.elr)
+        seen = set()
+        while len(frames) < max_frames and frame and frame not in seen:
+            seen.add(frame)
+            address = int(hv.unpac(link))
+            if frames:
+                address -= 4
+            frames.append({
+                'address': address,
+                'symbol': symbol_for(address),
+            })
+            try:
+                link_pa = hv.p.hv_translate(frame + 8)
+                frame_pa = hv.p.hv_translate(frame)
+                if not link_pa or not frame_pa:
+                    break
+                link = int(hv.unpac(hv.p.read64(link_pa)))
+                frame = int(hv.p.read64(frame_pa))
+            except Exception as error:
+                frames[-1]['unwind_error'] = f'{type(error).__name__}: {error}'
+                break
+        return frames
+
+    report = {
+        'original_cpu': original_cpu,
+        'kernel_base': kernel_base,
+        'symbols': bool(symbols and symbol_error is None),
+        'symbol_error': symbol_error,
+        'cpus': [],
+    }
+    try:
+        for cpu in cpu_ids:
+            try:
+                hv.cpu(cpu)
+                ctx = hv.ctx
+                spsr = integer(ctx.spsr)
+                pc = int(ctx.elr)
+                label = symbol_for(pc)
+                mode = spsr & 0xf
+                record = {
+                    'cpu': cpu,
+                    'pc': pc,
+                    'pc_symbol': label,
+                    'pc_phys': int(ctx.elr_phys or 0),
+                    'sp': [int(value) for value in ctx.sp],
+                    'sp_phys': int(ctx.sp_phys or 0),
+                    'fp': int(ctx.regs[29]),
+                    'spsr': spsr,
+                    'mode': mode_names.get(mode, f'0x{mode:x}'),
+                    'daif': {
+                        'D': bool(spsr & (1 << 9)),
+                        'A': bool(spsr & (1 << 8)),
+                        'I': bool(spsr & (1 << 7)),
+                        'F': bool(spsr & (1 << 6)),
+                    },
+                    'esr': integer(ctx.esr),
+                    'far': int(ctx.far),
+                    'far_phys': int(ctx.far_phys or 0),
+                    'capture_reason': getattr(getattr(hv, 'exc_reason', None), 'name', str(getattr(hv, 'exc_reason', ''))),
+                    'capture_code': getattr(getattr(hv, 'exc_code', None), 'name', str(getattr(hv, 'exc_code', ''))),
+                    'is_fault': bool(getattr(hv, 'is_fault', False)),
+                    'registers': {f'x{index}': int(value) for index, value in enumerate(ctx.regs)},
+                    'backtrace': backtrace(ctx),
+                }
+                if record['is_fault']:
+                    record['state'] = 'FAULT'
+                elif label and any(needle in label.lower() for needle in ('idle', 'wfi')):
+                    record['state'] = 'WFI/IDLE'
+                elif label and any(needle in label.lower() for needle in ('wait', 'flushprocesswritebuffers', 'spin')):
+                    record['state'] = 'WAIT/SPIN'
+                else:
+                    record['state'] = 'GUEST'
+            except Exception as error:
+                record = {
+                    'cpu': cpu,
+                    'state': 'UNAVAILABLE',
+                    'error': f'{type(error).__name__}: {error}',
+                }
+            report['cpus'].append(record)
+    finally:
+        try:
+            hv.cpu(original_cpu)
+        except Exception as error:
+            report['restore_error'] = f'{type(error).__name__}: {error}'
+
+    _say('CPU  STATE       PC                         SYMBOL')
+    _say('---  ----------  -------------------------  ------------------------------')
+    for record in report['cpus']:
+        _say(
+            f"{record['cpu']:>3}  {record['state']:<10}  "
+            f"{record.get('pc', 0):#018x}  {record.get('pc_symbol') or record.get('error', '')}"
+        )
+    if symbol_error:
+        _say(f'Symbols unavailable: {symbol_error}')
+    return report
+
 def win_threads(pattern=None, limit=30):
     """Print saved System-thread waits from the most recent win_snap()."""
     if not _previous_snapshot:
@@ -573,6 +738,50 @@ def _unicode_string(address):
         return ''
     raw = _read(pointer, length)
     return raw.decode('utf-16-le', errors='replace') if raw else ''
+
+def _cm_resource_list(address):
+    """Decode the bounded CM_RESOURCE_LIST fields useful for PnP conflicts."""
+    if not _is_kernel_pointer(address):
+        return []
+    full_count = _u32(address)
+    if full_count is None or full_count > 16:
+        return []
+    cursor = address + 4
+    resources = []
+    for _ in range(full_count):
+        interface_type = _u32(cursor)
+        bus_number = _u32(cursor + 4)
+        partial_count = _u32(cursor + 12)
+        if partial_count is None or partial_count > 256:
+            break
+        descriptor = cursor + 16
+        for index in range(partial_count):
+            raw = _read(descriptor, 20)
+            if not raw or len(raw) != 20:
+                return resources
+            resource_type, share, flags = struct.unpack_from('<BBH', raw)
+            item = {
+                'interface_type': interface_type,
+                'bus_number': bus_number,
+                'index': index,
+                'type': resource_type,
+                'share': share,
+                'flags': flags,
+            }
+            if resource_type in (1, 3, 4):
+                start, length = struct.unpack_from('<QI', raw, 4)
+                item.update({'start': start, 'length': length,
+                             'end': start + length})
+            elif resource_type == 2:
+                level, vector, affinity = struct.unpack_from('<IIQ', raw, 4)
+                item.update({'level': level, 'vector': vector,
+                             'affinity': affinity})
+            else:
+                item['data'] = raw[4:].hex()
+            resources.append(item)
+            descriptor += 20
+        cursor = descriptor
+    return resources
 
 def win_pnp(pattern='PNP0D15|USBXHCI', limit=50):
     """Walk the live Windows device tree and summarize matching devnodes.
@@ -608,6 +817,8 @@ def win_pnp(pattern='PNP0D15|USBXHCI', limit=50):
         if regex and (not regex.search(text_value)):
             continue
         row = {'node': node, 'instance': instance, 'service': service, 'state': _u32(node + 300), 'completion_status': _u32(node + 392), 'problem': _u32(node + 404), 'problem_status': _u32(node + 408), 'resource_list': _u64(node + 416), 'resource_list_translated': _u64(node + 424), 'resource_requirements': _u64(node + 440), 'boot_resources': _u64(node + 544), 'boot_resources_translated': _u64(node + 552)}
+        row['resources_decoded'] = _cm_resource_list(row['resource_list_translated'])
+        row['boot_resources_decoded'] = _cm_resource_list(row['boot_resources_translated'])
         matches.append(row)
         state_name = _DEVNODE_STATE.get(row['state'], str(row['state']))
         print(f"PNP {instance or '<unnamed>'} service={service or '<none>'} state={state_name} problem={row['problem']} status={row['problem_status']:#010x} completion={row['completion_status']:#010x}")
@@ -845,10 +1056,21 @@ def _aic_line_state(lines, base=None):
         hardware = _phys32(base + _AIC2_HW_STATE_OFFSET + word)
         result['lines'][line] = {'masked': None if mask is None else bool(mask & bit), 'asserted': None if hardware is None else bool(hardware & bit), 'mask_word': mask, 'hw_word': hardware}
     return result
-_ANS_ASC_BASE = 14080278528
+# J414s/T602x, kept ONLY as the fallback when the ADT cannot be read.
+#
+# These were the unconditional values, which made this probe silently wrong on
+# every other machine: on J813/T8142 the real apertures are ASC 0x481600000 and
+# SART 0x485C50000, so both reads landed on addresses this SoC does not have.
+# A guarded read of a nonexistent address faults, and the verdict below reads a
+# fault as "ANS was not a live DMA master" -- i.e. the wrong-SoC case produced a
+# confident, wrong, plausible answer rather than an error.
+#
+# Resolve from the live ADT instead (_ans_apertures); the node's own reg tuple
+# is correct on every target by construction.
+_ANS_ASC_BASE_T602X = 14080278528
+_ANS_SART_BASE_T602X = 14156103680
 _ANS_ASC_CPU_CONTROL = 68
 _ANS_ASC_CPU_CONTROL_START = 16
-_ANS_SART_BASE = 14156103680
 _ANS_SART_ENTRIES = 16
 _ANS_SART_CONFIG_OFFSET = 0
 _ANS_SART_PADDR_OFFSET = 64
@@ -886,6 +1108,34 @@ def _guarded_read32(address):
         return (None, 'faulted (%d exception(s)) -- domain off or unmapped' % faults)
     return (value, None)
 
+def _ans_apertures():
+    """(asc_base, sart_base, source) for THIS machine, from the live ADT.
+
+    The reg tuples on /arm-io/ans and /arm-io/sart-ans are correct on every
+    target by construction, and get_reg() applies the parent `ranges`
+    translation -- so this needs no per-SoC table and cannot drift.  Measured:
+    J414s/T602x gives 0x347400000 / 0x34BC50000, J813/T8142 gives 0x481600000 /
+    0x485C50000.
+
+    Falls back to the T602x constants only if the ADT is unreachable, and says
+    so, because a probe that quietly reads another machine's addresses is worse
+    than one that admits it is guessing.
+    """
+    try:
+        asc = int(u.adt['/arm-io/ans'].get_reg(0)[0])
+    except Exception:
+        return (_ANS_ASC_BASE_T602X, _ANS_SART_BASE_T602X, 'T602x fallback (ADT unreachable)')
+    sart = None
+    for path in ('/arm-io/sart-ans', '/arm-io/sart'):
+        try:
+            sart = int(u.adt[path].get_reg(0)[0])
+            break
+        except Exception:
+            continue
+    if sart is None:
+        return (asc, _ANS_SART_BASE_T602X, 'ans from ADT, sart from T602x fallback')
+    return (asc, sart, 'live ADT')
+
 def _ans_liveness():
     """Is the ANS coprocessor running, and what is still armed in its SART?
 
@@ -894,11 +1144,12 @@ def _ans_liveness():
     the SART block is not touched at all -- there is no information in 48 more
     faulting reads, only risk.
     """
-    state = {'asc_base': _ANS_ASC_BASE, 'sart_base': _ANS_SART_BASE, 'cpu_control': None, 'running': None, 'error': None, 'sart': [], 'sart_error': None, 'verdicts': []}
-    value, error = _guarded_read32(_ANS_ASC_BASE + _ANS_ASC_CPU_CONTROL)
+    asc_base, sart_base, aperture_source = _ans_apertures()
+    state = {'asc_base': asc_base, 'sart_base': sart_base, 'aperture_source': aperture_source, 'cpu_control': None, 'running': None, 'error': None, 'sart': [], 'sart_error': None, 'verdicts': []}
+    value, error = _guarded_read32(asc_base + _ANS_ASC_CPU_CONTROL)
     if error is not None:
         state['error'] = error
-        state['verdicts'].append('ANS ASC CPU_CONTROL @%#x did not answer (%s).  Either this profile never carried ANS, or the block is powered down / held in reset.  Either way ANS was not a live DMA master at the moment of the bugcheck.' % (_ANS_ASC_BASE + _ANS_ASC_CPU_CONTROL, error))
+        state['verdicts'].append('ANS ASC CPU_CONTROL @%#x did not answer (%s).  Either this profile never carried ANS, or the block is powered down / held in reset.  Either way ANS was not a live DMA master at the moment of the bugcheck.  (aperture source: %s)' % (asc_base + _ANS_ASC_CPU_CONTROL, error, aperture_source))
         return state
     state['cpu_control'] = value
     state['running'] = bool(value & _ANS_ASC_CPU_CONTROL_START)
@@ -914,7 +1165,7 @@ def _ans_liveness():
     raw = []
     try:
         for index in range(_ANS_SART_ENTRIES):
-            raw.append((int(p.read32(_ANS_SART_BASE + _ANS_SART_CONFIG_OFFSET + 4 * index)), int(p.read32(_ANS_SART_BASE + _ANS_SART_PADDR_OFFSET + 4 * index)), int(p.read32(_ANS_SART_BASE + _ANS_SART_SIZE_OFFSET + 4 * index))))
+            raw.append((int(p.read32(sart_base + _ANS_SART_CONFIG_OFFSET + 4 * index)), int(p.read32(sart_base + _ANS_SART_PADDR_OFFSET + 4 * index)), int(p.read32(sart_base + _ANS_SART_SIZE_OFFSET + 4 * index))))
         faults = int(p.get_exc_count())
     except Exception as error:
         state['sart_error'] = 'proxy read failed (%r)' % (error,)
@@ -925,7 +1176,7 @@ def _ans_liveness():
         except Exception:
             pass
     if faults:
-        state['sart_error'] = 'SART @%#x did not answer (%d exception(s)); values discarded' % (_ANS_SART_BASE, faults)
+        state['sart_error'] = 'SART @%#x did not answer (%d exception(s)); values discarded' % (sart_base, faults)
         return state
     armed = 0
     for index, (config, paddr, size) in enumerate(raw):
@@ -1078,6 +1329,11 @@ def win_ans_liveness(save=False, label='ans-liveness'):
     """Standalone ANS liveness + SART inventory, printed and optionally saved."""
     state = _ans_liveness()
     print('=== ANS LIVENESS ===')
+    # Print WHICH apertures were probed, always.  These used to be J414s
+    # constants on every target; seeing the addresses is what makes a
+    # wrong-machine reading obvious instead of convincing.
+    print('  apertures       : ASC %#x SART %#x (%s)' % (
+        state['asc_base'], state['sart_base'], state.get('aperture_source', 'unknown')))
     if state.get('error'):
         print('  ASC @%#x       : %s' % (state['asc_base'], state['error']))
     else:
@@ -1724,11 +1980,30 @@ def win_msi_ports(ports=None, vectors=32):
             print(f'      msimap[0..{vectors - 1}] = 0x80000000|i (identity, ok)')
     return report
 _MSI_HALEXT_MODULE = 'HalExtAppleInterruptController'
-_MSI_HALEXT_COUNTERS = ('gNtasiMsiBankActive', 'gNtasiMsiProfileGeneration', 'gNtasiMsiProfileChipId', 'gNtasiMsiProfileNrIrq', 'gNtasiMsiProfileMismatchCount', 'gNtasiMsiSetLineStateCount', 'gNtasiMsiSetLineStateLastLine', 'gNtasiMsiSetLineStateLastEnabled', 'gNtasiMsiSetLineStateLastTargetMask', 'gNtasiMsiEnabledMask', 'gNtasiMsiEventCount', 'gNtasiMsiEventLastLine', 'gNtasiMsiEventCpuMask', 'gNtasiForwardSent', 'gNtasiForwardDispatched', 'gNtasiForwardDropped', 'gNtasiProgress', 'gNtasiTraceIndex', 'gNtasiReconcileRepairs', 'gNtasiReconcileLastRepairLine', 'gNtasiReconcileSweeps', 'gNtasiAliasSnapshotCount', 'gNtasiAliasSnapshotTruncated', 'gNtasiLineStateAdmitCount', 'gNtasiLineStateAdmitDisabled', 'gNtasiLineStateAdmitUnknownPolarity', 'gNtasiLineStateRejectCount', 'gNtasiLineStateRejectLastLine', 'gNtasiLineStateRejectLastTrigger', 'gNtasiLineStateRejectLastPolarity', 'gNtasiLineStateRejectLastFlags')
+_MSI_HALEXT_COUNTERS = ('gNtasiMsiBankActive', 'gNtasiMsiProfileGeneration', 'gNtasiMsiProfileChipId', 'gNtasiMsiProfileNrIrq', 'gNtasiMsiProfileMismatchCount', 'gNtasiMsiSetLineStateCount', 'gNtasiMsiSetLineStateLastLine', 'gNtasiMsiSetLineStateLastEnabled', 'gNtasiMsiSetLineStateLastTargetMask', 'gNtasiMsiEnabledMask', 'gNtasiMsiEventCount', 'gNtasiMsiEventLastLine', 'gNtasiMsiEventCpuMask', 'gNtasiAicAcceptCount', 'gNtasiAicAcceptHardwareCount', 'gNtasiAicAcceptTimerCount', 'gNtasiAicAcceptIpiCount', 'gNtasiAicAcceptSpuriousCount', 'gNtasiAicAcceptFatalCount', 'gNtasiAicBridgeCount', 'gNtasiAicTimerEoiCount', 'gNtasiAicHardwareEoiCount', 'gNtasiAicIpiEoiCount', 'gNtasiAicIpiReplayCount', 'gNtasiAicEoiCount', 'gNtasiAicEoiSuccessCount', 'gNtasiAicEoiNoDepthCount', 'gNtasiAicEoiMismatchCount', 'gNtasiAicEoiOutOfOrderCount', 'gNtasiAicEoiCompleteErrorCount', 'gNtasiAicAcceptLastCpu', 'gNtasiAicAcceptLastDepth', 'gNtasiAicAcceptLastRaw', 'gNtasiAicAcceptLastLine', 'gNtasiAicAcceptLastResult', 'gNtasiAicEoiLastCpu', 'gNtasiAicEoiLastDepth', 'gNtasiAicEoiLastRaw', 'gNtasiAicEoiLastExpectedRaw', 'gNtasiAicEoiLastMatchIndex', 'gNtasiForwardSent', 'gNtasiForwardDispatched', 'gNtasiForwardDropped', 'gNtasiProgress', 'gNtasiTraceIndex', 'gNtasiReconcileRepairs', 'gNtasiReconcileLastRepairLine', 'gNtasiReconcileSweeps', 'gNtasiAliasSnapshotCount', 'gNtasiAliasSnapshotTruncated', 'gNtasiLineStateAdmitCount', 'gNtasiLineStateAdmitDisabled', 'gNtasiLineStateAdmitUnknownPolarity', 'gNtasiLineStateRejectCount', 'gNtasiLineStateRejectLastLine', 'gNtasiLineStateRejectLastTrigger', 'gNtasiLineStateRejectLastPolarity', 'gNtasiLineStateRejectLastFlags')
 _MSI_HALEXT_ANCHOR = 'gNtasiMsiProfileExpectedNrIrq'
 _MSI_HALEXT_ANCHOR_VALUE = 1961
 _MSI_HALEXT_TRACE = 'gNtasiTrace'
 _MSI_HALEXT_TRACE_LENGTH = 32
+_NTASI_SELECTED_INTERRUPT_CONTROLLER_RVA = 0x00c10368
+_NTASI_REGISTERED_INTERNAL_DATA_OFFSET = 0x10
+_NTASI_REGISTERED_KNOWN_TYPE_OFFSET = 0xf0
+_NTASI_REGISTERED_CAPABILITIES_OFFSET = 0xf4
+_NTASI_REGISTERED_UNIT_ID_OFFSET = 0x100
+_NTASI_AIC_NATIVE_CAPABILITIES = 0x72
+_NTASI_AIC_NATIVE_CALLBACKS = (
+    ('InitializeLocalUnit', 0x20, 'AppleAicInitializeLocalUnit'),
+    ('InitializeIoUnit', 0x28, 'AppleAicInitializeIoUnit'),
+    ('SetPriority', 0x30, 'AppleAicSetPriority'),
+    ('AcceptAndGetSource', 0x58, 'AppleAicAcceptAndGetSource'),
+    ('EndOfInterrupt', 0x60, 'AppleAicEndOfInterrupt'),
+    ('SetLineState', 0x70, 'AppleAicSetLineState'),
+    ('RequestInterrupt', 0x78, 'AppleAicRequestInterrupt'),
+    ('StartProcessor', 0x80, 'AppleAicStartProcessor'),
+    ('DeinitializeLocalUnit', 0xa8, 'AppleAicDeinitializeLocalUnit'),
+    ('DeinitializeIoUnit', 0xb0, 'AppleAicDeinitializeIoUnit'),
+    ('DeactivateInterrupt', 0xc0, 'AppleAicEndOfInterrupt'),
+)
 _NTASI_STEP_NAMES = {1: 'ENTER', 2: 'GROUP_REJECT', 3: 'NO_DESCRIPTOR', 4: 'EXTRA_DESCRIPTOR', 5: 'REGISTER_ENTER', 6: 'ALREADY', 7: 'DESC_LENGTH', 8: 'FIRMWARE', 9: 'PINNED_KERNEL', 10: 'PERMANENT_ADDR', 11: 'MAP_IO', 12: 'CAPABILITIES', 13: 'RETURN', 14: 'REGCTL_RETURNED', 15: 'CARRIER_MISSING', 16: 'CARRIER_TOPOLOGY', 17: 'CARRIER_REMOVED', 18: 'SOC_GATE_MISSING', 20: 'LOCALUNIT_ENTER', 21: 'LOCALUNIT_BADARG', 22: 'LOCALUNIT_OK', 23: 'IOUNIT_ENTER', 24: 'IOUNIT_NOTREADY', 25: 'IOUNIT_ALREADY', 26: 'IOUNIT_BANKFAIL', 27: 'LINES_FAIL', 28: 'IOUNIT_CFGFAIL', 29: 'IOUNIT_OK', 30: 'SETLINE_ENTER', 31: 'SETLINE_FAIL', 32: 'LINES_EARLY', 33: 'LINES_EARLY_FAIL', 34: 'LINES_EARLY_OK', 35: 'LOCAL_UNIT_READY', 36: 'LOCAL_LINE_ON', 37: 'CARRIER_TIMER_ON', 38: 'ALIAS', 39: 'MSI_PROFILE_MISS', 40: 'LINE_STATE_REJECT'}
 
 def _msi_halext_map_symbols(map_path):
@@ -2157,6 +2432,84 @@ def _msi_halext_resolve(map_path=None):
     print(f"  link-time ImageBase={image_base:#x} [{source}] runtime base={module['base']:#x}")
     return (module, symbols, image_base)
 
+def _msi_halext_native_controller(module, symbols, image_base):
+    """Prove that the selected Unit-0 record executes this HAL's callbacks.
+
+    Windows 26200 has already materialized fixed routing against its GICv3
+    Unit-0 record before the last AP permits the AIC handoff.  The HAL therefore
+    preserves that record (including KnownType=4), but replaces its complete
+    function table, private-data pointer, capabilities, and IPI line owner.
+    KnownType alone cannot distinguish that mature native-AIC owner from the
+    inbox GIC.  Exact callback pointers can.
+    """
+    kernel_base, _ = _kernel_base()
+    selected = _u64(kernel_base + _NTASI_SELECTED_INTERRUPT_CONTROLLER_RVA)
+    report = {'selected': selected, 'native_callback_owner': False,
+              'callbacks': {}}
+    if not _is_kernel_pointer(selected):
+        print(f'  selected controller pointer is invalid: {selected!r}')
+        return report
+
+    known_type = _u32(selected + _NTASI_REGISTERED_KNOWN_TYPE_OFFSET)
+    capabilities = _u32(selected + _NTASI_REGISTERED_CAPABILITIES_OFFSET)
+    unit = _u32(selected + _NTASI_REGISTERED_UNIT_ID_OFFSET)
+    internal_data = _u64(selected + _NTASI_REGISTERED_INTERNAL_DATA_OFFSET)
+    internal_in_image = (
+        internal_data is not None and
+        module['base'] <= internal_data < module['base'] + module['size']
+    )
+    report.update({
+        'known_type': known_type, 'capabilities': capabilities, 'unit': unit,
+        'internal_data': internal_data, 'internal_data_in_image': internal_in_image,
+    })
+    print(
+        f'  selected controller={selected:#x} unit={unit} '
+        f'KnownType={known_type} Capabilities={capabilities:#x} '
+        f'InternalData={internal_data:#x}'
+    )
+
+    callbacks_exact = True
+    for label, offset, symbol in _NTASI_AIC_NATIVE_CALLBACKS:
+        symbol_va = symbols.get(symbol)
+        actual = _u64(selected + offset)
+        expected = (
+            module['base'] + symbol_va - image_base
+            if symbol_va is not None else None
+        )
+        exact = expected is not None and actual == expected
+        report['callbacks'][label] = {
+            'actual': actual, 'expected': expected, 'symbol': symbol,
+            'exact': exact,
+        }
+        callbacks_exact = callbacks_exact and exact
+        actual_text = '?' if actual is None else f'{actual:#x}'
+        expected_text = '?' if expected is None else f'{expected:#x}'
+        print(
+            f'    {label:<25} actual={actual_text} '
+            f'expected={expected_text} {"EXACT" if exact else "MISMATCH"}'
+        )
+
+    native = (
+        unit == 0 and known_type in (4, 6) and
+        capabilities == _NTASI_AIC_NATIVE_CAPABILITIES and
+        internal_in_image and callbacks_exact
+    )
+    report['native_callback_owner'] = native
+    report['preserved_gic_shell'] = native and known_type == 4
+    if native and known_type == 4:
+        print(
+            '  NATIVE AIC OWNER: exact HAL callbacks on the intentionally '
+            'preserved Windows GICv3-shaped Unit-0 shell'
+        )
+    elif native:
+        print('  NATIVE AIC OWNER: exact HAL callbacks on a BCM-class Unit-0 record')
+    else:
+        print(
+            '  NOT NATIVE AIC: selected controller callbacks/capabilities do '
+            'not match this loaded HAL image'
+        )
+    return report
+
 def win_msi_halext(map_path=None):
     """Read the HAL extension's MSI counters out of the live module.
 
@@ -2171,6 +2524,9 @@ def win_msi_halext(map_path=None):
     if module is None:
         return None
     report = {'module': module, 'values': {}}
+    report['controller'] = _msi_halext_native_controller(
+        module, symbols, image_base
+    )
     for name in _MSI_HALEXT_COUNTERS:
         va = symbols.get(name)
         if va is None:

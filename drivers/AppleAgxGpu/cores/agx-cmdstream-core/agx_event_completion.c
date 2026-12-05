@@ -62,6 +62,7 @@ static uint64_t event_digest(
     hash_u32(&hash, event->result.channel_pipe_type);
     hash_u32(&hash, event->result.channel_event_slot);
     hash_u32(&hash, event->result.channel_event_value);
+    hash_u32(&hash, event->result.channel_observed_stamp);
     return hash;
 }
 
@@ -184,6 +185,12 @@ static uint64_t plan_digest(
     }
     for (i = 0; i < NTASI_AGX_QUEUE_MAX_LOGICAL; i++)
         hash_byte(&hash, transaction->fault_queue[i]);
+    hash_u32(&hash, transaction->channel_queue_id);
+    hash_u32(&hash, transaction->channel_queue_generation);
+    hash_u32(&hash, transaction->channel_event_slot);
+    hash_u32(&hash, transaction->channel_pipe_type);
+    hash_u32(&hash, transaction->channel_event_value);
+    hash_u32(&hash, transaction->channel_observed_stamp);
     for (i = 0; i < NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS; i++) {
         const struct ntasi_agx_event_completion_action *action =
             &transaction->actions[i];
@@ -217,8 +224,14 @@ static int validate_event(
         decoded->kind != event->result.kind)
         return NTASI_AGX_EVENT_COMPLETION_ERR_TAMPER;
     if (decoded->kind != NTASI_AGX_EVENT_FLAG) {
-        if (event->result.fired_count != 0)
+        if (decoded->kind == NTASI_AGX_EVENT_CHANNEL_ERROR) {
+            if (event->result.fired_count != 1u ||
+                event->result.fired_slot[0] >= NTASI_AGX_EVENT_SLOT_COUNT ||
+                event->result.fired_slot[0] != decoded->channel_event_slot)
+                return NTASI_AGX_EVENT_COMPLETION_ERR_TAMPER;
+        } else if (event->result.fired_count != 0) {
             return NTASI_AGX_EVENT_COMPLETION_ERR_TAMPER;
+        }
         if (decoded->kind == NTASI_AGX_EVENT_TIMEOUT &&
             (decoded->timeout_counter != event->result.timeout_counter ||
              decoded->timeout_unk != event->result.timeout_unk ||
@@ -348,13 +361,27 @@ static int classify_terminal_event(
             event->result.channel_pipe_type != slot->pipe ||
             !ntasi_agx_stamp_reached(
                 queue->pipes[slot->pipe].submitted_stamp,
-                event->result.channel_event_value) ||
-            ntasi_agx_stamp_reached(
-                queue->pipes[slot->pipe].completed_stamp,
+                event->result.channel_observed_stamp) ||
+            !ntasi_agx_stamp_reached(
+                queue->pipes[slot->pipe].submitted_stamp,
                 event->result.channel_event_value))
             return NTASI_AGX_EVENT_COMPLETION_ERR_TAMPER;
-        transaction->fault_queue[slot->queue_id - 1u] =
-            NTASI_AGX_QUEUE_FAULT_FIRMWARE;
+        transaction->fired_count = 1u;
+        transaction->fired_slot[0] =
+            (uint8_t)event->result.channel_event_slot;
+        transaction->slot_class[0] =
+            NTASI_AGX_EVENT_COMPLETION_SLOT_PROGRESS;
+        transaction->observed_stamp[0] =
+            event->result.channel_observed_stamp;
+        transaction->slot_queue_id[0] = slot->queue_id;
+        transaction->progress_count = 1u;
+        transaction->channel_queue_id = slot->queue_id;
+        transaction->channel_queue_generation = slot->queue_generation;
+        transaction->channel_event_slot = event->result.channel_event_slot;
+        transaction->channel_pipe_type = event->result.channel_pipe_type;
+        transaction->channel_event_value = event->result.channel_event_value;
+        transaction->channel_observed_stamp =
+            event->result.channel_observed_stamp;
         return NTASI_AGX_EVENT_COMPLETION_OK;
     }
     return NTASI_AGX_EVENT_COMPLETION_ERR_UNSUPPORTED;
@@ -364,7 +391,8 @@ static int find_owner(
     const struct ntasi_agx_submission_owner_store *owners, uint64_t token,
     uint32_t queue_id, uint32_t queue_generation,
     enum ntasi_agx_event_completion_action_kind kind,
-    enum ntasi_agx_queue_fault fault, uint32_t *owner_slot)
+    enum ntasi_agx_queue_fault fault, uint32_t *owner_slot,
+    struct ntasi_agx_event_completion_owner_failure *failure)
 {
     const struct ntasi_agx_submission_owner_record *found = NULL;
     uint32_t found_slot = NTASI_AGX_SUBMISSION_OWNER_NO_SLOT;
@@ -373,24 +401,58 @@ static int find_owner(
     for (i = 0; i < NTASI_AGX_SUBMISSION_OWNER_MAX; i++) {
         if (owners->records[i].state != NTASI_AGX_SUBMISSION_OWNER_FREE &&
             owners->records[i].token == token) {
-            if (found != NULL)
+            if (failure->token_match_count <
+                NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_MAX_MATCHES) {
+                struct ntasi_agx_event_completion_owner_match *match =
+                    &failure->matches[failure->token_match_count];
+
+                match->token = owners->records[i].token;
+                match->slot = i;
+                match->queue_id = owners->records[i].queue_id;
+                match->queue_generation =
+                    owners->records[i].queue_generation;
+                match->state = (uint32_t)owners->records[i].state;
+                match->succeeded = owners->records[i].succeeded ? 1u : 0u;
+                match->fault = (uint32_t)owners->records[i].fault;
+            }
+            failure->token_match_count++;
+            if (found != NULL) {
+                failure->reason =
+                    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_DUP_TOKEN;
                 return NTASI_AGX_EVENT_COMPLETION_ERR_OWNER;
+            }
             found = &owners->records[i];
             found_slot = i;
         }
     }
-    if (found == NULL || found->queue_id != queue_id ||
-        found->queue_generation != queue_generation)
+    if (found == NULL) {
+        failure->reason =
+            NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NOT_FOUND;
         return NTASI_AGX_EVENT_COMPLETION_ERR_OWNER;
+    }
+    if (found->queue_id != queue_id ||
+        found->queue_generation != queue_generation) {
+        failure->reason =
+            NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_IDENTITY_MISMATCH;
+        return NTASI_AGX_EVENT_COMPLETION_ERR_OWNER;
+    }
     if (kind == NTASI_AGX_EVENT_COMPLETION_ACTION_ABORT) {
-        if (found->state != NTASI_AGX_SUBMISSION_OWNER_PREPARED)
+        if (found->state != NTASI_AGX_SUBMISSION_OWNER_PREPARED) {
+            failure->reason =
+                NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_BAD_STATE;
             return NTASI_AGX_EVENT_COMPLETION_ERR_OWNER;
+        }
     } else if (found->state == NTASI_AGX_SUBMISSION_OWNER_TERMINAL) {
         bool succeeded = kind == NTASI_AGX_EVENT_COMPLETION_ACTION_SUCCESS;
 
-        if (found->succeeded != succeeded || found->fault != fault)
+        if (found->succeeded != succeeded || found->fault != fault) {
+            failure->reason =
+                NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH;
             return NTASI_AGX_EVENT_COMPLETION_ERR_OWNER;
+        }
     } else if (found->state != NTASI_AGX_SUBMISSION_OWNER_ARMED) {
+        failure->reason =
+            NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_BAD_STATE;
         return NTASI_AGX_EVENT_COMPLETION_ERR_OWNER;
     }
     *owner_slot = found_slot;
@@ -400,11 +462,14 @@ static int find_owner(
 static int append_action(
     const struct ntasi_agx_submission_owner_store *owners,
     struct ntasi_agx_event_completion_transaction *transaction,
-    const struct ntasi_agx_queue_record *record,
+    const struct ntasi_agx_queue_record *record, uint32_t record_slot,
     enum ntasi_agx_event_completion_action_kind kind,
-    enum ntasi_agx_queue_fault fault)
+    enum ntasi_agx_queue_fault fault,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure)
 {
     struct ntasi_agx_event_completion_action action;
+    struct ntasi_agx_event_completion_owner_failure failure;
+    uint32_t pipe;
     int rc;
 
     if (transaction->action_count >= NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS)
@@ -415,11 +480,31 @@ static int append_action(
     action.queue_generation = record->queue_generation;
     action.kind = kind;
     action.fault = fault;
+    memset(&failure, 0, sizeof(failure));
+    failure.action_token = action.token;
+    failure.action_queue_id = action.queue_id;
+    failure.action_queue_generation = action.queue_generation;
+    failure.action_kind = (uint32_t)kind;
+    failure.action_fault = (uint32_t)fault;
+    failure.matches[0].slot = NTASI_AGX_SUBMISSION_OWNER_NO_SLOT;
+    failure.matches[1].slot = NTASI_AGX_SUBMISSION_OWNER_NO_SLOT;
+    failure.queue_record_slot = record_slot;
+    failure.queue_record_state = (uint32_t)record->state;
+    failure.queue_record_queue_id = record->queue_id;
+    failure.queue_record_queue_generation = record->queue_generation;
+    failure.queue_record_pipe_mask = record->pipe_mask;
+    failure.queue_record_pipe_done_mask = record->pipe_done_mask;
+    failure.queue_record_fault = (uint32_t)record->fault;
+    failure.queue_record_out_sync_count = record->out_sync_count;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++)
+        failure.queue_record_target_stamp[pipe] = record->target_stamp[pipe];
     rc = find_owner(owners, action.token, action.queue_id,
                     action.queue_generation, kind, fault,
-                    &action.owner_slot);
-    if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
+                    &action.owner_slot, &failure);
+    if (rc != NTASI_AGX_EVENT_COMPLETION_OK) {
+        *owner_failure = failure;
         return rc;
+    }
     transaction->actions[transaction->action_count++] = action;
     return NTASI_AGX_EVENT_COMPLETION_OK;
 }
@@ -508,10 +593,33 @@ static uint8_t simulated_done_mask(
     return done;
 }
 
+static bool channel_record_needs_failure(
+    const struct ntasi_agx_queue_record *record,
+    const struct ntasi_agx_event_completion_transaction *transaction)
+{
+    uint8_t pipe_bit;
+
+    if (transaction->event_kind != NTASI_AGX_EVENT_CHANNEL_ERROR ||
+        record->queue_id != transaction->channel_queue_id ||
+        record->queue_generation != transaction->channel_queue_generation ||
+        transaction->channel_pipe_type >= NTASI_AGX_QUEUE_PIPE_COUNT)
+        return false;
+    pipe_bit = (uint8_t)(1u << transaction->channel_pipe_type);
+    return (record->pipe_mask & pipe_bit) != 0 &&
+           (record->pipe_done_mask & pipe_bit) == 0 &&
+           ntasi_agx_stamp_reached(
+               transaction->channel_event_value,
+               record->target_stamp[transaction->channel_pipe_type]) &&
+           !ntasi_agx_stamp_reached(
+               transaction->channel_observed_stamp,
+               record->target_stamp[transaction->channel_pipe_type]);
+}
+
 static int plan_actions(
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
-    struct ntasi_agx_event_completion_transaction *transaction)
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure)
 {
     uint32_t i;
 
@@ -525,8 +633,11 @@ static int plan_actions(
         if (record->queue_id == 0 ||
             record->queue_id > NTASI_AGX_QUEUE_MAX_LOGICAL)
             return NTASI_AGX_EVENT_COMPLETION_ERR_LEDGER;
-        queue_fault = (enum ntasi_agx_queue_fault)
-            transaction->fault_queue[record->queue_id - 1u];
+        if (channel_record_needs_failure(record, transaction))
+            queue_fault = NTASI_AGX_QUEUE_FAULT_FIRMWARE;
+        else
+            queue_fault = (enum ntasi_agx_queue_fault)
+                transaction->fault_queue[record->queue_id - 1u];
         if (queue_fault != NTASI_AGX_QUEUE_FAULT_NONE) {
             if (record->state == NTASI_AGX_QUEUE_RECORD_PREPARED) {
                 /* Firmware cannot own a host-only PREPARED record.  Queue
@@ -536,9 +647,9 @@ static int plan_actions(
             } else if (record->state == NTASI_AGX_QUEUE_RECORD_ARMED ||
                        record->state == NTASI_AGX_QUEUE_RECORD_PUBLISHED) {
                 rc = append_action(
-                    owners, transaction, record,
+                    owners, transaction, record, i,
                     NTASI_AGX_EVENT_COMPLETION_ACTION_FAILURE,
-                    queue_fault);
+                    queue_fault, owner_failure);
             } else {
                 continue;
             }
@@ -548,9 +659,9 @@ static int plan_actions(
                    simulated_done_mask(queues, record, transaction) ==
                        record->pipe_mask) {
             rc = append_action(
-                owners, transaction, record,
+                owners, transaction, record, i,
                 NTASI_AGX_EVENT_COMPLETION_ACTION_SUCCESS,
-                NTASI_AGX_QUEUE_FAULT_NONE);
+                NTASI_AGX_QUEUE_FAULT_NONE, owner_failure);
             if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
                 return rc;
         }
@@ -558,38 +669,79 @@ static int plan_actions(
     return NTASI_AGX_EVENT_COMPLETION_OK;
 }
 
-int ntasi_agx_event_completion_prepare(
+int ntasi_agx_event_completion_prepare_diagnostic_in_place(
     const struct ntasi_agx_event_drain_transaction *event,
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
-    struct ntasi_agx_event_completion_transaction *transaction)
+    struct ntasi_agx_event_completion_transaction *workspace,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure)
 {
-    struct ntasi_agx_event_completion_transaction next;
+    struct ntasi_agx_event_completion_owner_failure failure;
     struct ntasi_agx_event_message decoded;
     int rc;
 
+    if (owner_failure != NULL)
+        memset(owner_failure, 0, sizeof(*owner_failure));
     if (event == NULL || queues == NULL || owners == NULL ||
-        transaction == NULL)
+        workspace == NULL)
         return NTASI_AGX_EVENT_COMPLETION_ERR_ARGUMENT;
     rc = validate_event(event, &decoded);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
         return rc;
-    memset(&next, 0, sizeof(next));
-    next.event_kind = decoded.kind;
+    memset(workspace, 0, sizeof(*workspace));
+    workspace->event_kind = decoded.kind;
     if (decoded.kind == NTASI_AGX_EVENT_FLAG)
-        rc = classify_flag_slots(event, queues, &next);
+        rc = classify_flag_slots(event, queues, workspace);
     else
-        rc = classify_terminal_event(event, queues, &next);
+        rc = classify_terminal_event(event, queues, workspace);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
         return rc;
-    rc = plan_actions(queues, owners, &next);
-    if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
+    memset(&failure, 0, sizeof(failure));
+    rc = plan_actions(queues, owners, workspace, &failure);
+    if (rc != NTASI_AGX_EVENT_COMPLETION_OK) {
+        if (rc == NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
+            owner_failure != NULL)
+            *owner_failure = failure;
         return rc;
-    next.ledger_digest = ledger_digest(event, queues, owners);
-    next.state = NTASI_AGX_EVENT_COMPLETION_PREPARED;
-    next.plan_digest = plan_digest(&next);
-    *transaction = next;
+    }
+    workspace->ledger_digest = ledger_digest(event, queues, owners);
+    workspace->state = NTASI_AGX_EVENT_COMPLETION_PREPARED;
+    workspace->plan_digest = plan_digest(workspace);
     return NTASI_AGX_EVENT_COMPLETION_OK;
+}
+
+int ntasi_agx_event_completion_prepare_diagnostic(
+    const struct ntasi_agx_event_drain_transaction *event,
+    const struct ntasi_agx_queue_store *queues,
+    const struct ntasi_agx_submission_owner_store *owners,
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure)
+{
+    int rc;
+
+    if (owner_failure != NULL)
+        memset(owner_failure, 0, sizeof(*owner_failure));
+    if (transaction == NULL || workspace == NULL ||
+        transaction == workspace)
+        return NTASI_AGX_EVENT_COMPLETION_ERR_ARGUMENT;
+    rc = ntasi_agx_event_completion_prepare_diagnostic_in_place(
+        event, queues, owners, workspace, owner_failure);
+    if (rc == NTASI_AGX_EVENT_COMPLETION_OK)
+        *transaction = *workspace;
+    memset(workspace, 0, sizeof(*workspace));
+    return rc;
+}
+
+int ntasi_agx_event_completion_prepare(
+    const struct ntasi_agx_event_drain_transaction *event,
+    const struct ntasi_agx_queue_store *queues,
+    const struct ntasi_agx_submission_owner_store *owners,
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace)
+{
+    return ntasi_agx_event_completion_prepare_diagnostic(
+        event, queues, owners, transaction, workspace, NULL);
 }
 
 static int poison(struct ntasi_agx_event_completion_transaction *transaction)
@@ -615,6 +767,14 @@ int ntasi_agx_event_completion_apply(
         return NTASI_AGX_EVENT_COMPLETION_ERR_TAMPER;
     if (transaction->ledger_digest != ledger_digest(event, queues, owners))
         return NTASI_AGX_EVENT_COMPLETION_ERR_STATE;
+
+    if (transaction->event_kind == NTASI_AGX_EVENT_CHANNEL_ERROR &&
+        ntasi_agx_queue_channel_error(
+            queues, (uint8_t)transaction->channel_event_slot,
+            transaction->channel_observed_stamp,
+            transaction->channel_event_value,
+            NTASI_AGX_QUEUE_FAULT_FIRMWARE) != NTASI_AGX_QUEUE_OK)
+        return poison(transaction);
 
     for (i = 0; i < NTASI_AGX_QUEUE_MAX_LOGICAL; i++) {
         enum ntasi_agx_queue_fault fault;

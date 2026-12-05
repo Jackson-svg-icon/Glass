@@ -22,6 +22,9 @@
 #define APPLE_MTP_FIRMWARE_MAX_CONTAINER_SIZE \
     (APPLE_MTP_FIRMWARE_MAX_HEADER_SIZE + APPLE_MTP_FIRMWARE_MAX_DATA_SIZE)
 
+#define APPLE_MTP_GPIO_CONNECTION_AFE_RESET 0U
+#define APPLE_MTP_GPIO_CONNECTION_STM_RESET 1U
+
 typedef enum _APPLE_MTP_BOOTSTRAP_STATUS {
     AppleMtpBootstrapSuccess = 0,
     AppleMtpBootstrapInvalidArgument,
@@ -40,10 +43,15 @@ typedef enum _APPLE_MTP_BOOTSTRAP_STATE {
     AppleMtpBootstrapWaitEnable,
     AppleMtpBootstrapNeedFirmware,
     AppleMtpBootstrapWaitFirmware,
-    AppleMtpBootstrapNeedResetAssert,
-    AppleMtpBootstrapWaitResetAssert,
-    AppleMtpBootstrapNeedResetRelease,
-    AppleMtpBootstrapWaitResetRelease,
+    /* Method 1 uses the Will states only; method 2 also uses the Has states. */
+    AppleMtpBootstrapNeedResetAssertWill,
+    AppleMtpBootstrapWaitResetAssertWill,
+    AppleMtpBootstrapNeedResetAssertHas,
+    AppleMtpBootstrapWaitResetAssertHas,
+    AppleMtpBootstrapNeedResetReleaseWill,
+    AppleMtpBootstrapWaitResetReleaseWill,
+    AppleMtpBootstrapNeedResetReleaseHas,
+    AppleMtpBootstrapWaitResetReleaseHas,
     AppleMtpBootstrapWaitReady,
     AppleMtpBootstrapReady,
     AppleMtpBootstrapFailed
@@ -53,9 +61,18 @@ typedef enum _APPLE_MTP_BOOTSTRAP_COMMAND {
     AppleMtpBootstrapCommandNone = 0,
     AppleMtpBootstrapCommandEnable,
     AppleMtpBootstrapCommandFirmware,
-    AppleMtpBootstrapCommandResetAssert,
-    AppleMtpBootstrapCommandResetRelease
+    AppleMtpBootstrapCommandResetAssertWill,
+    AppleMtpBootstrapCommandResetAssertHas,
+    AppleMtpBootstrapCommandResetReleaseWill,
+    AppleMtpBootstrapCommandResetReleaseHas
 } APPLE_MTP_BOOTSTRAP_COMMAND;
+
+/*
+ * Delay between WillChange and HasChanged for the transition into state 2.
+ * The interface's enable sequence specifies 50 ms, and the firmware only
+ * accepts HasChanged once the hardware has actually settled.
+ */
+#define APPLE_MTP_POWER_SETTLE_MS 50U
 
 typedef struct _APPLE_MTP_GPIO_REQUIREMENT {
     int Present;
@@ -76,6 +93,7 @@ typedef struct _APPLE_MTP_BOOTSTRAP_CONTEXT {
     APPLE_MTP_INTERFACE_KIND InterfaceKind;
     APPLE_MTP_GPIO_REQUIREMENT Gpio;
     uint8_t Interface;
+    uint8_t PowerMethod;
     int RequiresFirmware;
     int ReadyObserved;
 } APPLE_MTP_BOOTSTRAP_CONTEXT;
@@ -87,10 +105,31 @@ AppleMtpBootstrapInitialize(
     uint8_t Interface
     );
 
+/*
+ * Re-arm an interrupted or failed interface after the parent device has been
+ * stopped and started.  A completed interface remains complete; every other
+ * state returns to resource acquisition while retaining immutable INIT data.
+ */
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapRestart(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    );
+
 APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpRecordGpioRequirement(
     APPLE_MTP_GPIO_REQUIREMENT *Requirement,
     const APPLE_MTP_INIT_BLOCK_VIEW *Block
+    );
+
+/*
+ * Resolve the firmware-requested GPIO name to the ordered ACPI connection.
+ * The INIT Unknown/Id fields are protocol tokens echoed in the ACK, not stable
+ * board identifiers; current Asahi likewise resolves only the exact name.
+ */
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpGpioConnectionIndex(
+    const APPLE_MTP_GPIO_REQUIREMENT *Requirement,
+    uint32_t *ConnectionIndex
     );
 
 APPLE_MTP_BOOTSTRAP_STATUS

@@ -16,14 +16,11 @@
 #      Makefile (`make -C cores/<seam> test`) -- these are gate-tested
 #      elsewhere and are not touched by this script beyond invocation.
 #
-# CONDITIONAL: cores/kmd-uapi-conformance-core. Its `make test` needs a real,
-# pinned checkout of the mesa-agx-failclosed-g15-g17 worktree
-# (MESA_WORKTREE, default $ASAHI/worktrees/mesa-agx-failclosed-g15-g17 --
-# see cores/kmd-uapi-conformance-core/README.md "Re-pinning") to diff
-# kmd_uapi.h's struct layout against the real upstream asahi_drm.h/drm.h.
-# It runs automatically when that checkout exists at MESA_WORKTREE (or the
-# standard local path), and otherwise skips with an explicit note. To run it
-# against another pinned checkout:
+# cores/kmd-uapi-conformance-core diffs kmd_uapi.h's struct layout against
+# the real upstream asahi_drm.h/drm.h. The gate gives it Mesa's include/ read
+# from the pinned commit out of the local Mesa repository (AURORA_MESA_GIT,
+# default the repository's sibling ../mesa) -- see below. Without that commit
+# the gate fails: "cannot run: input missing". Run by hand against a checkout:
 #   make -C cores/kmd-uapi-conformance-core MESA_WORKTREE=/path/to/worktree test
 
 set -eu
@@ -32,11 +29,17 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 pass_count=0
 fail_summary=""
+# Every suite this gate declares, the conformance core included. A run that
+# passes fewer is a failure, whatever the reason: a skip, a dropped suite or a
+# run cut short (tests/REPAIR-20261118.md).
+expected_count=26
+ran_count=0
 
 run_suite() {
     label=$1
     dir=$2
 
+    ran_count=$((ran_count + 1))
     echo "==> $label ($dir)"
     if ( cd "$root/$dir" && make test ); then
         pass_count=$((pass_count + 1))
@@ -52,6 +55,7 @@ run_script_suite() {
     dir=$2
     script=$3
 
+    ran_count=$((ran_count + 1))
     echo "==> $label ($dir/$script)"
     if ( cd "$root/$dir" && "$script" ); then
         pass_count=$((pass_count + 1))
@@ -94,26 +98,53 @@ run_suite "agx-start-guard-core" "cores/agx-start-guard-core"
 run_script_suite "shared AppleRtkit ASC/runtime" "../AppleRtkit" "./tests/run-host-tests.sh"
 run_suite "ntagx-shim"           "cores/ntagx-shim"
 
-mesa_worktree=${MESA_WORKTREE:-$HOME/Developer/Asahi/worktrees/mesa-agx-failclosed-g15-g17}
-if [ -d "$mesa_worktree/.git" ] || git -C "$mesa_worktree" rev-parse --git-dir >/dev/null 2>&1; then
+# The Mesa side of the conformance check: include/ exactly as the pinned commit
+# has it, read with `git archive` out of the local Mesa repository
+# (AURORA_MESA_GIT, else the repository's sibling ../mesa) into this run's own
+# temporary folder. A checkout at another commit is never used, so MESA_WORKTREE
+# is ignored; if the commit or its asahi_drm.h is not in the local repository,
+# the core cannot run and the gate fails. Nothing is fetched. The constant must
+# equal the core Makefile's own pin (tests/REPAIR-20261118.md).
+MESA_UAPI_COMMIT=47c7d2f27d3718c43a4c8acee63d6883ecb0fe01
+mesa_git=${AURORA_MESA_GIT:-$root/../../../mesa}
+makefile_pin=$(sed -n 's/^[[:space:]]*pinned=\([0-9a-f]\{40\}\);.*/\1/p' \
+    "$root/cores/kmd-uapi-conformance-core/Makefile")
+mesa_missing=
+if [ "$makefile_pin" != "$MESA_UAPI_COMMIT" ]; then
+    mesa_missing="the core Makefile pins '$makefile_pin', not $MESA_UAPI_COMMIT"
+elif ! GIT_NO_LAZY_FETCH=1 git -C "$mesa_git" cat-file -e "$MESA_UAPI_COMMIT:include/drm-uapi/asahi_drm.h" 2>/dev/null; then
+    mesa_missing="Mesa $MESA_UAPI_COMMIT:include/drm-uapi/asahi_drm.h is not in the local repository $mesa_git"
+fi
+if [ -z "$mesa_missing" ]; then
+    mesa_input=$(mktemp -d "${TMPDIR:-/tmp}/apple-agx-gpu-mesa.XXXXXX")
+    GIT_NO_LAZY_FETCH=1 git -C "$mesa_git" archive "$MESA_UAPI_COMMIT" include | tar -x -C "$mesa_input"
+    ran_count=$((ran_count + 1))
     echo "==> kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
+    echo "    Mesa include/ from $MESA_UAPI_COMMIT ($mesa_git) -> $mesa_input"
     if ( cd "$root/cores/kmd-uapi-conformance-core" &&
-         make MESA_WORKTREE="$mesa_worktree" test ); then
+         make MESA_WORKTREE="$mesa_input" test ); then
         pass_count=$((pass_count + 1))
     else
         fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
     fi
     ( cd "$root/cores/kmd-uapi-conformance-core" && make clean ) >/dev/null 2>&1 || true
+    rm -rf "$mesa_input"
     echo
 else
     echo "==> SKIPPED: kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
-    echo "    external pinned Mesa checkout not found at $mesa_worktree"
+    echo "FAIL: kmd-uapi-conformance-core cannot run: input missing: $mesa_missing"
     echo
+    fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cannot run: input missing: $mesa_missing)"
+fi
+
+if [ -z "$fail_summary" ] && [ "$pass_count" -ne "$expected_count" ]; then
+    fail_summary="\n  - $ran_count of $expected_count declared suites ran"
 fi
 
 if [ -n "$fail_summary" ]; then
     echo "FAILED suites:$fail_summary"
+    echo "AppleAgxGpu host tests: FAILED, $pass_count/$expected_count suites passed"
     exit 1
 fi
 
-echo "AppleAgxGpu host tests: $pass_count/$pass_count suites passed"
+echo "AppleAgxGpu host tests: $pass_count/$expected_count suites passed"

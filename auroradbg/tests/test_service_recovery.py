@@ -6,11 +6,46 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from auroradbg.errors import BusyError, DaemonReloadRequired
+from auroradbg.config import Config
+from auroradbg.errors import BusyError, DaemonReloadRequired, ReloadRefused
+from auroradbg.mu import MuBuilder
+from auroradbg.reload_guard import ImportFailure, ImportSweep, ReloadGuard
 from auroradbg.service import AuroraService, _last_hex_field, _last_register_value
 
 
+def guard_returning(sweep: ImportSweep) -> ReloadGuard:
+    return ReloadGuard(sweep=lambda *_: sweep)
+
+
+BROKEN_CANDIDATE = ImportSweep(failure=ImportFailure(
+    module="auroradbg.daemon",
+    file="/src/auroradbg/service.py",
+    line=936,
+    reason="TypeError: int expected at most 2 arguments, got 3",
+))
+
+
 class ServiceRecoveryTests(unittest.TestCase):
+    def test_duplicate_boot_start_bypasses_reload_and_recovery_work(self):
+        service = AuroraService.__new__(AuroraService)
+        service.boot = Mock()
+        service.boot.matching_active_start.return_value = {
+            "state": "booting", "pid": 42, "idempotent": True,
+        }
+        service._safe_profile = Mock(return_value="internal-storage-gpu-noacpi")
+        service._require_current_source = Mock()
+        service._recover_paused_guest_for_boot = Mock()
+        service._ensure_resident_proxy_for_boot = Mock()
+
+        result = service.dispatch("boot.start", {
+            "profile": "internal-storage-gpu-noacpi",
+        })
+
+        self.assertTrue(result["idempotent"])
+        service._require_current_source.assert_not_called()
+        service._recover_paused_guest_for_boot.assert_not_called()
+        service._ensure_resident_proxy_for_boot.assert_not_called()
+
     @staticmethod
     def shutdown_service():
         service = AuroraService.__new__(AuroraService)
@@ -85,13 +120,52 @@ class ServiceRecoveryTests(unittest.TestCase):
             service._shutdown_recovery_result["chainload"]["sha256"], "retried"
         )
 
-    def test_stale_idle_daemon_requests_a_safe_reload(self):
+    def test_chainload_accepts_child_probe_failure_when_managed_proxy_reconnects(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {"artifact": {
+            "files": {"m1n1.macho": {
+                "path": "/sealed/m1n1.macho", "sha256": "abc",
+            }},
+        }}
+        service.m1n1 = Mock()
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.events = Mock()
+        service.config = SimpleNamespace(
+            proxy_device="/dev/proxy", python=Path("/python"),
+            m1n1=Path("/m1n1"),
+        )
+        completed = SimpleNamespace(
+            returncode=1, stdout="loaded image\n", stderr="final nop timed out\n"
+        )
+
+        with patch("auroradbg.service.subprocess.run", return_value=completed):
+            result = service._chainload_latest(wait=False)
+
+        self.assertEqual(result["m1n1"]["state"], "connected")
+        self.assertIn("new proxy reconnected", result["warning"])
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.resume.assert_called_once_with()
+
+    def test_exact_boot_artifacts_must_be_pinned_as_a_pair(self):
+        with self.assertRaisesRegex(ValueError, "requires both"):
+            AuroraService._requested_boot_artifacts({
+                "m1n1_artifacts": "/sealed/m1n1", "mu_artifacts": None,
+            })
+
+    @staticmethod
+    def reload_service(boot_status, guard=None):
         service = AuroraService.__new__(AuroraService)
         service.source_revision = "loaded"
         service.shutdown_requested = False
         service.boot = Mock()
-        service.boot.status.return_value = {"state": "idle"}
+        service.boot.status.return_value = boot_status
         service.events = Mock()
+        service.reload_guard = guard or guard_returning(ImportSweep(imported=("a",)))
+        return service
+
+    def test_stale_idle_daemon_requests_a_safe_reload(self):
+        service = self.reload_service({"state": "idle"})
 
         with patch(
             "auroradbg.service.package_source_revision", return_value="current"
@@ -102,12 +176,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         service.events.publish.assert_called_once()
 
     def test_stale_daemon_never_reloads_under_a_live_guest(self):
-        service = AuroraService.__new__(AuroraService)
-        service.source_revision = "loaded"
-        service.shutdown_requested = False
-        service.boot = Mock()
-        service.boot.status.return_value = {"state": "running", "pid": 42}
-        service.events = Mock()
+        service = self.reload_service({"state": "running", "pid": 42})
 
         with patch(
             "auroradbg.service.package_source_revision", return_value="current"
@@ -118,15 +187,10 @@ class ServiceRecoveryTests(unittest.TestCase):
         service.events.publish.assert_not_called()
 
     def test_stale_daemon_recovers_clean_system_off_then_reloads(self):
-        service = AuroraService.__new__(AuroraService)
-        service.source_revision = "loaded"
-        service.shutdown_requested = False
-        service.boot = Mock()
-        service.boot.status.return_value = {
+        service = self.reload_service({
             "state": "paused", "pid": 42, "outcome": "reset-hold",
             "detail": {"requested": "SYSTEM_OFF"},
-        }
-        service.events = Mock()
+        })
         service._recover_paused_guest_for_boot = Mock()
 
         with patch(
@@ -142,15 +206,10 @@ class ServiceRecoveryTests(unittest.TestCase):
         )
 
     def test_stale_daemon_never_treats_system_reset_as_clean_reload_boundary(self):
-        service = AuroraService.__new__(AuroraService)
-        service.source_revision = "loaded"
-        service.shutdown_requested = False
-        service.boot = Mock()
-        service.boot.status.return_value = {
+        service = self.reload_service({
             "state": "paused", "pid": 42, "outcome": "reset-hold",
             "detail": {"requested": "SYSTEM_RESET"},
-        }
-        service.events = Mock()
+        })
         service._recover_paused_guest_for_boot = Mock()
 
         with patch(
@@ -159,6 +218,104 @@ class ServiceRecoveryTests(unittest.TestCase):
             service._require_current_source("boot.run")
 
         service._recover_paused_guest_for_boot.assert_not_called()
+
+    def test_a_candidate_that_cannot_import_never_retires_the_daemon(self):
+        """The outage case: a broken shared file must fail the call, not the
+        daemon.  Retiring here drops the only owner of the target's proxy and
+        vUART, and with a paused guest there is then nothing left to resume
+        it."""
+        service = self.reload_service(
+            {"state": "idle"}, guard_returning(BROKEN_CANDIDATE)
+        )
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaisesRegex(ReloadRefused, r"service\.py:936"):
+            service._require_current_source("boot.run")
+
+        self.assertFalse(service.shutdown_requested)
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            ["service.reload.refused"],
+        )
+
+    def test_a_refused_reload_never_disturbs_a_paused_guest(self):
+        """Refusal is decided before the guest is even consulted: no reload can
+        happen with broken source, so tearing a guest down for one is pure
+        loss."""
+        service = self.reload_service(
+            {
+                "state": "paused", "pid": 42, "outcome": "reset-hold",
+                "detail": {"requested": "SYSTEM_OFF"},
+            },
+            guard_returning(BROKEN_CANDIDATE),
+        )
+        service._recover_paused_guest_for_boot = Mock()
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaises(ReloadRefused):
+            service._require_current_source("boot.run")
+
+        service._recover_paused_guest_for_boot.assert_not_called()
+        service.boot.status.assert_not_called()
+        self.assertFalse(service.shutdown_requested)
+
+    def test_an_unchanged_source_is_never_probed(self):
+        probes = []
+
+        def sweep(*args):
+            probes.append(args)
+            return ImportSweep(imported=("a",))
+
+        service = self.reload_service({"state": "idle"}, ReloadGuard(sweep=sweep))
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="loaded"
+        ):
+            service._require_current_source("boot.run")
+
+        self.assertEqual(probes, [])
+
+    def status_service(self, guard):
+        service = AuroraService.__new__(AuroraService)
+        service.started_at = 0.0
+        service.source_revision = "loaded"
+        service.config = Mock()
+        service.hv = Mock()
+        service.hv.status.return_value = {"state": "unmanaged"}
+        service.serial = Mock()
+        service.serial.status.return_value = {}
+        service.boot = Mock()
+        service.boot.status.return_value = {"state": "idle"}
+        service.events = Mock()
+        service.m1n1 = Mock()
+        service.vdm = Mock()
+        service.reload_guard = guard
+        return service
+
+    def test_status_distinguishes_stale_because_refused_from_unchanged(self):
+        guard = guard_returning(BROKEN_CANDIDATE)
+        guard.verify("current")
+        service = self.status_service(guard)
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ):
+            refused = service.status()["service"]
+
+        self.assertTrue(refused["reload_pending"])
+        self.assertEqual(refused["reload_refused"]["file"], "/src/auroradbg/service.py")
+        self.assertEqual(refused["reload_refused"]["line"], 936)
+        self.assertIn("TypeError", refused["reload_refused"]["reason"])
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="loaded"
+        ):
+            unchanged = service.status()["service"]
+
+        self.assertFalse(unchanged["reload_pending"])
+        self.assertIsNone(unchanged["reload_refused"])
 
     def test_service_stop_refuses_to_orphan_a_live_hypervisor(self):
         service = AuroraService.__new__(AuroraService)
@@ -324,19 +481,35 @@ class ServiceRecoveryTests(unittest.TestCase):
         service._recover_paused_guest_for_boot()
 
         service.hv.reboot.assert_called_once_with()
-        service.boot.wait_finished.assert_called_once_with(90)
-        service.m1n1.wait_connected.assert_called_once_with(90)
+        service.boot.wait_finished.assert_called_once_with(5)
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
         service.vdm.request.assert_not_called()
 
     def test_integrated_vdm_is_internal_fallback_only(self):
         service = self.service()
         service.hv.reboot.side_effect = RuntimeError("proxy lost")
-        service.vdm.status.return_value = {"installed": True}
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+
+        service._recover_paused_guest_for_boot()
+
+        service.vdm.request.assert_called_once_with("recover-reboot")
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
+
+    def test_legacy_vdm_fallback_remains_normal_reboot_only(self):
+        service = self.service()
+        service.hv.reboot.side_effect = RuntimeError("proxy lost")
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "legacy-migration"
+        }
 
         service._recover_paused_guest_for_boot()
 
         service.vdm.request.assert_called_once_with("reboot")
-        service.m1n1.wait_connected.assert_called_once_with(120)
+        service.m1n1.probe.assert_called_once_with()
 
     def test_missing_integrated_vdm_reports_abg_recovery_failure(self):
         service = self.service()
@@ -360,28 +533,205 @@ class ServiceRecoveryTests(unittest.TestCase):
             "installed": True, "backend": "integrated"
         }
         service.vdm.request.return_value = {
-            "command": "reboot", "backend": "integrated"
+            "command": "recover-reboot", "backend": "integrated"
         }
         service.events = Mock()
 
         service._ensure_resident_proxy_for_boot()
 
-        service.vdm.request.assert_called_once_with("reboot")
-        service.m1n1.wait_connected.assert_called_once_with(120)
+        service.vdm.request.assert_called_once_with("recover-reboot")
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
         self.assertEqual(
             [call.args[0] for call in service.events.publish.call_args_list],
             ["boot.recovery.vdm", "boot.recovery.completed"],
         )
 
+    def test_unresponsive_proxy_uses_second_bounded_vdm_cycle(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.side_effect = [
+            {
+                "state": "disconnected",
+                "external_owners": [],
+                "last_error": "UartTimeout: Expected 1 bytes, got 0 bytes",
+            },
+            {
+                "state": "disconnected",
+                "external_owners": [],
+                "last_error": "UartTimeout: Expected 1 bytes, got 0 bytes",
+            },
+        ]
+        service.m1n1.wait_connected.side_effect = [
+            TimeoutError("m1n1 did not reconnect within 5s"),
+            TimeoutError("m1n1 did not reconnect within 5s"),
+            TimeoutError("m1n1 did not reconnect within 5s"),
+            {"state": "connected"},
+        ]
+        service.m1n1.probe.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.side_effect = [
+            {"command": "recover-reboot", "cycle": 1},
+            {"command": "reboot", "cycle": 2},
+        ]
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(service.vdm.request.call_count, 2)
+        service.m1n1.probe.assert_called_once_with()
+        self.assertEqual(
+            [call.args for call in service.m1n1.wait_connected.call_args_list],
+            [(5,), (5,), (5,), (5,)],
+        )
+        self.assertEqual(
+            [call.args[0] for call in service.vdm.request.call_args_list],
+            ["recover-reboot", "reboot"],
+        )
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            [
+                "boot.recovery.vdm",
+                "boot.recovery.vdm-retry",
+                "boot.recovery.vdm",
+                "boot.recovery.completed",
+            ],
+        )
+        completed = service.events.publish.call_args_list[-1].args[1]
+        self.assertEqual(completed["attempt"], 2)
+        self.assertEqual(len(completed["vdm_attempts"]), 2)
+
+    def test_unresponsive_proxy_recovery_is_terminal_after_two_cycles(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {
+            "state": "disconnected",
+            "external_owners": [],
+            "last_error": "UartTimeout",
+        }
+        service.m1n1.wait_connected.side_effect = TimeoutError("no protocol")
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {"command": "reboot"}
+        service.events = Mock()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "after 2 bounded VDM recovery attempts"
+        ):
+            service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(service.vdm.request.call_count, 2)
+        self.assertEqual(service.m1n1.wait_connected.call_count, 6)
+
     def test_connected_resident_proxy_never_uses_vdm(self):
         service = AuroraService.__new__(AuroraService)
         service.m1n1 = Mock()
         service.m1n1.status.return_value = {"state": "connected"}
+        service.m1n1.probe.return_value = {"state": "connected"}
         service.vdm = Mock()
 
         service._ensure_resident_proxy_for_boot()
 
+        service.m1n1.probe.assert_called_once_with()
         service.vdm.assert_not_called()
+
+    def test_idle_stale_suspension_resumes_without_vdm_reboot(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {
+            "state": "suspended", "external_owners": [],
+            "last_error": None,
+        }
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.m1n1.probe.return_value = {"state": "connected"}
+        service.boot = Mock()
+        service.boot.status.return_value = {"state": "finished"}
+        service.vdm = Mock()
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        service.m1n1.resume.assert_called_once_with()
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
+        service.vdm.assert_not_called()
+
+    def test_stale_cached_connection_is_not_accepted_as_boot_ready(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.side_effect = [
+            {"state": "connected", "connected_at": 10},
+            {
+                "state": "disconnected", "external_owners": [],
+                "last_error": "UartTimeout",
+            },
+        ]
+        service.m1n1.probe.side_effect = [
+            RuntimeError("stale descriptor"),
+            {"state": "connected"},
+        ]
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {"command": "reboot"}
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(service.m1n1.probe.call_count, 2)
+        service.vdm.request.assert_called_once_with("recover-reboot")
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            [
+                "boot.recovery.protocol-stale",
+                "boot.recovery.vdm",
+                "boot.recovery.completed",
+            ],
+        )
+
+    def test_newly_connected_endpoint_must_pass_protocol_probe(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.side_effect = [
+            {
+                "state": "disconnected", "external_owners": [],
+                "last_error": None,
+            },
+            {
+                "state": "disconnected", "external_owners": [],
+                "last_error": "UartTimeout",
+            },
+        ]
+        service.m1n1.wait_connected.side_effect = [
+            {"state": "connected"},
+            {"state": "connected"},
+        ]
+        service.m1n1.probe.side_effect = [
+            RuntimeError("new node not framed yet"),
+            {"state": "connected"},
+        ]
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {"command": "reboot"}
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(
+            [call.args for call in service.m1n1.wait_connected.call_args_list],
+            [(5,), (5,)],
+        )
+        self.assertEqual(service.m1n1.probe.call_count, 2)
+        service.vdm.request.assert_called_once_with("recover-reboot")
 
     def test_vdm_finalization_error_is_nonfatal_when_m1n1_reconnects(self):
         service = AuroraService.__new__(AuroraService)
@@ -392,6 +742,7 @@ class ServiceRecoveryTests(unittest.TestCase):
             "last_error": "UartTimeout",
         }
         service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.m1n1.probe.return_value = {"state": "connected"}
         service.vdm = Mock()
         service.vdm.status.return_value = {
             "installed": True, "backend": "integrated"
@@ -403,7 +754,7 @@ class ServiceRecoveryTests(unittest.TestCase):
 
         service._ensure_resident_proxy_for_boot()
 
-        service.m1n1.wait_connected.assert_called_once_with(120)
+        service.m1n1.wait_connected.assert_called_once_with(5)
         calls = service.events.publish.call_args_list
         self.assertEqual(
             [call.args[0] for call in calls],
@@ -458,12 +809,75 @@ class ServiceRecoveryTests(unittest.TestCase):
             "ans-gpu-wireless", usb3_right=False, usb3_left=True
         )
 
+        # `usb4_left` is forwarded unconditionally: the dual-port profile is
+        # selected by the *value*, so a call site that omitted the parameter
+        # would silently drop the feature rather than fail.  Validation must
+        # see the same three port decisions the launcher environment will.
         service.boot.validate.assert_called_once_with(
             "ans-gpu-wireless",
             m1n1_artifacts=Path("/tmp/m1n1"),
             mu_artifacts=Path("/tmp/mu"),
             usb3_right=False,
             usb3_left=True,
+            usb4_left=False,
+            gpu_initdata=False,
+        )
+
+    def test_the_default_boot_path_resolves_a_profile(self):
+        """Regression: `_safe_profile` forwards `usb4_left` to a real
+        `MuBuilder`, so a signature that does not accept it makes every
+        `boot.validate/prepare/start/run` and `mu.build` without an explicit
+        `--profile` raise TypeError -- at RPC time, not at import time."""
+        service = AuroraService.__new__(AuroraService)
+        service.mu = MuBuilder(Config.defaults())
+
+        self.assertEqual(service._safe_profile({}), "internal-storage")
+        self.assertEqual(
+            service._safe_profile({"usb4_left": True}), "internal-storage"
+        )
+        self.assertEqual(
+            service._safe_profile({"usb3_left": True}),
+            "ans-gpu-wireless-usb3-dual",
+        )
+
+    def test_prepare_forwards_the_left_usb4_profile_to_validation(self):
+        service = AuroraService.__new__(AuroraService)
+        service.mu = Mock()
+        service.mu.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/mu"},
+        }
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/m1n1"},
+        }
+        service.boot = Mock()
+        service.boot.validate.return_value = {"valid": True}
+        service.events = Mock()
+
+        service._prepare_boot("ans-gpu-wireless", usb4_left=True)
+
+        self.assertIs(
+            service.boot.validate.call_args.kwargs["usb4_left"], True
+        )
+
+    def test_prepare_forwards_gpu_initdata_to_validation(self):
+        service = AuroraService.__new__(AuroraService)
+        service.mu = Mock()
+        service.mu.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/mu"},
+        }
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/m1n1"},
+        }
+        service.boot = Mock()
+        service.boot.validate.return_value = {"valid": True}
+        service.events = Mock()
+
+        service._prepare_boot("internal-storage", gpu_initdata=True)
+
+        self.assertIs(
+            service.boot.validate.call_args.kwargs["gpu_initdata"], True
         )
 
 

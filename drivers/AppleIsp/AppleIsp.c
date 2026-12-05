@@ -206,27 +206,57 @@ static NTSTATUS AppleIspValidatePublishedFormats(VOID)
 static BOOLEAN AppleIspModeFromFormat(_In_ const KSDATAFORMAT *Format,
                                       _Out_ PULONG ModeIndex)
 {
-    const KS_DATAFORMAT_VIDEOINFOHEADER2 *video;
+    LONG width = 0;
+    LONG height = 0;
+    LONG biWidth = 0;
     ULONG i;
 
     *ModeIndex = 0;
 
-    if (Format == NULL ||
-        Format->FormatSize < sizeof(KS_DATAFORMAT_VIDEOINFOHEADER2))
+    if (Format == NULL)
         return FALSE;
 
-    video = (const KS_DATAFORMAT_VIDEOINFOHEADER2 *)Format;
+    if (IsEqualGUID(&Format->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2) &&
+        Format->FormatSize >= sizeof(KS_DATAFORMAT_VIDEOINFOHEADER2)) {
+        const KS_DATAFORMAT_VIDEOINFOHEADER2 *v2 =
+            (const KS_DATAFORMAT_VIDEOINFOHEADER2 *)Format;
+        biWidth = v2->VideoInfoHeader2.bmiHeader.biWidth;
+        height = v2->VideoInfoHeader2.bmiHeader.biHeight;
+        if (height < 0)
+            height = -height;
+        if (v2->VideoInfoHeader2.rcTarget.right > v2->VideoInfoHeader2.rcTarget.left &&
+            v2->VideoInfoHeader2.rcTarget.bottom > v2->VideoInfoHeader2.rcTarget.top) {
+            width = v2->VideoInfoHeader2.rcTarget.right - v2->VideoInfoHeader2.rcTarget.left;
+            height = v2->VideoInfoHeader2.rcTarget.bottom - v2->VideoInfoHeader2.rcTarget.top;
+        } else {
+            width = biWidth;
+        }
+    } else if (IsEqualGUID(&Format->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO) &&
+               Format->FormatSize >= sizeof(KS_DATAFORMAT_VIDEOINFOHEADER)) {
+        const KS_DATAFORMAT_VIDEOINFOHEADER *v1 =
+            (const KS_DATAFORMAT_VIDEOINFOHEADER *)Format;
+        biWidth = v1->VideoInfoHeader.bmiHeader.biWidth;
+        height = v1->VideoInfoHeader.bmiHeader.biHeight;
+        if (height < 0)
+            height = -height;
+        if (v1->VideoInfoHeader.rcTarget.right > v1->VideoInfoHeader.rcTarget.left &&
+            v1->VideoInfoHeader.rcTarget.bottom > v1->VideoInfoHeader.rcTarget.top) {
+            width = v1->VideoInfoHeader.rcTarget.right - v1->VideoInfoHeader.rcTarget.left;
+            height = v1->VideoInfoHeader.rcTarget.bottom - v1->VideoInfoHeader.rcTarget.top;
+        } else {
+            width = biWidth;
+        }
+    } else {
+        return FALSE;
+    }
 
     for (i = 0; i < NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT; i++) {
         ULONG modeIndex = g_PublishedModeIndex[i];
         const struct ntasi_isp_mode *mode = &ntasi_isp_j414s_modes[modeIndex];
+        LONG stride = (LONG)ntasi_isp_stride(mode->output_width, 1u);
 
-        if (video->VideoInfoHeader2.bmiHeader.biWidth ==
-                (LONG)ntasi_isp_stride(mode->output_width, 1u) &&
-            video->VideoInfoHeader2.rcTarget.right ==
-                (LONG)mode->output_width &&
-            video->VideoInfoHeader2.rcTarget.bottom ==
-                (LONG)mode->output_height) {
+        if ((width == (LONG)mode->output_width || width == stride) &&
+            height == (LONG)mode->output_height) {
             *ModeIndex = modeIndex;
             return TRUE;
         }
@@ -355,12 +385,17 @@ static NTSTATUS AppleIspConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
 
     /*
      * Buffer pools.  The firmware TIMES OUT rather than erroring if more
-     * buffers are submitted than the pool it was told about, so these two
-     * counts and NTASI_ISP_FRAME_BUFFERS are one number in three places.
+     * buffers are submitted than the pool it was told about, so each of these
+     * counts has to be the number of buffers the frame loop will actually
+     * hand that pool -- and the two pools have different depths.  The meta
+     * pool gets ISP_MAX_BUFFERS because the reference keeps that many
+     * statistics blocks alive; the render pool gets the four frame surfaces
+     * the driver allocates.  Declaring one number for both is what makes the
+     * firmware wait for twelve meta buffers that are never coming.
      */
     NTASI_ISP_SEND(ntasi_isp_cmd_ch_buffer_pool_config_set(
                        block, space, 0u, NTASI_ISP_POOL_TYPE_META,
-                       (USHORT)NTASI_ISP_FRAME_BUFFERS, NTASI_ISP_META_SIZE),
+                       (USHORT)NTASI_ISP_META_BUFFERS, NTASI_ISP_META_SIZE),
                    0u);
     NTASI_ISP_SEND(ntasi_isp_cmd_ch_buffer_pool_config_set(
                        block, space, 0u,
@@ -529,48 +564,25 @@ failed:
 
 /* ------------------------------------------------------------ interrupt path */
 
-IO_WORKITEM_ROUTINE_EX AppleIspServiceWorkItem;
-
-VOID AppleIspServiceWorkItem(_In_ PVOID IoObject, _In_opt_ PVOID Context,
-                             _In_ PIO_WORKITEM IoWorkItem)
-{
-    PNTASI_ISP_DEVICE device = (PNTASI_ISP_DEVICE)Context;
-
-    UNREFERENCED_PARAMETER(IoObject);
-
-    if (device != NULL)
-        AppleIspServiceChannels(device);
-
-    /* The Ex form hands us the work item precisely so we can free it here,
-     * after the routine has run rather than before it was queued. */
-    IoFreeWorkItem(IoWorkItem);
-}
-
+/*
+ * Channel servicing runs at PASSIVE_LEVEL on the service thread, never here.
+ * A SHAREDMALLOC request is answered with MmAllocateContiguousMemory and a
+ * frame return reads a whole luma plane, neither of which belongs at
+ * DISPATCH_LEVEL -- so the DPC's only job is to set an event.  Doing it this
+ * way instead of allocating a work item per interrupt also means the frame
+ * loop cannot fail because the pool was busy.
+ */
 static VOID AppleIspDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context,
                         _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
 {
     PNTASI_ISP_DEVICE device = (PNTASI_ISP_DEVICE)Context;
-    PIO_WORKITEM workItem;
 
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
 
-    if (device == NULL || device->KsDevice == NULL)
-        return;
-
-    /*
-     * Channel servicing runs at PASSIVE_LEVEL, not here.  A SHAREDMALLOC
-     * request arrives on the same rings as everything else and is answered with
-     * MmAllocateContiguousMemory, which cannot run at DISPATCH_LEVEL -- so the
-     * DPC's only job is to get off DISPATCH_LEVEL.
-     */
-    workItem = IoAllocateWorkItem(device->KsDevice->FunctionalDeviceObject);
-    if (workItem == NULL)
-        return;
-
-    IoQueueWorkItemEx(workItem, AppleIspServiceWorkItem, DelayedWorkQueue,
-                      device);
+    if (device != NULL)
+        AppleIspServiceSignal(device);
 }
 
 static BOOLEAN AppleIspIsr(_In_ PKINTERRUPT Interrupt, _In_opt_ PVOID Context)
@@ -583,6 +595,9 @@ static BOOLEAN AppleIspIsr(_In_ PKINTERRUPT Interrupt, _In_opt_ PVOID Context)
 
     if (device == NULL)
         return FALSE;
+
+    if (device->IsT8142)
+        return AppleIspT8142IsrAck(device);
 
     mbox2 = device->Mapped[NTASI_ISP_RES_MBOX2];
     if (mbox2 == NULL)
@@ -689,10 +704,15 @@ static VOID AppleIspReleaseSurfaces(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     ULONG i;
 
-    for (i = 0; i < NTASI_ISP_FRAME_BUFFERS; i++)
-        AppleIspSurfaceDestroy(Device, &Device->Frame[i]);
+    AppleIspStreamRelease(Device);
 
-    AppleIspSurfaceDestroy(Device, &Device->MetaSurface);
+    /* The run-time SHAREDMALLOC surfaces.  Freed here and only here: the
+     * firmware keeps using them for the whole boot and this is the one point
+     * at which the coprocessor is known to be stopped. */
+    for (i = 0; i < Device->SharedSurfaceCount; i++)
+        AppleIspSurfaceDestroy(Device, &Device->SharedSurface[i]);
+    Device->SharedSurfaceCount = 0;
+
     AppleIspSurfaceDestroy(Device, &Device->ExtraSurface);
     AppleIspSurfaceDestroy(Device, &Device->DataSurface);
     AppleIspSurfaceDestroy(Device, &Device->IpcSurface);
@@ -727,6 +747,9 @@ static NTSTATUS AppleIspDeviceAdd(_In_ PKSDEVICE Device)
     device->Telemetry.ConfigIndexPinned = 1u;
     device->Telemetry.PublishedModeCount =
         NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT;
+    /* 0/255/0 until the first frame, so "no frame yet" and "a frame that was
+     * uniformly black" are distinguishable: the second has LumaMin == 0. */
+    device->Telemetry.LumaMin = 255;
 
     KeInitializeMutex(&device->CommandLock, 0);
     KeInitializeSpinLock(&device->StateLock);
@@ -747,10 +770,17 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     UNREFERENCED_PARAMETER(Irp);
     UNREFERENCED_PARAMETER(Untranslated);
 
-    if (device == NULL || Translated == NULL)
+    if (device == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    status = AppleIspMapResources(device, Translated);
+    if (AppleIspT8142Detect(Translated)) {
+        device->IsT8142 = TRUE;
+        status = AppleIspT8142MapResources(device, Translated);
+    } else {
+        if (Translated == NULL)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        status = AppleIspMapResources(device, Translated);
+    }
     if (!NT_SUCCESS(status)) {
         AppleIspRecordFailure(device, status);
         return status;
@@ -788,7 +818,19 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         }
     }
 
-    status = AppleIspBring(device);
+    /*
+     * Before AppleIspBring, not after.  The firmware issues SHAREDMALLOC
+     * requests during the boot handshake, and although AppleIspCommandSend
+     * drains them inline while it polls, an unsolicited request that arrives
+     * between two commands has nothing else to answer it.
+     */
+    status = AppleIspServiceStart(device);
+    if (!NT_SUCCESS(status)) {
+        AppleIspRecordFailure(device, status);
+        return STATUS_SUCCESS;
+    }
+
+    status = device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         /*
          * Stay loaded.  A driver that unloads on failure takes its telemetry
@@ -802,6 +844,104 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     return STATUS_SUCCESS;
 }
 
+/*
+ * Take the coprocessor and everything it can reach back to nothing.
+ *
+ * Split out of AppleIspDeviceStop because a power transition has to do exactly
+ * this and then start again: the ISP loses its firmware state across D3, so
+ * "resume" is a full teardown and a full bring-up rather than a restore.  That
+ * is not a shortcut -- AppleIspBring re-adopts the DART and re-checks that the
+ * firmware carveout is still intact, which is the measurement the whole driver
+ * is built around and is exactly as worth taking on resume as on boot.
+ *
+ * The mapped register windows and the interrupt connection are NOT touched:
+ * they survive D3 and re-acquiring them is PnP's job, not power's.
+ */
+static VOID AppleIspTeardownRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    PAGED_CODE();
+
+    /*
+     * Order: the pin's timer and thread, then the firmware, then the memory.
+     * Reversing any pair leaves a DMA engine writing into pages that are being
+     * unmapped, or a thread reading a ring whose surface is gone.
+     */
+    AppleIspServiceStop(Device);
+    if (Device->IsT8142) {
+        AppleIspT8142StreamHalt(Device);
+        AppleIspT8142Teardown(Device);
+    } else {
+        AppleIspShutdownFirmware(Device);
+        AppleIspReleaseSurfaces(Device);
+        AppleIspDartRelease(Device);
+        AppleIspPowerDown(Device);
+    }
+
+    Device->Streaming = FALSE;
+    Device->CapturePin = NULL;
+}
+
+/*
+ * The ISP has no register state worth saving across D3 and no way to be told
+ * what it had; the firmware is reloaded by the same three-stage handshake that
+ * ran at boot.  So leaving D0 is a teardown and returning to it is a bring-up,
+ * and a pin that was streaming stops -- AVStream takes its pins down before
+ * the device leaves D0, so by the time this runs there is nothing to preserve.
+ */
+static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
+                                   _In_ DEVICE_POWER_STATE To,
+                                   _In_ DEVICE_POWER_STATE From)
+{
+    PNTASI_ISP_DEVICE device = (PNTASI_ISP_DEVICE)Device->Context;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (device == NULL)
+        return;
+
+    if (To != PowerDeviceD0) {
+        AppleIspTeardownRuntime(device);
+        return;
+    }
+
+    if (From == PowerDeviceD0)
+        return;
+
+    /*
+     * Start the phase record over.  Phase only ever advances and
+     * FailureStatus keeps the first failure, both so that a boot's telemetry
+     * says the last thing that worked and why the next thing did not -- and
+     * both of which would otherwise carry the previous power cycle's answer
+     * into this one, so a resume that died at phase 3 would still report the
+     * phase 14 the machine reached before it slept.
+     *
+     * The frame-loop counters are deliberately NOT reset: they count what this
+     * driver has done since it loaded, and a resume is not a new driver.
+     */
+    device->Telemetry.Phase = (ULONG)NtasiIspPhaseUnstarted;
+    device->Telemetry.FailureStatus = STATUS_SUCCESS;
+    device->Telemetry.FailedBootStep = 0;
+
+    /*
+     * Returning to D0.  Nothing here can refuse the transition -- the dispatch
+     * returns void, which is AVStream saying the device is coming back whether
+     * the driver likes it or not -- so a failed bring-up is recorded and the
+     * pin refuses to run instead, exactly as a failed boot does.
+     */
+    status = AppleIspServiceStart(device);
+    if (!NT_SUCCESS(status)) {
+        AppleIspRecordFailure(device, status);
+        return;
+    }
+
+    status = device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device);
+    if (!NT_SUCCESS(status)) {
+        NTASI_ISP_ERR("resume bring-up stopped at phase %lu with 0x%08lx",
+                      device->Telemetry.Phase, status);
+    }
+}
+
 static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
 {
     PNTASI_ISP_DEVICE device = (PNTASI_ISP_DEVICE)Device->Context;
@@ -812,7 +952,7 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
     if (device == NULL)
         return;
 
-    AppleIspShutdownFirmware(device);
+    AppleIspTeardownRuntime(device);
 
     if (device->InterruptConnected) {
         RtlZeroMemory(&disconnect, sizeof(disconnect));
@@ -824,11 +964,10 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
     }
 
     KeFlushQueuedDpcs();
-
-    AppleIspReleaseSurfaces(device);
-    AppleIspDartRelease(device);
-    AppleIspPowerDown(device);
-    AppleIspUnmapResources(device);
+    if (device->IsT8142)
+        AppleIspT8142UnmapResources(device);
+    else
+        AppleIspUnmapResources(device);
 }
 
 static VOID AppleIspDeviceRemove(_In_ PKSDEVICE Device, _In_ PIRP Irp)
@@ -855,8 +994,8 @@ static const KSDEVICE_DISPATCH g_DeviceDispatch = {
     AppleIspDeviceRemove, /* Remove       */
     NULL,                 /* QueryCapabilities */
     NULL,                 /* SurpriseRemoval   */
-    NULL,                 /* QueryPower        */
-    NULL,                 /* SetPower          */
+    NULL,                    /* QueryPower  */
+    AppleIspDeviceSetPower,  /* SetPower    */
     NULL,                 /* QueryInterface    */
 };
 
@@ -885,9 +1024,40 @@ static NTSTATUS AppleIspGetTelemetry(_In_ PIRP Irp, _In_ PKSPROPERTY Property,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AppleIspGetFwLog(_In_ PIRP Irp, _In_ PKSPROPERTY Property,
+                                 _Out_ PVOID Data)
+{
+    PKSFILTER filter = KsGetFilterFromIrp(Irp);
+    PKSDEVICE ksDevice;
+    PNTASI_ISP_DEVICE device;
+    ULONG outLen;
+    ULONG copyLen;
+
+    UNREFERENCED_PARAMETER(Property);
+
+    if (filter == NULL)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    ksDevice = KsFilterGetDevice(filter);
+    if (ksDevice == NULL || ksDevice->Context == NULL)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    device = (PNTASI_ISP_DEVICE)ksDevice->Context;
+    outLen = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
+    copyLen = device->T8142.FwLogLen;
+    if (copyLen > outLen)
+        copyLen = outLen;
+    if (copyLen > 0u)
+        RtlCopyMemory(Data, device->T8142.FwLog, copyLen);
+    Irp->IoStatus.Information = copyLen;
+    return STATUS_SUCCESS;
+}
+
 static const KSPROPERTY_ITEM g_TelemetryProperties[] = {
     DEFINE_KSPROPERTY_ITEM(NTASI_ISP_PROPERTY_TELEMETRY, AppleIspGetTelemetry,
                            sizeof(KSPROPERTY), sizeof(NTASI_ISP_TELEMETRY), NULL,
+                           NULL, 0, NULL, NULL, 0),
+    DEFINE_KSPROPERTY_ITEM(NTASI_ISP_PROPERTY_FWLOG, AppleIspGetFwLog,
+                           sizeof(KSPROPERTY), 0, NULL,
                            NULL, 0, NULL, NULL, 0),
 };
 
@@ -905,12 +1075,144 @@ DEFINE_KSAUTOMATION_TABLE(g_FilterAutomation) {
 
 /* ------------------------------------------------------------- pin dispatch */
 
+/*
+ * Take the channel down and get the buffers back.
+ *
+ * CH_STOP alone is not enough: the firmware is still holding every surface it
+ * was given, and freeing contiguous pages out from under a running DMA engine
+ * is the one mistake in this file that would not show up as a camera bug.
+ * CISP_CMD_CH_BUFFER_RETURN is the command that makes it hand them back, and
+ * the drain loop after it is how the host finds out that it did.
+ */
+static VOID AppleIspStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    if (Device->IsT8142) {
+        AppleIspT8142StreamHalt(Device);
+        return;
+    }
+
+    PUCHAR block = Device->CommandBlock;
+    size_t space = (size_t)Device->Layout.cmd_space;
+    size_t length;
+    ULONG waited;
+
+    AppleIspPollStop(Device);
+
+    if (!Device->Streaming)
+        return;
+
+    Device->Streaming = FALSE;
+
+    length = ntasi_isp_cmd_ch_stop(block, space, 0u);
+    if (length != 0u)
+        (VOID)AppleIspCommandSend(Device, (ULONG)length, 0u);
+
+    length = ntasi_isp_cmd_ch_buffer_return(block, space, 0u);
+    if (length != 0u)
+        (VOID)AppleIspCommandSend(Device, (ULONG)length, 0u);
+
+    /*
+     * Bounded, and its expiry is not fatal.  If the firmware still claims a
+     * buffer after this the surfaces are freed anyway -- the alternative is a
+     * pin that never closes -- but the count is logged, because a non-zero one
+     * is the signature of a firmware that did not honour BUFFER_RETURN and the
+     * next thing to look at after an unexplained fault.
+     */
+    for (waited = 0; waited < NTASI_ISP_STREAM_DRAIN_MS; waited++) {
+        ULONG outstanding = 0;
+        KIRQL irql;
+        ULONG i;
+
+        AppleIspServiceChannels(Device);
+
+        KeAcquireSpinLock(&Device->StateLock, &irql);
+        for (i = 0; i < NTASI_ISP_FRAME_BUFFERS; i++)
+            outstanding += Device->FrameSlot[i].submitted ? 1u : 0u;
+        for (i = 0; i < NTASI_ISP_META_BUFFERS; i++)
+            outstanding += Device->MetaSlot[i].submitted ? 1u : 0u;
+        KeReleaseSpinLock(&Device->StateLock, irql);
+
+        if (outstanding == 0u)
+            return;
+
+        AppleIspDelayMs(1);
+    }
+
+    NTASI_ISP_ERR("firmware still holds buffers %u ms after CH_BUFFER_RETURN",
+                  NTASI_ISP_STREAM_DRAIN_MS);
+}
+
+/*
+ * ACQUIRE -> PAUSE: everything that has to happen before the first frame can
+ * exist.  Split out of the state machine because the failure of any step here
+ * must leave the surfaces released rather than half-allocated.
+ */
+static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
+                                   _In_ const KSDATAFORMAT *Format)
+{
+    struct ntasi_isp_frame_geometry geometry;
+    ULONG modeIndex = 0;
+    NTSTATUS status;
+
+    if (!AppleIspModeFromFormat(Format, &modeIndex)) {
+        NTASI_ISP_ERR("negotiated format is not one of the five published "
+                      "landscape modes");
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!ntasi_isp_mode_geometry(modeIndex, &geometry))
+        return STATUS_INVALID_PARAMETER;
+
+    if (Device->IsT8142) {
+        status = AppleIspT8142ConfigureCapture(Device, modeIndex);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = AppleIspT8142StreamAllocate(Device, &geometry);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        /* H17 with capture metadata: pre-start batch sends META pool only. */
+        status = AppleIspT8142StreamSubmit(Device, TRUE);
+        if (!NT_SUCCESS(status)) {
+            AppleIspT8142StreamRelease(Device);
+            return status;
+        }
+
+        AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+        return STATUS_SUCCESS;
+    }
+
+    status = AppleIspConfigureCapture(Device, modeIndex);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleIspStreamAllocate(Device, &geometry);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /*
+     * The first submission happens here, before CH_START, because that is the
+     * order the firmware expects: a channel started with an empty pool renders
+     * nowhere and reports nothing.  It is also why "could not allocate 16 MiB
+     * of contiguous memory" is a distinct phase from "the firmware refused to
+     * start".
+     */
+    status = AppleIspStreamSubmit(Device);
+    if (!NT_SUCCESS(status)) {
+        AppleIspStreamRelease(Device);
+        return status;
+    }
+
+    AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
                                           _In_ KSSTATE FromState)
 {
     PKSDEVICE ksDevice = KsPinGetDevice(Pin);
     PNTASI_ISP_DEVICE device;
-    ULONG modeIndex = 0;
     NTSTATUS status;
 
     if (ksDevice == NULL || ksDevice->Context == NULL)
@@ -920,6 +1222,20 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
 
     if (ToState == FromState)
         return STATUS_SUCCESS;
+
+    /*
+     * AVStream does not serialise this callback against the Process handler --
+     * that is what KsPinAcquireProcessingMutex is for.  Without it, tearing
+     * the pool down on the STOP transition can run concurrently with a frame
+     * copy out of the surface being freed.  Taken around the whole transition
+     * rather than around the release alone, so the pool cannot be rebuilt
+     * underneath a Process call either.
+     *
+     * Lock order is processing mutex, then CommandLock.  The service thread
+     * takes CommandLock and then only ever pokes the pin asynchronously, so
+     * there is no path that takes them the other way round.
+     */
+    KsPinAcquireProcessingMutex(Pin);
 
     /*
      * Refuse anything above ACQUIRE unless the whole bring-up succeeded, and
@@ -933,27 +1249,37 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
                       device->Telemetry.Phase,
                       (ULONG)NtasiIspPhaseSensorIdentified,
                       device->Telemetry.FailureStatus);
-        return STATUS_DEVICE_NOT_READY;
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
     }
+
+    status = STATUS_SUCCESS;
 
     switch (ToState) {
     case KSSTATE_PAUSE:
+        /*
+         * PAUSE is reached from both directions and they are not the same
+         * operation.  Coming down from RUN it means "stop producing but keep
+         * the pool"; coming up from ACQUIRE it means "build the pool".  An
+         * earlier revision handled only the second and left the firmware
+         * streaming into buffers nobody was reading.
+         */
+        if (FromState == KSSTATE_RUN) {
+            AppleIspStreamHalt(device);
+            break;
+        }
         if (FromState != KSSTATE_ACQUIRE)
-            return STATUS_SUCCESS;
-
-        if (!AppleIspModeFromFormat(Pin->ConnectionFormat, &modeIndex)) {
-            NTASI_ISP_ERR("negotiated format is not one of the five published "
-                          "landscape modes");
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        status = AppleIspConfigureCapture(device, modeIndex);
-        if (!NT_SUCCESS(status)) {
-            AppleIspRecordFailure(device, status);
-            return status;
-        }
+            break;
 
         device->CapturePin = Pin;
+        status = AppleIspPinPrepare(device, Pin->ConnectionFormat);
+        if (!NT_SUCCESS(status)) {
+            /* AppleIspPinPrepare's own failure paths release the stream, which
+             * clears CapturePin; clear it here too for the one failure that
+             * happens before any allocation. */
+            device->CapturePin = NULL;
+            AppleIspRecordFailure(device, status);
+        }
         break;
 
     case KSSTATE_RUN: {
@@ -961,45 +1287,96 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
         size_t length = ntasi_isp_cmd_ch_start(
             block, (size_t)device->Layout.cmd_space, 0u);
 
-        if (length == 0u)
-            return STATUS_INVALID_PARAMETER;
+        if (length == 0u) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
 
-        status = AppleIspCommandSend(device, (ULONG)length, 0u);
-        if (!NT_SUCCESS(status)) {
-            AppleIspRecordFailure(device, status);
-            return status;
+        device->StreamStartTime = KeQueryInterruptTime();
+
+        if (device->IsT8142) {
+            AppleIspT8142WdtKick(device);
+            AppleIspPollStart(device);
+            status = AppleIspT8142CommandSend(device, (ULONG)length, 0u);
+            if (!NT_SUCCESS(status)) {
+                AppleIspPollStop(device);
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+            /* Kick capture watchdog immediately and send CapMeta + Frame buffers */
+            AppleIspT8142WdtKick(device);
+            status = AppleIspT8142StreamSubmit(device, FALSE);
+            if (!NT_SUCCESS(status)) {
+                AppleIspPollStop(device);
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+        } else {
+            status = AppleIspCommandSend(device, (ULONG)length, 0u);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
         }
 
         device->Streaming = TRUE;
         AppleIspAdvancePhase(device, NtasiIspPhaseStreaming);
+
+        /*
+         * The poll is what actually drains BUF_T2H on this machine.  Armed
+         * after CH_START rather than before it so an idle pin costs nothing,
+         * and after Streaming is set so the first tick can already resubmit.
+         */
+        AppleIspPollStart(device);
+        AppleIspServiceSignal(device);
         break;
     }
 
     case KSSTATE_STOP:
     case KSSTATE_ACQUIRE:
-        if (device->Streaming) {
-            PUCHAR block = device->CommandBlock;
-            size_t length = ntasi_isp_cmd_ch_stop(
-                block, (size_t)device->Layout.cmd_space, 0u);
-
-            if (length != 0u)
-                (VOID)AppleIspCommandSend(device, (ULONG)length, 0u);
-            device->Streaming = FALSE;
-        }
-        device->CapturePin = NULL;
+        AppleIspStreamHalt(device);
+        /* Clears device->CapturePin as part of releasing the stream state,
+         * under the lock that excludes the service thread. */
+        AppleIspStreamRelease(device);
         break;
 
     default:
         break;
     }
 
+done:
+    KsPinReleaseProcessingMutex(Pin);
+    return status;
+}
+
+static NTSTATUS AppleIspPinCreate(_In_ PKSPIN Pin, _In_ PIRP Irp)
+{
+    struct ntasi_isp_frame_geometry geometry;
+    ULONG modeIndex = 0;
+
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (Pin == NULL || !AppleIspModeFromFormat(Pin->ConnectionFormat, &modeIndex) ||
+        !ntasi_isp_mode_geometry(modeIndex, &geometry))
+        return STATUS_SUCCESS;
+
+    if (NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor, NTASI_ISP_POOL_TAG)) &&
+        NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor->AllocatorFraming, NTASI_ISP_POOL_TAG))) {
+        PKSALLOCATOR_FRAMING_EX framing =
+            (PKSALLOCATOR_FRAMING_EX)Pin->Descriptor->AllocatorFraming;
+        framing->FramingItem[0].PhysicalRange.MinFrameSize = geometry.total_size;
+        framing->FramingItem[0].PhysicalRange.MaxFrameSize = geometry.total_size;
+        framing->FramingItem[0].FramingRange.Range.MinFrameSize = geometry.total_size;
+        framing->FramingItem[0].FramingRange.Range.MaxFrameSize = geometry.total_size;
+    }
+
     return STATUS_SUCCESS;
 }
 
 static const KSPIN_DISPATCH g_CapturePinDispatch = {
-    NULL,                       /* Create         */
+    AppleIspPinCreate,          /* Create         */
     NULL,                       /* Close          */
-    NULL,                       /* Process        */
+    AppleIspPinProcess,         /* Process        */
     NULL,                       /* Reset          */
     NULL,                       /* SetDataFormat  */
     AppleIspPinSetDeviceState,  /* SetDeviceState */
@@ -1009,39 +1386,93 @@ static const KSPIN_DISPATCH g_CapturePinDispatch = {
     NULL,                       /* Allocator      */
 };
 
+/* ------------------------------------------------------- allocator framing */
+
+DECLARE_SIMPLE_FRAMING_EX(
+    g_CapturePinAllocatorFraming,
+    STATIC_KSMEMORY_TYPE_KERNEL_PAGED,
+    KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY |
+        KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY,
+    NTASI_ISP_FRAME_BUFFERS,
+    FILE_64_BYTE_ALIGNMENT - 1,
+    0,
+    1920u * 1440u * 3u / 2u);
+
 /*
  * ==========================================================================
- * NO Process HANDLER: THIS PIN DOES NOT DELIVER FRAMES
+ * THE FRAME LOOP, AND WHAT IT STILL CANNOT TELL YOU
  * ==========================================================================
- * That is deliberate and it is the scope this project set for itself in
- * drivers/AppleIsp/README.md section 0: "an AVStream driver that
- * enumerates, powers the domains, runs the documented three-stage handshake,
- * and reports exactly where it stopped".
+ * Everything from CISP_CMD_CH_START through BUF_H2T submission, the BUF_T2H
+ * return, and the copy into a client buffer is implemented above and in
+ * AppleIspStream.c.  What has still never happened is any of it running on the
+ * hardware.
  *
- * Everything up to and including CISP_CMD_CH_START is implemented and is
- * exercised by taking the pin to KSSTATE_RUN.  What is NOT implemented is the
- * buffer-exchange loop: submitting frame surfaces on BUF_H2T, decoding the
- * isp_bufexc_stat the firmware writes back on BUF_T2H, and copying the result
- * into a KS stream pointer.  The encoders and decoders for all of that already
- * exist and are host-tested in AppleIspIpcCore -- what does not exist is any
- * way to check that the sequence is right, and shipping an unverifiable frame
- * loop would make "the camera does not work" mean four different things at
- * once instead of one.
+ * NTASI_ISP_PROPSETID_Telemetry is how the first boot answers that, and the
+ * four counters are deliberately separate because each gap between them names
+ * a different bug -- BuffersSubmitted with no BuffersReturned is a firmware
+ * that never finished a frame; BuffersReturned with no FramesRendered is
+ * buffers coming back flagged something other than RENDER; FramesRendered with
+ * no FramesDelivered is a Process handler that is not being called.  A
+ * non-zero ReturnsUnmatched means the low-32-bit match rule went wrong and
+ * nothing downstream of it can be believed.
  *
- * The consequence a user sees: the camera enumerates, its five formats are
- * offered, and an application that opens it gets no samples.  The consequence
- * an engineer sees: NTASI_ISP_PROPSETID_Telemetry says exactly which of the
- * fifteen phases was reached, which is the measurement this driver exists to
- * take.
- *
- * AllocatorFraming is NULL for the same reason: with no Process handler there
- * is no allocation for the minidriver to constrain, and inventing framing
- * numbers that have never been exercised would be noise.
+ * LumaMean separates the last two outcomes that look identical from user
+ * space: frames arriving full of zeroes (the firmware returned buffers it
+ * never wrote) from frames arriving with a picture in them.
  */
+static NTSTATUS AppleIspPinIntersectHandler(
+    _In_ PVOID Context,
+    _In_ PIRP Irp,
+    _In_ PKSP_PIN Pin,
+    _In_ PKSDATARANGE DataRange,
+    _In_ PKSDATARANGE MatchingDataRange,
+    _In_ ULONG DataBufferSize,
+    _Out_writes_bytes_opt_(DataBufferSize) PVOID Data,
+    _Out_ PULONG DataSize)
+{
+    const KS_DATARANGE_VIDEO2 *match = (const KS_DATARANGE_VIDEO2 *)MatchingDataRange;
+    const ULONG needed = sizeof(KS_DATAFORMAT_VIDEOINFOHEADER2);
+
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(Pin);
+
+    if (MatchingDataRange == NULL ||
+        MatchingDataRange->FormatSize < sizeof(KS_DATARANGE_VIDEO2))
+        return STATUS_NO_MATCH;
+
+    if (DataRange != NULL &&
+        DataRange->FormatSize >= sizeof(KS_DATARANGE_VIDEO2) &&
+        IsEqualGUID(&DataRange->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2)) {
+        const KS_DATARANGE_VIDEO2 *req = (const KS_DATARANGE_VIDEO2 *)DataRange;
+        LONG reqW = req->VideoInfoHeader.bmiHeader.biWidth;
+        LONG reqH = req->VideoInfoHeader.bmiHeader.biHeight;
+        if (reqH < 0) reqH = -reqH;
+        if (reqW != 0 && reqW != match->VideoInfoHeader.bmiHeader.biWidth)
+            return STATUS_NO_MATCH;
+        if (reqH != 0 && reqH != match->VideoInfoHeader.bmiHeader.biHeight)
+            return STATUS_NO_MATCH;
+    }
+
+    *DataSize = needed;
+    if (DataBufferSize == 0u)
+        return STATUS_BUFFER_OVERFLOW;
+    if (DataBufferSize < needed || Data == NULL)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    PKS_DATAFORMAT_VIDEOINFOHEADER2 out = (PKS_DATAFORMAT_VIDEOINFOHEADER2)Data;
+    RtlZeroMemory(out, needed);
+    out->DataFormat = match->DataRange;
+    out->DataFormat.FormatSize = needed;
+    out->DataFormat.SampleSize = match->VideoInfoHeader.bmiHeader.biSizeImage;
+    out->VideoInfoHeader2 = match->VideoInfoHeader;
+    return STATUS_SUCCESS;
+}
+
 static const KSPIN_DESCRIPTOR_EX g_PinDescriptors[] = {
     {
         &g_CapturePinDispatch,
-        NULL, /* AutomationTable */
+        NULL, /* AutomationTable: ks.sys serves AllocatorFraming natively */
         {
             0, NULL, /* Interfaces */
             0, NULL, /* Mediums    */
@@ -1053,11 +1484,14 @@ static const KSPIN_DESCRIPTOR_EX g_PinDescriptors[] = {
             &PINNAME_VIDEO_CAPTURE, /* Name     */
             {0},
         },
-        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY | KSPIN_FLAG_FIXED_FORMAT,
+        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY | KSPIN_FLAG_FIXED_FORMAT |
+            KSPIN_FLAG_ASYNCHRONOUS_PROCESSING |
+            KSPIN_FLAG_INITIATE_PROCESSING_ON_EVERY_ARRIVAL |
+            KSPIN_FLAG_FRAMES_NOT_REQUIRED_FOR_PROCESSING,
         1, /* InstancesPossible: one consumer of the camera at a time */
         0, /* InstancesNecessary */
-        NULL, /* AllocatorFraming -- see above */
-        NULL, /* IntersectHandler: the default handles VIDEOINFOHEADER2 */
+        &g_CapturePinAllocatorFraming,
+        AppleIspPinIntersectHandler, /* IntersectHandler */
     },
 };
 

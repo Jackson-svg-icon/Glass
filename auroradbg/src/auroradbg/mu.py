@@ -15,8 +15,50 @@ from .source_state import SourceState, git_source_state
 from .target import TargetSpec
 
 
-DEFAULT_PROFILE = "ans-gpu-wireless"
-EXPLICIT_SAFE_PROFILES = {"internal-storage"}
+DEFAULT_PROFILE = "internal-storage"
+# `internal-storage` is the profile that boots Windows off the internal NVMe
+# today. `internal-storage-usb4` is that same sealed shape plus the routed-USB4
+# PIPE opt-in for the left port (mask 0x2); its direct-USB3 mask is unchanged at
+# 0x4, so the right-port link carrying Ethernet and SSH is untouched. Both are
+# explicit rather than derived: they are selected by name, never inferred from
+# ans/wireless/xhc2 flags.
+# The *-gpu-noacpi profiles are supervised recovery profiles: they keep Mu's
+# GPU carveout/resource reservation path enabled, but compile-time suppress the
+# NTAS0023 ACPI publication so Windows cannot start AppleAgxGpu. The
+# internal-storage variant preserves the ANS/NVMe warm handoff and wireless
+# policy of the normal internal-storage profile.
+EXPLICIT_SAFE_PROFILES = {
+    # Kept available for explicit recovery/bring-up requests.  It is not the
+    # default because it does not boot this target's installed Windows system.
+    "ans-gpu-wireless",
+    "internal-storage",
+    "internal-storage-usb4",
+    "gpu-noacpi",
+    "internal-storage-gpu-noacpi",
+    # internal-storage-gpu-noacpi with wireless additionally off (no DRT0/
+    # BCM4388 publication, no wireless SID-1 rails). Same ANS warm-handoff
+    # posture; added 2026-08-14 for driver bring-up boots.
+    "internal-storage-gpu-noacpi-no-wireless",
+    # Retained alias of internal-storage. As of Mu profile ABI v7 the DCP
+    # recv-not-empty vector (935) is part of the default internal-storage
+    # shape, so both names build the same firmware. Kept so older scripts,
+    # docs and boot records keep resolving.
+    #
+    # Why 935 moved into the default: without it the display side reports
+    # completion_source=NONE, so AppleAgxWddm selects DIAGNOSTIC_CPU scanout
+    # and CPU-copies the whole surface on every present. Measured 41.6 ms per
+    # present on this panel, which caps the desktop near 15 fps. With the
+    # vector, D589 swap-complete arrives on 935 and the miniport can select
+    # DIRECT_V3, where a present is a flip.
+    "internal-storage-dcpirq",
+    # internal-storage plus AOPA (NTAS0081), the internal microphone array.
+    # AOP publication is the ONLY variable against internal-storage: same ANS
+    # DXE/ACPI/Block-I/O/live-handoff posture, same GPU, same wireless. AOPA
+    # publishes AIC 631 -- below the carrier's 1019 limit, so identity mapped,
+    # no CSRT alias -- and claims no pmgr_east window, so it takes no resource
+    # from a devnode that already boots.
+    "internal-storage-aop-mic",
+}
 COMMON_TOOL_DIRS = (
     Path("/opt/homebrew/bin"),
     Path("/opt/homebrew/sbin"),
@@ -84,8 +126,29 @@ class MuBuilder:
         return profiles
 
     def resolve_profile(
-        self, *, ans=True, wireless=True, xhc2=True, usb3_left=False
+        self, *, ans=True, wireless=True, xhc2=True, usb3_left=False,
+        usb4_left=False,
     ) -> str:
+        """Map the requested port decisions onto a sealed Mu profile.
+
+        `usb4_left` is a real input, not padding to match a caller. A USB4
+        tunnel on the left port is a different transport from direct USB3 on
+        the left port: different PIPE mux value (0x11 vs 0x08), owned by the
+        ACIO/NHI router in m1n1 rather than by Mu's deferred DWC3 switch. The
+        `*-usb3-dual` profiles exist precisely so Mu performs that direct left
+        switch, so a USB4-left run must never select one. There is no separate
+        USB4 Mu profile because Mu has no USB4 role to enable.
+
+        The mutual exclusion is the same rule `BootManager._environment`
+        enforces on the launcher environment; it is repeated here because
+        profile resolution happens first and would otherwise seal an artifact
+        for a combination the launcher will reject.
+        """
+        if usb3_left and usb4_left:
+            raise ValueError(
+                "left port cannot be both direct USB3 and a USB4 tunnel: "
+                "they are different PIPE mux values on the same PHY"
+            )
         if xhc2 and usb3_left:
             profile = SAFE_DUAL_USB3_PROFILES[(bool(ans), bool(wireless))]
         else:
@@ -102,7 +165,16 @@ class MuBuilder:
             | set(SAFE_DUAL_USB3_PROFILES.values())
             | EXPLICIT_SAFE_PROFILES
         )
-        internal_storage_ready = profile != "internal-storage" or all(
+        # Every profile that boots off the internal NVMe must be CHECKED for the
+        # full ANS chain, not merely allow-listed by name. internal-storage-aop-mic
+        # is listed here as well as in EXPLICIT_SAFE_PROFILES so that adding the
+        # microphone cannot accidentally ship a profile that reaches no OS.
+        internal_storage_profiles = {
+            "internal-storage",
+            "internal-storage-gpu-noacpi",
+            "internal-storage-aop-mic",
+        }
+        internal_storage_ready = profile not in internal_storage_profiles or all(
             table[profile].get(key)
             for key in ("gpu", "ans", "ans_acpi", "ans_dxe", "ans_block_io", "ans_preserve")
         )
@@ -134,8 +206,15 @@ class MuBuilder:
             firmware_record = manifest["firmware"]
             firmware = output / firmware_record["path"]
             digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
+            schema = manifest.get("schema")
+            target_matches = (
+                schema == "ntasi.j414s.mu-profile.v2" and self.target.name == "j414s"
+            ) or (
+                schema == "ntasi.mu-profile.v3"
+                and manifest.get("target") == self.target.name
+            )
             valid = (
-                manifest.get("schema") == "ntasi.j414s.mu-profile.v2"
+                target_matches
                 and manifest.get("artifact_status") == "READY_FOR_SUPERVISED_HARDWARE_TEST"
                 and manifest.get("hardware_touched") is False
                 and manifest.get("profile", {}).get("name") == profile
@@ -284,8 +363,12 @@ class MuBuilder:
         script = self.target.mu_build_script
         env = os.environ.copy()
         env["AURORADBG_MU_OUTPUT_ROOT"] = str(self.output_root)
+        command = [str(script)]
+        if self.target.schema == "aurora.target.v2":
+            command.append(self.target.name)
+        command.append(profile)
         process = subprocess.Popen(
-            [str(script), profile], cwd=self.config.mu, env=env,
+            command, cwd=self.config.mu, env=env,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1,
         )
         output = []

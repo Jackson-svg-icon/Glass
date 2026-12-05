@@ -473,7 +473,7 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
     }
 
     rc = apple_pmgr_gpu_change(
-        io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_ACTIVE, true, &afr_mode,
+        io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_ACTIVE, false, &afr_mode,
         trace, APPLE_PMGR_GPU_UP_STEP_AFR_ACTIVATE);
     changes[0].written = changes[0].written || afr_mode.written;
     if (rc != APPLE_PMGR_TRANSITION_OK) {
@@ -488,7 +488,7 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
         return apple_pmgr_trace_rc(trace, rc);
     }
     rc = apple_pmgr_gpu_change(
-        io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE, true, &changes[1],
+        io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE, false, &changes[1],
         trace, APPLE_PMGR_GPU_UP_STEP_GFX_ACTIVATE);
     if (trace != NULL)
         trace->gfx = changes[1].original_snapshot;
@@ -509,10 +509,74 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
     return apple_pmgr_trace_rc(trace, APPLE_PMGR_TRANSITION_OK);
 }
 
+static int apple_pmgr_gpu_enable_auto_one(
+    const struct apple_pmgr_gpu_io *io,
+    enum apple_pmgr_gpu_domain domain,
+    struct apple_pmgr_domain_change *change)
+{
+    uint32_t snapshot;
+    uint32_t value;
+
+    if (io->read(io->opaque, domain, &snapshot) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    change->domain = domain;
+    change->original_snapshot = snapshot;
+    change->original_mode = apple_pmgr_ps_target(snapshot);
+    change->written = false;
+    if ((snapshot & (APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE)) != 0u ||
+        apple_pmgr_ps_target(snapshot) != APPLE_PMGR_PS_ACTIVE ||
+        !apple_pmgr_mode_reached(snapshot, APPLE_PMGR_PS_ACTIVE))
+        return APPLE_PMGR_TRANSITION_BLOCKED;
+    if ((snapshot & APPLE_PMGR_AUTO_ENABLE) != 0u)
+        return APPLE_PMGR_TRANSITION_OK;
+
+    value = apple_pmgr_linux_auto_enable_value(
+        snapshot & ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED));
+    if (io->write(io->opaque, domain, value) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    change->written = true;
+    if (io->read(io->opaque, domain, &snapshot) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    if ((snapshot & APPLE_PMGR_AUTO_ENABLE) == 0u ||
+        apple_pmgr_ps_target(snapshot) != APPLE_PMGR_PS_ACTIVE)
+        return APPLE_PMGR_TRANSITION_BLOCKED;
+    return APPLE_PMGR_TRANSITION_OK;
+}
+
+int apple_pmgr_gpu_enable_auto(const struct apple_pmgr_gpu_io *io,
+                               struct apple_pmgr_gpu_power *power)
+{
+    struct apple_pmgr_domain_change changes[2] = {{0}, {0}};
+    int rc;
+
+    if (!apple_pmgr_gpu_io_valid(io) || power == NULL || !power->active ||
+        power->committed || power->recovery_required ||
+        power->auto_enabled)
+        return APPLE_PMGR_TRANSITION_INVALID;
+
+    /* Child before parent: once GFX can keep itself awake, AFR may also
+     * return to the hardware-managed policy used by Linux. */
+    rc = apple_pmgr_gpu_enable_auto_one(
+        io, APPLE_PMGR_GPU_GFX, &changes[0]);
+    if (rc == APPLE_PMGR_TRANSITION_OK)
+        rc = apple_pmgr_gpu_enable_auto_one(
+            io, APPLE_PMGR_GPU_AFR, &changes[1]);
+    if (rc != APPLE_PMGR_TRANSITION_OK) {
+        if (apple_pmgr_gpu_rollback(io, changes, 2) !=
+            APPLE_PMGR_TRANSITION_OK) {
+            power->recovery_required = true;
+            return APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED;
+        }
+        return rc;
+    }
+    power->auto_enabled = true;
+    return APPLE_PMGR_TRANSITION_OK;
+}
+
 int apple_pmgr_gpu_power_commit(struct apple_pmgr_gpu_power *power)
 {
     if (power == NULL || !power->active || power->committed ||
-        power->recovery_required)
+        power->recovery_required || !power->auto_enabled)
         return APPLE_PMGR_TRANSITION_INVALID;
     power->committed = true;
     return APPLE_PMGR_TRANSITION_OK;
@@ -540,6 +604,87 @@ int apple_pmgr_gpu_power_abort(const struct apple_pmgr_gpu_io *io,
         return APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED;
     }
     apple_pmgr_gpu_power_clear(power);
+    return APPLE_PMGR_TRANSITION_OK;
+}
+
+int apple_pmgr_gpu_drive_bounded(const struct apple_pmgr_gpu_io *io,
+                                 enum apple_pmgr_gpu_domain domain,
+                                 uint8_t target_mode,
+                                 uint32_t timeout_us,
+                                 uint32_t interval_us,
+                                 uint32_t *observed)
+{
+    uint32_t snapshot;
+    uint32_t elapsed;
+
+    if (observed != NULL)
+        *observed = 0u;
+    if (!apple_pmgr_gpu_io_valid(io) || interval_us == 0u ||
+        !apple_pmgr_mode_valid(target_mode))
+        return APPLE_PMGR_TRANSITION_INVALID;
+    if (io->read(io->opaque, domain, &snapshot) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (observed != NULL)
+        *observed = snapshot;
+    if (snapshot == UINT32_MAX)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (!apple_pmgr_mode_valid(apple_pmgr_ps_target(snapshot)))
+        return APPLE_PMGR_TRANSITION_BLOCKED;
+    if (apple_pmgr_mode_reached(snapshot, target_mode) &&
+        (snapshot & APPLE_PMGR_AUTO_ENABLE) == 0u)
+        return APPLE_PMGR_TRANSITION_OK;
+    if (io->write(io->opaque, domain,
+                  apple_pmgr_linux_set_mode_value(snapshot, target_mode)) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    for (elapsed = 0u; elapsed < timeout_us; elapsed += interval_us) {
+        if (io->read(io->opaque, domain, &snapshot) != 0)
+            return APPLE_PMGR_TRANSITION_IO;
+        if (observed != NULL)
+            *observed = snapshot;
+        if (apple_pmgr_mode_reached(snapshot, target_mode))
+            return APPLE_PMGR_TRANSITION_OK;
+        io->stall_us(io->opaque, interval_us);
+    }
+    return APPLE_PMGR_TRANSITION_TIMEOUT;
+}
+
+int apple_pmgr_gpu_power_adopt_active(const struct apple_pmgr_gpu_io *io,
+                                      struct apple_pmgr_gpu_power *power,
+                                      bool *adopted)
+{
+    uint32_t afr;
+    uint32_t gfx;
+
+    if (adopted != NULL)
+        *adopted = false;
+    if (!apple_pmgr_gpu_io_valid(io) || power == NULL || adopted == NULL ||
+        power->active || power->recovery_required)
+        return APPLE_PMGR_TRANSITION_INVALID;
+    if (io->read(io->opaque, APPLE_PMGR_GPU_AFR, &afr) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (io->read(io->opaque, APPLE_PMGR_GPU_GFX, &gfx) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    /* All-ones is an unmapped/unclocked aperture decoding as a plausible
+     * ACTIVE, exactly as the GPX_DEAD step guards against. Refuse it rather
+     * than "adopt" a domain that is not there. */
+    if (afr == UINT32_MAX || gfx == UINT32_MAX)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (apple_pmgr_ps_actual(afr) != APPLE_PMGR_PS_ACTIVE ||
+        apple_pmgr_ps_actual(gfx) != APPLE_PMGR_PS_ACTIVE)
+        return APPLE_PMGR_TRANSITION_OK;
+
+    /* Adopt exactly what the ordinary up-path would have recorded: both
+     * domains live and the transaction committed, so power_down() is legal
+     * and will drive GFX then AFR to PWRGATE in the tested order. The
+     * inherited values are what we found, so a later rollback restores the
+     * state this instance actually inherited rather than a fabricated one. */
+    power->inherited_afr = afr;
+    power->inherited_gfx = gfx;
+    power->afr_written = false;
+    power->gfx_written = false;
+    power->active = true;
+    power->committed = true;
+    *adopted = true;
     return APPLE_PMGR_TRANSITION_OK;
 }
 

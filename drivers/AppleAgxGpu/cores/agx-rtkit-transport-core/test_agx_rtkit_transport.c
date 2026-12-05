@@ -330,6 +330,9 @@ static void test_application_send_state(void)
               NTASI_RTKIT_RUNTIME_ERR_STATE,
           "application send rejects an unbooted RTKit transport");
     transport.rtkit.booted = true;
+    transport.rtkit.iop_power = NTASI_RTKIT_POWER_ON;
+    transport.rtkit.ap_power = NTASI_RTKIT_POWER_ON;
+    transport.rtkit.advertised_endpoints[0x20u / 32u] |= 1u << (0x20u % 32u);
     check(ntasi_agx_rtkit_transport_send(
               &transport, 0x20, UINT64_C(0x00810fa000000000)) ==
               NTASI_RTKIT_RUNTIME_OK &&
@@ -350,6 +353,16 @@ static void test_dva_allocator(void)
     uint64_t addresses[NTASI_AGX_RTKIT_BUFFER_COUNT];
     uint64_t reused = 0;
 
+    ntasi_agx_rtkit_dva_allocator_init(&allocator);
+    allocator.mappings[0].address = NTASI_AGX_RTKIT_DVA_BASE;
+    allocator.mappings[0].size =
+        (size_t)(NTASI_AGX_RTKIT_DVA_LIMIT - NTASI_AGX_RTKIT_DVA_BASE) +
+        NTASI_AGX_RTKIT_UAT_PAGE_SIZE;
+    allocator.mappings[0].active = 1;
+    check(ntasi_agx_rtkit_dva_reserve(
+              &allocator, NTASI_AGX_RTKIT_UAT_PAGE_SIZE,
+              &reused) == NTASI_AGX_RTKIT_TRANSPORT_ERR_STATE,
+          "corrupt live DVA mapping is rejected before end arithmetic");
     ntasi_agx_rtkit_dva_allocator_init(&allocator);
     check(ntasi_agx_rtkit_dva_reserve(
               &allocator, NTASI_AGX_RTKIT_UAT_PAGE_SIZE,

@@ -14,9 +14,12 @@
  * have been materialized, the submission must either be published or become
  * a failed outcome; silently dropping it would leave WAIT_FOR_SUBMIT waiters
  * blocked forever.  Completion is driven by the firmware event-slot stamp
- * and retires every reached submission in ticket order.  Queue failure turns
- * all armed/published work into explicit failed outcomes and invalidates the
- * slot ownership before a slot can be reused.
+ * and retires every reached submission in ticket order. Fault/Timeout queue
+ * failure turns all armed/published work into explicit failed outcomes and
+ * invalidates the slot ownership before a slot can be reused. ChannelError is
+ * narrower, matching Asahi's WorkQueue::mark_error(): it completes progress
+ * observed before the error, fails work only through the reported event value,
+ * and leaves later work and the logical queue reusable after RecoverChannel.
  *
  * The shape mirrors Linux Asahi's WorkQueue Job/JobSubmission split and
  * EventManager ownership rules (drivers/gpu/drm/asahi/{workqueue,event}.rs):
@@ -140,6 +143,17 @@ struct ntasi_agx_queue_slot_state {
     uint32_t queue_generation;
     uint8_t pipe;
     uint32_t last_stamp;
+    /* Aging for Asahi-shaped allocation: freed_seq is the release counter
+     * value at the moment the slot was last freed (0 = never freed). The
+     * allocator prefers the COLDEST free slot -- the firmware may still be
+     * retiring a just-freed slot's event state, and immediately re-arming it
+     * for a different pipe flips the slot->workqueue binding mid-retirement
+     * (measured: the present copy reusing the vertex's warm slot 0 times out
+     * inside a second). Asahi's slotalloc gives the same owner its old slot
+     * back (token) and hands new owners an aged one. */
+    uint64_t freed_seq;
+    uint32_t owner_queue_id; /* identity retained across release for token reuse */
+    uint8_t owner_pipe;
 };
 
 struct ntasi_agx_queue_record {
@@ -164,6 +178,7 @@ struct ntasi_agx_queue_record {
 struct ntasi_agx_queue_store {
     struct ntasi_agx_queue_state queues[NTASI_AGX_QUEUE_MAX_LOGICAL];
     struct ntasi_agx_queue_slot_state slots[NTASI_AGX_QUEUE_EVENT_SLOTS];
+    uint64_t release_counter;
     struct ntasi_agx_queue_record records[NTASI_AGX_QUEUE_MAX_SUBMISSIONS];
     uint64_t next_token;
 };
@@ -179,6 +194,34 @@ int ntasi_agx_queue_can_destroy(
 int ntasi_agx_queue_destroy(struct ntasi_agx_queue_store *store, uint32_t queue_id);
 int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             uint32_t *out_generation);
+
+/* Report exactly what ntasi_agx_queue_can_destroy() would refuse on.  A queue
+ * that cannot be destroyed pins its VM, its device and its process, and
+ * dxgkrnl retries none of those teardown DDIs -- so naming the blocker is the
+ * difference between a diagnosable leak and a permanent one. */
+int ntasi_agx_queue_destroy_blockers(
+    const struct ntasi_agx_queue_store *store, uint32_t queue_id,
+    uint32_t *out_live_records, uint32_t *out_prepared_record,
+    uint32_t *out_pending_commands, uint32_t *out_pending_events);
+
+/* Re-open a queue after a whole-GPU firmware halt/resume.  Unlike
+ * ntasi_agx_queue_recover(), this preserves the persistent QueueInfo identity,
+ * generation, ring wptrs, and event-stamp baselines.  The caller must first
+ * fail and consume every old outcome while firmware is proved halted.  This
+ * is the retained-firmware counterpart to recreating a queue after a channel
+ * error: the next RunWorkQueue is marked new, but it continues at the exact
+ * ring position following the discarded work. */
+int ntasi_agx_queue_resume_after_halt(
+    struct ntasi_agx_queue_store *store, uint32_t queue_id);
+
+/* Apply Asahi's WorkQueue::mark_error() semantics to one event slot. The
+ * observed stamp is completed successfully first; work on that pipe through
+ * event_value is then failed, while later submissions and the queue itself
+ * remain live for DeviceControlMsg::RecoverChannel. */
+int ntasi_agx_queue_channel_error(
+    struct ntasi_agx_queue_store *store, uint8_t event_slot,
+    uint32_t observed_stamp, uint32_t event_value,
+    enum ntasi_agx_queue_fault fault);
 
 /* Exactly one prepared/armed transaction is permitted per logical queue.
  * command_count and event_count are indexed vertex/fragment/compute. Ring

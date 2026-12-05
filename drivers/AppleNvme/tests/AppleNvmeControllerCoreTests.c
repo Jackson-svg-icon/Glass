@@ -40,6 +40,7 @@ struct fixture {
     uint32_t admin_cq_doorbells;
     uint32_t io_cq_doorbells;
     uint32_t interrupt_count;
+    bool forbid_legacy_controls;
     uint16_t completion_code;
     uint16_t completion_tag;
     uint32_t tcb_status;
@@ -74,6 +75,10 @@ static uint32_t fake_read32(void *opaque, uint32_t offset)
 
     check((offset & 3u) == 0 && offset < FAKE_MMIO_SIZE,
           "aligned in-range MMIO read");
+    check(!fixture->forbid_legacy_controls ||
+              (offset != NTASI_ANS_REG_LINEAR_SQ_CTRL &&
+               offset != NTASI_ANS_REG_UNKNOWN_CTRL),
+          "secure-BAR start never reads a deleted ANS2 control");
     if ((offset == NTASI_ANS_REG_CAP ||
          offset == NTASI_ANS_REG_CAP + 4u) &&
         fixture->enable_trace_count < ENABLE_TRACE_CAPACITY) {
@@ -117,6 +122,10 @@ static void fake_write32(void *opaque, uint32_t offset, uint32_t value)
 
     check((offset & 3u) == 0 && offset < FAKE_MMIO_SIZE,
           "aligned in-range MMIO write");
+    check(!fixture->forbid_legacy_controls ||
+              (offset != NTASI_ANS_REG_LINEAR_SQ_CTRL &&
+               offset != NTASI_ANS_REG_UNKNOWN_CTRL),
+          "secure-BAR start never writes a deleted ANS2 control");
     fixture->mmio[offset / sizeof(uint32_t)] = value;
 
     if (offset == NTASI_ANS_REG_CC) {
@@ -775,12 +784,142 @@ static void test_clean_stop(void)
           "CSTS.RDY clear at handoff");
 }
 
+static void test_secure_bar_io_queue_registration(void)
+{
+    struct fixture *fixture = &g_fixture;
+    int status;
+
+    fixture_reset(fixture);
+    fixture->forbid_legacy_controls = true;
+    status = ntasi_ans_controller_start_variant(
+        &fixture->controller, &g_ops, &ntasi_ans_hw_secure_bar, fixture,
+        NTASI_ANS_QUEUE_SLOTS, 16, &fixture->admin, &fixture->io);
+    check(status == NTASI_ANS_CONTROLLER_OK,
+          "secure-BAR controller start succeeds");
+    check(fixture->mmio[NTASI_ANS_REG_SECURE_IOQA / 4u] ==
+              ntasi_ans_aqa(NTASI_ANS_QUEUE_SLOTS),
+          "secure IOQA contains queue geometry");
+    check(read_mmio64(fixture, NTASI_ANS_REG_SECURE_IOCQ_ADDR) ==
+              fixture->io.completions_dma,
+          "secure IOCQ address is programmed low/high");
+    check(read_mmio64(fixture, NTASI_ANS_REG_SECURE_IOSQ_ADDR) ==
+              fixture->io.commands_dma,
+          "secure IOSQ address is programmed low/high");
+    check(fixture->mmio[NTASI_ANS_REG_NVMMU_NUM / 4u] == UINT32_C(0x3f),
+          "NVMMU slot count remains in the ANS aperture");
+
+    fixture_reset(fixture);
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "legacy ANS2 controller start still succeeds");
+    check((fixture->mmio[NTASI_ANS_REG_LINEAR_SQ_CTRL / 4u] &
+           NTASI_ANS_LINEAR_SQ_EN) != 0,
+          "legacy ANS2 still enables linear SQ");
+    check(fixture->mmio[NTASI_ANS_REG_MAX_PEND_CMDS / 4u] ==
+              UINT32_C(0x00400040),
+          "legacy ANS2 still programs MAX_PEND_CMDS");
+}
+
+static void test_async_multi_tag_batch_drain(void)
+{
+    struct fixture *fixture = &g_fixture;
+    struct ntasi_ans_sqe cmd;
+    struct ntasi_ans_io_completion out[NTASI_ANS_QUEUE_SLOTS];
+    uint32_t cq_tail = 0;
+    bool cq_phase = true;
+    uint32_t drained;
+
+    fixture_reset(fixture);
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "start for async multi-tag test");
+    /* Disable auto-CQE on doorbell so we can simulate out-of-order batch completions. */
+    fixture->complete_commands = false;
+
+    /* Submit 4 commands on distinct tags (5, 0, 63, 12) without blocking. */
+    const uint8_t tags[4] = {5, 0, 63, 12};
+    for (size_t i = 0; i < 4; ++i) {
+        ntasi_ans_cmd_rw(&cmd, NTASI_ANS_CMD_READ, 1, 100 + i, 7,
+                         0x200000 + i * 0x1000, 0);
+        check(ntasi_ans_controller_submit_io_async(
+                  &fixture->controller, tags[i], &cmd,
+                  NTASI_ANS_DMA_FROM_DEVICE) == NTASI_ANS_CONTROLLER_OK,
+              "async submit accepts distinct tag");
+        check(fixture->io_commands[tags[i]].tag == tags[i],
+              "async submit writes SQE into linear tag slot");
+        check(fixture->io_tcbs[tags[i]].opcode == NTASI_ANS_CMD_READ,
+              "async submit fills matching NVMMU TCB slot");
+    }
+
+    /* Reject out-of-range tag. */
+    check(ntasi_ans_controller_submit_io_async(
+              &fixture->controller, 64, &cmd, NTASI_ANS_DMA_FROM_DEVICE) ==
+              NTASI_ANS_CONTROLLER_ERR_ARGUMENT,
+          "async submit rejects tag >= slots");
+
+    check(ntasi_ans_controller_queues_idle(&fixture->controller),
+          "queues report idle before CQEs arrive");
+
+    /* Publish 4 completions out-of-order (63, 12, 5, 0) in one batch. */
+    const uint8_t order[4] = {63, 12, 5, 0};
+    for (size_t i = 0; i < 4; ++i) {
+        fixture->io_completions[cq_tail].result = 0x1000 + order[i];
+        fixture->io_completions[cq_tail].tag = order[i];
+        fixture->io_completions[cq_tail].status =
+            (uint16_t)((i == 2 ? (0x04u << 1) : 0u) | (cq_phase ? 1u : 0u));
+        cq_tail = (cq_tail + 1u) % NTASI_ANS_QUEUE_SLOTS;
+    }
+
+    check(!ntasi_ans_controller_queues_idle(&fixture->controller),
+          "queues report non-idle when CQEs are ready");
+
+    drained = ntasi_ans_controller_drain_io_completions(
+        &fixture->controller, out, NTASI_ANS_QUEUE_SLOTS);
+    check(drained == 4, "batch drain consumes all 4 ready CQEs");
+    for (size_t i = 0; i < 4; ++i) {
+        check(out[i].tag == order[i], "drained CQE preserves tag order");
+        check(out[i].result == 0x1000 + order[i], "drained CQE preserves result");
+        if (i == 2)
+            check(ntasi_ans_cqe_code(out[i].status) == 0x04u,
+                  "drained CQE preserves non-zero status code");
+        else
+            check(ntasi_ans_cqe_code(out[i].status) == 0u,
+                  "drained CQE preserves zero status code");
+    }
+    check(fixture->mmio[ntasi_ans_cq_db_off(false) / 4u] == 4u,
+          "batch drain advances IOCQ head doorbell to 4");
+    check(ntasi_ans_controller_queues_idle(&fixture->controller),
+          "queues return to idle after batch drain");
+
+    /* Verify phase wraparound across 2 full queue depths (128 completions). */
+    for (uint32_t round = 0; round < 128; ++round) {
+        uint8_t tag = (uint8_t)(round % NTASI_ANS_QUEUE_SLOTS);
+        ntasi_ans_cmd_rw(&cmd, NTASI_ANS_CMD_WRITE, 1, round, 0, 0x300000, 0);
+        check(ntasi_ans_controller_submit_io_async(
+                  &fixture->controller, tag, &cmd, NTASI_ANS_DMA_TO_DEVICE) ==
+                  NTASI_ANS_CONTROLLER_OK,
+              "wraparound submit succeeds");
+        fixture->io_completions[cq_tail].result = round;
+        fixture->io_completions[cq_tail].tag = tag;
+        fixture->io_completions[cq_tail].status = cq_phase ? 1u : 0u;
+        cq_tail++;
+        if (cq_tail == NTASI_ANS_QUEUE_SLOTS) {
+            cq_tail = 0;
+            cq_phase = !cq_phase;
+        }
+        drained = ntasi_ans_controller_drain_io_completions(
+            &fixture->controller, out, 8);
+        check(drained == 1 && out[0].tag == tag && out[0].result == round,
+              "wraparound drain matches tag and flips phase cleanly");
+    }
+}
+
 int main(void)
 {
     test_start_sequence();
     test_passive_start_defers_interrupt_synchronization();
     test_t8015_conventional_queues();
+    test_secure_bar_io_queue_registration();
     test_read_command();
+    test_async_multi_tag_batch_drain();
     test_completion_acquire_ordering();
     test_interrupt_delayed_claim();
     test_interrupt_handoff_exactly_once();

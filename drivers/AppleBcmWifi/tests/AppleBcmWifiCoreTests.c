@@ -352,6 +352,234 @@ TestFlowRingIdStart(void)
           "the flow ring's id equals its H2D write-index slot");
 }
 
+/*
+ * ==========================================================================
+ * THE SINGLE-DRAINER ARBITRATION (0.32.0.0).
+ * ==========================================================================
+ *
+ * The property under test is the one the InterruptSeen gate got wrong: the
+ * decision to drain must not depend on whether MSI has ever delivered. It is
+ * an exhaustive truth table over three booleans, so it is checked
+ * exhaustively rather than sampled -- eight cases, all of them.
+ */
+static void
+TestPollDrainArbitration(void)
+{
+    int ringsLive;
+    int mayPost;
+    int token;
+
+    for (ringsLive = 0; ringsLive <= 1; ringsLive++) {
+        for (mayPost = 0; mayPost <= 1; mayPost++) {
+            for (token = 0; token <= 1; token++) {
+                int expected = (ringsLive && mayPost && token) ? 1 : 0;
+
+                CHECK(AppleBcmWifiPollShouldDrain(ringsLive, mayPost, token) ==
+                          expected,
+                      "drain arbitration is exactly ringsLive AND mayPost AND "
+                      "token");
+            }
+        }
+    }
+
+    /*
+     * The three regressions this function exists to prevent, stated as
+     * assertions rather than left to the truth table above to imply.
+     */
+    /* 1. A drainer that did NOT get the token must never proceed, however
+     *    healthy everything else looks. That is the whole mutual-exclusion
+     *    guarantee AppleBcmWifiDrainRing() depends on. */
+    CHECK(AppleBcmWifiPollShouldDrain(1, 1, 0) == 0,
+          "losing the busy token refuses the sweep even when rings are live");
+    /* 2. Holding the token is NOT sufficient: draining rings that do not
+     *    exist would read TCM indices that were never programmed. */
+    CHECK(AppleBcmWifiPollShouldDrain(0, 1, 1) == 0,
+          "the token alone does not authorise a sweep of rings that are not "
+          "live");
+    /* 3. The one that matters on this machine. There is no input here that
+     *    could carry "an interrupt has been seen", so no amount of MSI
+     *    activity can silence the poll -- which is exactly what happened
+     *    before 0.32.0.0 and is the Bluetooth 0.17.0.0 failure mode. A live,
+     *    ready, uncontended ring is ALWAYS drainable. */
+    CHECK(AppleBcmWifiPollShouldDrain(1, 1, 1) == 1,
+          "a live, ready, uncontended ring is always drainable regardless of "
+          "interrupt history");
+}
+
+/*
+ * ==========================================================================
+ * THE SIZING QUIRK'S PRECONDITION GATE (0.32.0.0).
+ * ==========================================================================
+ *
+ * This gate is the only thing standing between a default-ON MMIO write and
+ * the function that wedged this machine on 2026-08-01, so every refusal path
+ * is asserted individually and in the order the implementation checks them --
+ * an ordering bug that let a later check mask an earlier one would otherwise
+ * be invisible.
+ */
+static void
+TestSizingQuirkPrecondition(void)
+{
+    const uint32_t required = 0x2128u; /* 0x2000 + 0x124 + 4 */
+    const uint32_t goodCmd = 0x00100406u; /* MEASURED at plan time, gen 514 */
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required, goodCmd,
+                                              1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_OK,
+          "the measured J414s state (BAR0 0x10000, config 0x04 = 0x00100406, "
+          "aperture answering) passes the gate");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(0, 0x10000u, required, goodCmd,
+                                              1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED,
+          "an unmapped BAR0 refuses before anything else is considered");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, required - 1u, required,
+                                              goodCmd, 1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_TOO_SHORT,
+          "a BAR0 one byte too short to hold the access refuses");
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, required, required, goodCmd,
+                                              1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_OK,
+          "a BAR0 exactly long enough is accepted (the bound is >=, not >)");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required,
+                                              0xffffffffu, 1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_CONFIG_ALL_ONES,
+          "an all-ones config 0x04 means the function left the bus and "
+          "refuses -- and is NOT misreported as memory-decode-off, even "
+          "though bit 1 is also set in 0xffffffff");
+
+    /* Memory Space Enable is bit 1. Bus Master (bit 2) and Interrupt Disable
+     * (bit 10) set without it must still refuse: BAR decode is off, so the
+     * endpoint claims nothing and a store has neither a completion path nor
+     * an error path. That is the exact shape of the 2026-08-01 wedge. */
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required,
+                                              0x00100404u, 1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_MEMORY_DECODE_OFF,
+          "Command without Memory Space Enable refuses even with Bus Master "
+          "set");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required, goodCmd,
+                                              0) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_APERTURE_SILENT,
+          "an aperture that answered all-ones to the unconditional read-only "
+          "pass refuses the write-back");
+
+    /* The ordering property, stated directly: with EVERY precondition broken
+     * at once the FIRST one still wins, so a record names the condition to
+     * fix rather than whichever check happens to run last. */
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(0, 0u, required, 0xffffffffu,
+                                              0) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED,
+          "with everything broken the first refusal wins");
+}
+
+static void
+TestTxFramePlan(void)
+{
+    struct apple_bcm_wifi_tx_frame_plan plan;
+    uint8_t frame[64];
+    static const uint8_t destination[6] = {0x10u, 0x11u, 0x12u,
+                                            0x13u, 0x14u, 0x15u};
+    static const uint8_t source[6] = {0x20u, 0x21u, 0x22u,
+                                      0x23u, 0x24u, 0x25u};
+    size_t index;
+
+    memset(frame, 0, sizeof(frame));
+    memcpy(frame, destination, sizeof(destination));
+    memcpy(frame + 6u, source, sizeof(source));
+    frame[12] = 0x08u;
+    frame[13] = 0x00u;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_ETHERNET &&
+              plan.payload_offset == APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE &&
+              plan.ethernet_length == sizeof(frame) &&
+              memcmp(plan.ethernet_header, frame,
+                     APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE) == 0,
+          "an Ethernet packet remains byte-for-byte Ethernet");
+
+    /* To-DS station transmit: DA is Address3 and SA is Address2. */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0x08u;
+    frame[1] = 0x01u;
+    memcpy(frame + 10u, source, sizeof(source));
+    memcpy(frame + 16u, destination, sizeof(destination));
+    frame[24] = 0xaau;
+    frame[25] = 0xaau;
+    frame[26] = 0x03u;
+    frame[30] = 0x08u;
+    frame[31] = 0x00u;
+    for (index = 32u; index < sizeof(frame); ++index)
+        frame[index] = (uint8_t)index;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI &&
+              plan.frame_control == 0x0108u &&
+              plan.payload_offset == 32u && plan.ethernet_length == 46u &&
+              memcmp(plan.ethernet_header, destination, 6u) == 0 &&
+              memcmp(plan.ethernet_header + 6u, source, 6u) == 0 &&
+              plan.ethernet_header[12] == 0x08u &&
+              plan.ethernet_header[13] == 0x00u,
+          "To-DS native Wi-Fi plans the same Ethernet frame as the golden "
+          "translator");
+
+    /* From-DS station receive shape: DA is Address1 and SA is Address3. */
+    frame[1] = 0x02u;
+    memcpy(frame + 4u, destination, sizeof(destination));
+    memcpy(frame + 16u, source, sizeof(source));
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI &&
+              memcmp(plan.ethernet_header, destination, 6u) == 0 &&
+              memcmp(plan.ethernet_header + 6u, source, 6u) == 0,
+          "From-DS address selection is preserved");
+
+    /* Four-address QoS + ordered frame uses the maximum 36-byte MAC header,
+     * proving the fixed 44-byte prefix covers every byte the planner reads. */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0x88u;
+    frame[1] = 0x83u;
+    memcpy(frame + 16u, destination, sizeof(destination));
+    memcpy(frame + 24u, source, sizeof(source));
+    frame[36] = 0xaau;
+    frame[37] = 0xaau;
+    frame[38] = 0x03u;
+    frame[42] = 0x86u;
+    frame[43] = 0xddu;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI &&
+              plan.payload_offset == APPLE_BCM_WIFI_TX_PREFIX_SIZE &&
+              plan.ethernet_length == 34u &&
+              memcmp(plan.ethernet_header, destination, 6u) == 0 &&
+              memcmp(plan.ethernet_header + 6u, source, 6u) == 0 &&
+              plan.ethernet_header[12] == 0x86u &&
+              plan.ethernet_header[13] == 0xddu,
+          "the maximum native header is planned without reading past prefix");
+
+    frame[36] = 0u;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_INVALID_NATIVE_WIFI &&
+              plan.payload_offset == APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE &&
+              plan.ethernet_length == sizeof(frame),
+          "a data-looking packet without SNAP keeps the golden Ethernet "
+          "fallback");
+
+    CHECK(AppleBcmWifiPlanTxFrame(frame,
+                                  APPLE_BCM_WIFI_TX_PREFIX_SIZE - 1u,
+                                  sizeof(frame), &plan) == 0,
+          "a truncated inspection prefix is rejected");
+    CHECK(AppleBcmWifiPlanTxFrame(frame, 13u, 13u, &plan) == 0,
+          "a frame shorter than an Ethernet header is rejected");
+    CHECK(AppleBcmWifiPlanTxFrame(NULL, 0u, sizeof(frame), &plan) == 0 &&
+              AppleBcmWifiPlanTxFrame(frame, sizeof(frame), sizeof(frame),
+                                      NULL) == 0,
+          "NULL planner inputs are rejected");
+}
+
 int
 main(void)
 {
@@ -365,6 +593,9 @@ main(void)
     TestRingInfoParse();
     TestRingLayout();
     TestFlowRingIdStart();
+    TestPollDrainArbitration();
+    TestSizingQuirkPrecondition();
+    TestTxFramePlan();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

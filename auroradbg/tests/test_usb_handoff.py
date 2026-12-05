@@ -11,10 +11,10 @@ from auroradbg.usb_handoff import (
     P_ATCPHY_READ_ORIENTATION,
     P_ATCPHY_READ_LINK_STATE,
     LINK_STATE_VALID,
-    MTP_STAGING_ALIAS,
-    XHCI_ALIASES,
     install,
 )
+from auroradbg.config import Config
+from auroradbg.target import TargetSpec
 
 
 class FakeProxy:
@@ -59,12 +59,34 @@ class UsbHandoffTests(unittest.TestCase):
         self.assertEqual(state, {})
         self.assertEqual(
             hv.maps,
-            [entry[1:] for entry in XHCI_ALIASES] + [MTP_STAGING_ALIAS],
+            [
+                entry[1:]
+                for entry in TargetSpec.load(Config.defaults()).usb_xhci_aliases
+            ] + [TargetSpec.load(Config.defaults()).mtp_staging_alias],
         )
         self.assertEqual(proxy.calls, [])
 
     def test_mtp_alias_covers_only_the_published_staging_megabyte(self):
-        self.assertEqual(MTP_STAGING_ALIAS, (0x1800000, 0x10020000000, 0x100000))
+        self.assertEqual(
+            TargetSpec.load(Config.defaults()).mtp_staging_alias,
+            (0x1800000, 0x10020000000, 0x100000),
+        )
+
+    def test_environment_ports_cannot_override_the_selected_target(self):
+        proxy = FakeProxy(0)
+        hv = FakeHv(proxy)
+
+        with self.assertRaisesRegex(RuntimeError, "disagrees with selected target"):
+            install(
+                hv,
+                environment={
+                    "AURORADBG_USB3_RIGHT": "0",
+                    "AURORADBG_USB_LEFT_PORT": "31",
+                },
+            )
+
+        self.assertEqual(proxy.calls, [])
+        self.assertEqual(hv.maps, [])
 
     def test_no_plug_fails_before_arm_or_apply(self):
         proxy = FakeProxy(LINK_STATE_VALID)
@@ -73,7 +95,15 @@ class UsbHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no plug"):
             install(hv, environment={"AURORADBG_USB3_RIGHT": "1"})
 
-        self.assertEqual([call[0] for call in proxy.calls], [P_ATCPHY_READ_LINK_STATE])
+        # Assert the PROPERTY (nothing was armed or applied), not an exact
+        # call list. The exact-sequence form broke the moment a version-skew
+        # probe was added ahead of the read -- a brittle assertion that had to
+        # be edited for a change that did not violate what it was protecting.
+        # Every request must still be the read-only link-state opcode.
+        opcodes = [call[0] for call in proxy.calls]
+        self.assertEqual(set(opcodes), {P_ATCPHY_READ_LINK_STATE})
+        self.assertNotIn(P_ATCPHY_ARM_GUEST_MODE, opcodes)
+        self.assertNotIn(P_ATCPHY_APPLY_MODE, opcodes)
 
     def test_measured_flipped_port_arms_and_applies_deferred(self):
         raw = LINK_STATE_VALID | (0xF1 << 32) | 0x21
@@ -132,7 +162,10 @@ class UsbHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "negotiated USB4"):
             install(hv, environment={"AURORADBG_USB3_RIGHT": "1"})
 
-        self.assertEqual([call[0] for call in proxy.calls], [P_ATCPHY_READ_LINK_STATE])
+        opcodes = [call[0] for call in proxy.calls]
+        self.assertEqual(set(opcodes), {P_ATCPHY_READ_LINK_STATE})
+        self.assertNotIn(P_ATCPHY_ARM_GUEST_MODE, opcodes)
+        self.assertNotIn(P_ATCPHY_APPLY_MODE, opcodes)
 
 
 if __name__ == "__main__":

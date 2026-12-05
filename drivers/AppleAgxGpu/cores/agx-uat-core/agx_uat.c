@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "agx_uat.h"
 
+_Static_assert(
+    (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT &
+     (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT - 1u)) == 0u,
+    "UAT walk-cache entry count must be a power of two");
+
 #include <stddef.h>
 
 /* uat.py:243-246:
@@ -62,6 +67,28 @@ static const uint8_t agx_uat_perm_fw_os_table[4][4] = {
     {P_NONE, P_NONE, P_NONE, P_NONE},
     {P_NONE, P_NONE, P_NONE, P_NONE},
 };
+
+int ntasi_agx_uat_user_protection(bool read, bool write,
+                                  struct ntasi_agx_uat_prot *prot_out)
+{
+    if (prot_out == NULL)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+
+    *prot_out = (struct ntasi_agx_uat_prot){
+        .os = 1,
+        .ap = 2,      /* Asahi pgtable.rs AP_GPU */
+        .uxn = 0,
+        .pxn = 0,
+        .attridx = 2, /* PROT_GPU_SHARED_* uses MEMATTR_UNCACHED */
+        .sh = 0,
+        .ng = 1,
+    };
+    if (read && write)
+        prot_out->uxn = 1; /* PROT_GPU_RW: AP_GPU, UXN=1, PXN=0 */
+    else if (write)
+        prot_out->pxn = 1; /* PROT_GPU_WO: AP_GPU, UXN=0, PXN=1 */
+    return NTASI_AGX_UAT_OK; /* RO: AP_GPU, UXN=0, PXN=0 */
+}
 
 int ntasi_agx_uat_pte_encode(const struct ntasi_agx_uat_params *p, uint64_t paddr,
                               const struct ntasi_agx_uat_prot *prot, uint64_t *pte_out)
@@ -244,6 +271,12 @@ static int agx_uat_table_empty(const struct ntasi_agx_uat_pt_ops *ops, void *ctx
     return NTASI_AGX_UAT_OK;
 }
 
+static bool agx_uat_table_owned(const struct ntasi_agx_uat_pt_ops *ops,
+                                void *ctx, uint64_t base)
+{
+    return ops->owns_page == NULL || ops->owns_page(ctx, base);
+}
+
 int ntasi_agx_uat_snapshot_path(const struct ntasi_agx_uat_params *p,
                                  const struct ntasi_agx_uat_pt_ops *ops,
                                  void *ctx, const uint64_t ttbr[2], uint64_t va,
@@ -382,6 +415,23 @@ int ntasi_agx_uat_map_page(const struct ntasi_agx_uat_params *p,
         goto rollback;
     }
     if (leaf != 0) {
+        /* Idempotent re-map.  Honeykrisp's Win32 WSI present path can re-assert
+         * an identical mapping for a page that is already mapped -- observed
+         * as the read-only "RO shadow" bind of a swapchain image BO firing
+         * twice (Mesa hk_AllocateMemory: agx_bo_bind at agx_rw_addr_to_ro).
+         * Re-mapping the same PA with the same protection is a no-op: the
+         * existing PTE is already correct and there is nothing to write or
+         * roll back.  The comparison uses the encoder's own output so
+         * "identical" is defined by the same code that wrote the PTE, not a
+         * decoder that could drift; a genuine clash (same VA, different
+         * PA/protection) still returns ERR_MAPPED.  The matching permissiveness
+         * in agxkmd_binding_map covers the objtable layer.  The Linux Asahi KMD
+         * never re-maps (its WSI exports a DMA-BUF instead of re-binding), so
+         * this is specific to the Windows port. */
+        uint64_t want;
+        rc = ntasi_agx_uat_pte_encode(p, pa, prot, &want);
+        if (rc == NTASI_AGX_UAT_OK && want == leaf)
+            return NTASI_AGX_UAT_OK;
         rc = NTASI_AGX_UAT_ERR_MAPPED;
         goto rollback;
     }
@@ -442,14 +492,14 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
     leaf_pa = l3 + (uint64_t)ntasi_agx_uat_index(p, va, 3) * 8u;
     if (ops->read64(ctx, leaf_pa, &leaf) != 0)
         return NTASI_AGX_UAT_ERR_READ;
-    if (leaf == 0)
-        return NTASI_AGX_UAT_OK;
-    if (ops->write64(ctx, leaf_pa, 0) != 0)
+    if (leaf != 0 && ops->write64(ctx, leaf_pa, 0) != 0)
         return NTASI_AGX_UAT_ERR_WRITE;
 
     rc = agx_uat_table_empty(ops, ctx, l3, 1u << NTASI_AGX_UAT_LX_INDEX_BITS, &empty);
     if (rc != NTASI_AGX_UAT_OK || !empty)
         return rc;
+    if (!agx_uat_table_owned(ops, ctx, l3))
+        return NTASI_AGX_UAT_OK;
     if (ops->write64(ctx, l2_entry_pa, 0) != 0)
         return NTASI_AGX_UAT_ERR_WRITE;
     ops->free_page(ctx, l3);
@@ -457,6 +507,8 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
     rc = agx_uat_table_empty(ops, ctx, l2, 1u << NTASI_AGX_UAT_LX_INDEX_BITS, &empty);
     if (rc != NTASI_AGX_UAT_OK || !empty)
         return rc;
+    if (!agx_uat_table_owned(ops, ctx, l2))
+        return NTASI_AGX_UAT_OK;
     if (ops->write64(ctx, l1_entry_pa, 0) != 0)
         return NTASI_AGX_UAT_ERR_WRITE;
     ops->free_page(ctx, l2);
@@ -466,58 +518,172 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
     return NTASI_AGX_UAT_OK;
 }
 
-int ntasi_agx_uat_walk(const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn rd, void *ctx,
-                       uint64_t ttbat_base, uint32_t vm_ctx, uint64_t va, uint64_t *pa_out,
-                       uint64_t *leaf_pte_out)
+/* Resolve the L3 table base for `va`: TTBAT -> L1 -> L2. This is the part that
+ * is identical for every page inside one L3 window, and therefore the part the
+ * walk cache exists to skip. */
+/* The L1 -> L2 descent, shared by the TTBAT walker and the explicit-root
+ * walker.  Identical reads and identical validation either way; only the
+ * provenance of `l1_base` differs. */
+static int ntasi_agx_uat_walk_l3_base_from_l1(
+    const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn rd, void *ctx,
+    uint64_t l1_base, uint64_t va, uint64_t *l3_base_out)
 {
-    if (p == NULL || rd == NULL || pa_out == NULL || leaf_pte_out == NULL)
-        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    unsigned idx1;
+    unsigned idx2;
+    uint64_t pte1 = 0;
+    uint64_t pte2 = 0;
 
-    unsigned sel = ntasi_agx_uat_ttbr_sel(p, va);
-    if (sel > 1)
-        return NTASI_AGX_UAT_ERR_ARGUMENT;
-
-    /* L0: TTBAT entry for this context/half (uat.py:298-301,369). */
-    uint64_t ttbr_addr = ttbat_base + ntasi_agx_uat_ttbat_off(vm_ctx, sel);
-    uint64_t ttbr_word = 0;
-    if (rd(ctx, ttbr_addr, &ttbr_word) != 0)
-        return NTASI_AGX_UAT_ERR_READ;
-
-    uint64_t l1_base = 0;
-    uint16_t asid_unused = 0;
-    if (ntasi_agx_uat_ttbr_decode(ttbr_word, &l1_base, &asid_unused) != NTASI_AGX_UAT_OK)
+    if (l1_base == 0)
         return NTASI_AGX_UAT_ERR_UNMAPPED;
-
-    /* L1 (PTE.valid(): VALID-only, uat.py:73-74,393-403,429-433). */
-    unsigned idx1 = ntasi_agx_uat_index(p, va, 1);
+    idx1 = ntasi_agx_uat_index(p, va, 1);
     if (idx1 == ~0u)
         return NTASI_AGX_UAT_ERR_ARGUMENT;
-    uint64_t pte1 = 0;
     if (rd(ctx, l1_base + (uint64_t)idx1 * 8u, &pte1) != 0)
         return NTASI_AGX_UAT_ERR_READ;
     if ((pte1 & NTASI_AGX_UAT_PTE_VALID) == 0)
         return NTASI_AGX_UAT_ERR_UNMAPPED;
-    uint64_t l2_base = pte1 & NTASI_AGX_UAT_OFFSET_MASK; /* PTE.offset(), uat.py:80-81 */
-
-    /* L2 (same VALID-only rule). */
-    unsigned idx2 = ntasi_agx_uat_index(p, va, 2);
-    uint64_t pte2 = 0;
-    if (rd(ctx, l2_base + (uint64_t)idx2 * 8u, &pte2) != 0)
+    idx2 = ntasi_agx_uat_index(p, va, 2);
+    if (idx2 == ~0u)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    if (rd(ctx, (pte1 & NTASI_AGX_UAT_OFFSET_MASK) +
+                    (uint64_t)idx2 * 8u, &pte2) != 0)
         return NTASI_AGX_UAT_ERR_READ;
     if ((pte2 & NTASI_AGX_UAT_PTE_VALID) == 0)
         return NTASI_AGX_UAT_ERR_UNMAPPED;
-    uint64_t l3_base = pte2 & NTASI_AGX_UAT_OFFSET_MASK;
+    *l3_base_out = pte2 & NTASI_AGX_UAT_OFFSET_MASK;
+    return NTASI_AGX_UAT_OK;
+}
 
-    /* L3 leaf (Page_PTE.valid(): VALID && TYPE, uat.py:129-131). */
+static int ntasi_agx_uat_walk_l3_base(const struct ntasi_agx_uat_params *p,
+                                      ntasi_agx_read64_fn rd, void *ctx,
+                                      uint64_t ttbat_base, uint32_t vm_ctx,
+                                      uint64_t va, uint64_t *l3_base_out)
+{
+    unsigned sel = ntasi_agx_uat_ttbr_sel(p, va);
+    uint64_t ttbr_addr;
+    uint64_t ttbr_word = 0;
+    uint64_t l1_base = 0;
+    uint16_t asid_unused = 0;
+
+    if (sel > 1)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    ttbr_addr = ttbat_base + ntasi_agx_uat_ttbat_off(vm_ctx, sel);
+    if (rd(ctx, ttbr_addr, &ttbr_word) != 0)
+        return NTASI_AGX_UAT_ERR_READ;
+    if (ntasi_agx_uat_ttbr_decode(ttbr_word, &l1_base, &asid_unused) !=
+        NTASI_AGX_UAT_OK)
+        return NTASI_AGX_UAT_ERR_UNMAPPED;
+    return ntasi_agx_uat_walk_l3_base_from_l1(p, rd, ctx, l1_base, va,
+                                              l3_base_out);
+}
+
+/* Shared tail of both walkers: read the L3 leaf and decode it. */
+static int ntasi_agx_uat_walk_leaf(const struct ntasi_agx_uat_params *p,
+                                   ntasi_agx_read64_fn rd, void *ctx,
+                                   uint64_t l3_base, uint64_t va,
+                                   uint64_t *pa_out, uint64_t *leaf_pte_out)
+{
     unsigned idx3 = ntasi_agx_uat_index(p, va, 3);
     uint64_t pte3 = 0;
+
+    if (idx3 == ~0u)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
     if (rd(ctx, l3_base + (uint64_t)idx3 * 8u, &pte3) != 0)
         return NTASI_AGX_UAT_ERR_READ;
     if (!ntasi_agx_uat_pte_valid_page(pte3))
         return NTASI_AGX_UAT_ERR_UNMAPPED;
-
-    uint64_t page_pa = pte3 & NTASI_AGX_UAT_OFFSET_MASK;
-    *pa_out = page_pa | (va & (NTASI_AGX_UAT_PAGE_SIZE - 1));
     *leaf_pte_out = pte3;
+    *pa_out = (pte3 & NTASI_AGX_UAT_OFFSET_MASK) |
+              (va & (NTASI_AGX_UAT_PAGE_SIZE - 1u));
     return NTASI_AGX_UAT_OK;
+}
+
+int ntasi_agx_uat_walk_cached(const struct ntasi_agx_uat_params *p,
+                              ntasi_agx_read64_fn rd, void *ctx,
+                              uint64_t ttbat_base, uint32_t vm_ctx,
+                              uint64_t va, struct ntasi_agx_uat_walk_cache *cache,
+                              uint64_t *pa_out, uint64_t *leaf_pte_out)
+{
+    struct ntasi_agx_uat_walk_cache_entry *entry;
+    unsigned sel;
+    uint64_t window;
+    uint32_t slot;
+    int rc;
+
+    if (cache == NULL)
+        return ntasi_agx_uat_walk(p, rd, ctx, ttbat_base, vm_ctx, va,
+                                  pa_out, leaf_pte_out);
+    if (p == NULL || rd == NULL || pa_out == NULL || leaf_pte_out == NULL)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    sel = ntasi_agx_uat_ttbr_sel(p, va);
+    if (sel > 1)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    window = va >> NTASI_AGX_UAT_L2_BIT;
+    slot = (uint32_t)(window ^ (ttbat_base >> NTASI_AGX_UAT_PAGE_BITS) ^
+                      (uint64_t)vm_ctx ^ (uint64_t)sel) &
+           (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT - 1u);
+    entry = &cache->entries[slot];
+    if (entry->valid && entry->ttbat_base == ttbat_base &&
+        entry->vm_ctx == vm_ctx && entry->sel == sel &&
+        entry->window == window) {
+        /* Hit: the L3 table is the same one, so only the leaf is unknown. */
+        cache->hits++;
+        return ntasi_agx_uat_walk_leaf(p, rd, ctx, entry->l3_base, va,
+                                       pa_out, leaf_pte_out);
+    }
+    cache->misses++;
+    entry->valid = 0;
+    rc = ntasi_agx_uat_walk_l3_base(p, rd, ctx, ttbat_base, vm_ctx, va,
+                                    &entry->l3_base);
+    if (rc != NTASI_AGX_UAT_OK)
+        return rc;
+    entry->ttbat_base = ttbat_base;
+    entry->vm_ctx = vm_ctx;
+    entry->sel = sel;
+    entry->window = window;
+    entry->valid = 1;
+    return ntasi_agx_uat_walk_leaf(p, rd, ctx, entry->l3_base, va,
+                                   pa_out, leaf_pte_out);
+}
+
+int ntasi_agx_uat_walk_root(const struct ntasi_agx_uat_params *p,
+                            ntasi_agx_read64_fn rd, void *ctx,
+                            uint64_t root_l1_base, uint64_t va,
+                            uint64_t *pa_out, uint64_t *leaf_pte_out)
+{
+    uint64_t l3_base = 0;
+    int rc;
+
+    if (p == NULL || rd == NULL || pa_out == NULL || leaf_pte_out == NULL)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    if (root_l1_base == 0 ||
+        (root_l1_base & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    rc = ntasi_agx_uat_walk_l3_base_from_l1(p, rd, ctx, root_l1_base, va,
+                                            &l3_base);
+    if (rc != NTASI_AGX_UAT_OK)
+        return rc;
+    return ntasi_agx_uat_walk_leaf(p, rd, ctx, l3_base, va, pa_out,
+                                   leaf_pte_out);
+}
+
+int ntasi_agx_uat_walk(const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn rd, void *ctx,
+                       uint64_t ttbat_base, uint32_t vm_ctx, uint64_t va, uint64_t *pa_out,
+                       uint64_t *leaf_pte_out)
+{
+    uint64_t l3_base = 0;
+    int rc;
+
+    if (p == NULL || rd == NULL || pa_out == NULL || leaf_pte_out == NULL)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    /* L0 TTBAT -> L1 -> L2 (uat.py:298-301,369, 73-74,393-403,429-433), then
+     * the L3 leaf (Page_PTE.valid(): VALID && TYPE, uat.py:129-131). Split into
+     * two helpers so the cached walker can skip the first part; this is the
+     * same sequence of reads it always was. */
+    rc = ntasi_agx_uat_walk_l3_base(p, rd, ctx, ttbat_base, vm_ctx, va,
+                                    &l3_base);
+    if (rc != NTASI_AGX_UAT_OK)
+        return rc;
+    return ntasi_agx_uat_walk_leaf(p, rd, ctx, l3_base, va, pa_out,
+                                   leaf_pte_out);
 }

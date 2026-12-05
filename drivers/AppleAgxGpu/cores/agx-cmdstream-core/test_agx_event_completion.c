@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static struct ntasi_agx_event_completion_transaction
+    completion_workspace;
+#define ntasi_agx_event_completion_prepare(...) \
+    ntasi_agx_event_completion_prepare(__VA_ARGS__, &completion_workspace)
+#define ntasi_agx_event_completion_prepare_diagnostic(event, queues, owners, transaction, failure) \
+    ntasi_agx_event_completion_prepare_diagnostic(                                         \
+        event, queues, owners, transaction, &completion_workspace, failure)
+
 struct submitted {
     struct ntasi_agx_queue_reservation reservation;
     uint32_t owner_slot;
@@ -79,6 +87,11 @@ static void event_terminal(
         event->result.channel_pipe_type = word2;
         event->result.channel_event_slot = word3;
         event->result.channel_event_value = word4;
+        event->result.fired_count = 1u;
+        event->result.fired_slot[0] = (uint8_t)word3;
+        event->result.channel_observed_stamp = word4 - 0x100u;
+        event->result.observed_stamp[0] =
+            event->result.channel_observed_stamp;
     }
 }
 
@@ -305,7 +318,9 @@ static void test_owner_tamper_and_grow_is_not_completion(void)
     struct ntasi_agx_submission_owner_store owners;
     struct ntasi_agx_event_completion_transaction transaction;
     struct ntasi_agx_event_completion_transaction before;
+    struct ntasi_agx_event_completion_owner_failure failure;
     struct ntasi_agx_event_drain_transaction event;
+    struct ntasi_agx_submission_owner_record saved_owner;
     const uint32_t commands[3] = {1, 0, 0};
     struct submitted submitted;
     uint32_t generation;
@@ -322,12 +337,100 @@ static void test_owner_tamper_and_grow_is_not_completion(void)
     owners.records[submitted.owner_slot].queue_generation++;
     memset(&transaction, 0xa5, sizeof(transaction));
     before = transaction;
-    check(ntasi_agx_event_completion_prepare(
-              &event, &queues, &owners, &transaction) ==
+    check(ntasi_agx_event_completion_prepare_diagnostic(
+              &event, &queues, &owners, &transaction, &failure) ==
                   NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
-              memcmp(&transaction, &before, sizeof(transaction)) == 0,
-          "mismatched completion owner rejects atomically");
+              memcmp(&transaction, &before, sizeof(transaction)) == 0 &&
+              failure.reason ==
+                  NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_IDENTITY_MISMATCH &&
+              failure.action_token == submitted.reservation.token &&
+              failure.action_queue_id == 3u &&
+              failure.action_queue_generation == generation &&
+              failure.action_kind ==
+                  NTASI_AGX_EVENT_COMPLETION_ACTION_SUCCESS &&
+              failure.action_fault == NTASI_AGX_QUEUE_FAULT_NONE &&
+              failure.token_match_count == 1u &&
+              failure.matches[0].slot == submitted.owner_slot &&
+              failure.matches[0].queue_generation == generation + 1u &&
+              failure.queue_record_slot == 0u &&
+              failure.queue_record_state ==
+                  NTASI_AGX_QUEUE_RECORD_PUBLISHED &&
+              failure.queue_record_pipe_mask ==
+                  submitted.reservation.pipe_mask &&
+              failure.queue_record_target_stamp[0] == stamp,
+          "identity mismatch is diagnosed without changing transaction");
     owners.records[submitted.owner_slot].queue_generation--;
+
+    saved_owner = owners.records[submitted.owner_slot];
+    memset(&owners.records[submitted.owner_slot], 0,
+           sizeof(owners.records[submitted.owner_slot]));
+    check(ntasi_agx_event_completion_prepare_diagnostic(
+              &event, &queues, &owners, &transaction, &failure) ==
+                  NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
+              failure.reason ==
+                  NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NOT_FOUND &&
+              failure.token_match_count == 0u &&
+              failure.matches[0].slot ==
+                  NTASI_AGX_SUBMISSION_OWNER_NO_SLOT,
+          "missing owner is distinguished from identity mismatch");
+    owners.records[submitted.owner_slot] = saved_owner;
+
+    owners.records[submitted.owner_slot].state =
+        NTASI_AGX_SUBMISSION_OWNER_PREPARED;
+    check(ntasi_agx_event_completion_prepare_diagnostic(
+              &event, &queues, &owners, &transaction, &failure) ==
+                  NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
+              failure.reason ==
+                  NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_BAD_STATE &&
+              failure.matches[0].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_PREPARED,
+          "wrong live owner state has a stable diagnosis");
+    owners.records[submitted.owner_slot] = saved_owner;
+
+    owners.records[submitted.owner_slot].state =
+        NTASI_AGX_SUBMISSION_OWNER_TERMINAL;
+    owners.records[submitted.owner_slot].succeeded = false;
+    owners.records[submitted.owner_slot].fault =
+        NTASI_AGX_QUEUE_FAULT_TRANSPORT;
+    check(ntasi_agx_event_completion_prepare_diagnostic(
+              &event, &queues, &owners, &transaction, &failure) ==
+                  NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
+              failure.reason ==
+                  NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH &&
+              failure.matches[0].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_TERMINAL &&
+              failure.matches[0].fault == NTASI_AGX_QUEUE_FAULT_TRANSPORT,
+          "terminal outcome mismatch is distinct from bad state");
+    owners.records[submitted.owner_slot] = saved_owner;
+
+    {
+        uint32_t duplicate_slot = submitted.owner_slot + 1u;
+
+        check(duplicate_slot < NTASI_AGX_SUBMISSION_OWNER_MAX &&
+                  owners.records[duplicate_slot].state ==
+                      NTASI_AGX_SUBMISSION_OWNER_FREE,
+              "duplicate-owner test has a free slot");
+        owners.records[duplicate_slot] = saved_owner;
+        check(ntasi_agx_event_completion_prepare_diagnostic(
+                  &event, &queues, &owners, &transaction, &failure) ==
+                      NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
+                  failure.reason ==
+                      NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_DUP_TOKEN &&
+                  failure.token_match_count == 2u &&
+                  failure.matches[0].slot == submitted.owner_slot &&
+                  failure.matches[1].slot == duplicate_slot &&
+                  failure.matches[1].token == submitted.reservation.token,
+              "duplicate token captures both conflicting owner records");
+        memset(&owners.records[duplicate_slot], 0,
+               sizeof(owners.records[duplicate_slot]));
+    }
+
+    check((int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_DUP_TOKEN == 1 &&
+              (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NOT_FOUND == 2 &&
+              (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_IDENTITY_MISMATCH == 3 &&
+              (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_BAD_STATE == 4 &&
+              (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH == 5,
+          "owner failure reason numbering is append-only");
     check(ntasi_agx_event_completion_prepare(
               &event, &queues, &owners, &transaction) ==
                   NTASI_AGX_EVENT_COMPLETION_OK,
@@ -514,11 +617,16 @@ static void test_channel_error_targets_slot_pipe_and_value(void)
     uint32_t survivor_generation;
     uint8_t slot;
     uint32_t value;
+    struct submitted later;
+    uint32_t probe_reservation[3] = {0, 0, 1};
+    struct ntasi_agx_queue_reservation probe;
 
     init_stores(&queues, &owners);
     affected_generation = create_queue(&queues, 31u);
     survivor_generation = create_queue(&queues, 32u);
     affected = prepare_submission(
+        &queues, &owners, 31u, affected_generation, compute, true);
+    later = prepare_submission(
         &queues, &owners, 31u, affected_generation, compute, true);
     survivor = prepare_submission(
         &queues, &owners, 32u, survivor_generation, render, true);
@@ -533,18 +641,33 @@ static void test_channel_error_targets_slot_pipe_and_value(void)
                   NTASI_AGX_EVENT_COMPLETION_OK &&
               transaction.action_count == 1u &&
               transaction.actions[0].token == affected.reservation.token &&
-              transaction.fault_queue[30] ==
-                  NTASI_AGX_QUEUE_FAULT_FIRMWARE &&
+              transaction.channel_queue_id == 31u &&
+              transaction.channel_event_slot == slot &&
+              transaction.channel_pipe_type == NTASI_AGX_PIPE_COMPUTE &&
+              transaction.channel_event_value == value &&
+              transaction.channel_observed_stamp == value - 0x100u &&
+              transaction.fault_queue[30] == NTASI_AGX_QUEUE_FAULT_NONE &&
               transaction.fault_queue[31] == NTASI_AGX_QUEUE_FAULT_NONE,
-          "ChannelError binds exact slot/pipe/value queue");
+          "ChannelError binds exact slot/pipe/value range");
     check(ntasi_agx_event_completion_apply(
               &event, &queues, &owners, &transaction) ==
                   NTASI_AGX_EVENT_COMPLETION_OK &&
               owners.records[affected.owner_slot].state ==
                   NTASI_AGX_SUBMISSION_OWNER_TERMINAL &&
+              !queues.queues[30].faulted &&
+              owners.records[later.owner_slot].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_ARMED &&
               owners.records[survivor.owner_slot].state ==
                   NTASI_AGX_SUBMISSION_OWNER_ARMED,
-          "ChannelError fails affected queue without collateral terminal");
+          "ChannelError fails the range without poisoning the queue");
+    check(queues.slots[slot].last_stamp == value,
+          "ChannelError advances the reuse baseline through the failed value");
+    check(ntasi_agx_queue_prepare(
+              &queues, 31u, probe_reservation, probe_reservation,
+              NULL, 0, &probe) == NTASI_AGX_QUEUE_OK &&
+              ntasi_agx_queue_abort(&queues, probe.token) ==
+                  NTASI_AGX_QUEUE_OK,
+          "ChannelError leaves later submissions reusable on the owner queue");
 
     event_terminal(
         &event, NTASI_AGX_EVENT_CHANNEL_ERROR, 1u,

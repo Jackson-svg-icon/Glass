@@ -16,6 +16,7 @@ WINPE_DIR="${WINPE_DIR:-$REPO_DIR}"
 M1N1_DEVICE="${M1N1_DEVICE:-}"
 MU_UART_DEVICE="${MU_UART_DEVICE:-}"
 MU_UART_SCREEN="${MU_UART_SCREEN:-aurora-mu-uart}"
+REUSE_RESIDENT_M1N1="${AURORADBG_REUSE_RESIDENT_M1N1:-0}"
 M1N1_ARTIFACT_DIR="${AURORA_M1N1_ARTIFACT_DIR:-${NTASI_M1N1_ARTIFACT_DIR:-}}"
 MU_ARTIFACT_DIR="${AURORA_MU_ARTIFACT_DIR:-${NTASI_MU_ARTIFACT_DIR:-}}"
 M1N1_MANIFEST_EXPECTED_SHA256="${AURORA_M1N1_MANIFEST_SHA256:-${NTASI_M1N1_MANIFEST_SHA256:-}}"
@@ -26,9 +27,12 @@ MU_EXPECTED_SHA256=""
 MU_PROFILE=""
 MU_PROFILE_ABI=""
 MU_SOURCE_COMMIT=""
+MU_GPU_ACPI_HID=""
 MU_FIRMWARE=""
 WINPE_PROFILE_DIR="${AURORA_WINPE_PROFILE_DIR:-${NTASI_WINPE_PROFILE_DIR:-}}"
 WINPE_MANIFEST_EXPECTED_SHA256="${AURORA_WINPE_MANIFEST_SHA256:-${NTASI_WINPE_MANIFEST_SHA256:-}}"
+WINPE_IMAGE="${AURORA_WINPE_IMAGE:-}"
+WINPE_IMAGE_EXPECTED_SHA256="${AURORA_WINPE_IMAGE_SHA256:-}"
 MU_LOG_DIR="${MU_LOG_DIR:-$REPO_DIR/build/m2-pro-readiness/logs}"
 REBOOT=1
 PAUSE_BEFORE_GUEST=0
@@ -39,7 +43,7 @@ RAMDISK_HEADER=""
 RAMDISK_PADDING=""
 
 usage() {
-    printf 'Usage: %s [--no-reboot] [--pause-before-guest] [--validate-only] [--device PATH] [--uart-device PATH] [--no-uart-log] --m1n1-artifacts DIR --m1n1-manifest-sha256 HEX --mu-artifacts DIR --mu-manifest-sha256 HEX [--winpe-profile DIR --winpe-manifest-sha256 HEX]\n' "$0"
+    printf 'Usage: %s [--no-reboot] [--pause-before-guest] [--validate-only] [--device PATH] [--uart-device PATH] [--no-uart-log] --m1n1-artifacts DIR --m1n1-manifest-sha256 HEX --mu-artifacts DIR --mu-manifest-sha256 HEX [--winpe-profile DIR --winpe-manifest-sha256 HEX | --winpe-image FILE --winpe-image-sha256 HEX]\n' "$0"
     printf '\n'
     printf 'Reset the target, RAM-chainload the current m1n1, and launch Mu.\n'
     printf 'Use --no-reboot when the target has already been reset manually.\n'
@@ -95,6 +99,14 @@ while (($#)); do
             WINPE_MANIFEST_EXPECTED_SHA256="$2"
             shift 2
             ;;
+        --winpe-image)
+            WINPE_IMAGE="$2"
+            shift 2
+            ;;
+        --winpe-image-sha256)
+            WINPE_IMAGE_EXPECTED_SHA256="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -131,7 +143,7 @@ unset AURORA_HARDWARE_LOCK_HELD
 PYTHON="${M1N1_PYTHON:-$M1N1_DIR/.venv/bin/python}"
 M1N1_IMAGE=""
 M1N1_PROXY_CLIENT="$M1N1_DIR/proxyclient/m1n1/proxy.py"
-MU_PROFILE_VERIFIER="$MU_DIR/Tools/verify-j414s-windows-profile.py"
+MU_PROFILE_VERIFIER="$MU_DIR/Tools/verify-windows-profile.py"
 
 [[ -n "$M1N1_ARTIFACT_DIR" ]] || {
     printf '%s\n' 'Missing required --m1n1-artifacts; mutable checkout builds are forbidden' >&2
@@ -218,7 +230,7 @@ fi
 }
 # The Mu verifier also correlates the sealed manifest against the LIVE Mu
 # checkout (branch/commit/tree/dirty/gitlink-lock -- verify_source() in
-# j414s_mu_profile_manifest.py). Per the same "always use latest builds"
+# mu_profile_manifest.py). Per the same "always use latest builds"
 # instruction that relaxed the m1n1 checks above, a checkout that has merely
 # moved on must not refuse the launch.
 #
@@ -274,7 +286,11 @@ actual_manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 if actual_manifest_sha != sys.argv[2]:
     raise SystemExit("unified Mu manifest hash mismatch")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-if manifest.get("schema") != "ntasi.j414s.mu-profile.v2":
+schema = manifest.get("schema")
+if not (
+    schema == "ntasi.j414s.mu-profile.v2"
+    or (schema == "ntasi.mu-profile.v3" and manifest.get("target") == "j414s")
+):
     raise SystemExit("unsupported unified Mu manifest schema")
 source = manifest.get("source", {})
 # The Mu branch was renamed feature/j414s-windows-unified -> main on
@@ -310,7 +326,7 @@ if profile not in (
     "ans-gpu-usb3-dual",
     "ans-gpu-wireless-usb3-dual",
     # 2026-08-01: the GPU-free counterpart of ans-gpu-wireless.  Turning only
-    # NTAS0023 publication off still built with NTASI_J414S_GPU_RESOURCE_PROFILE=1,
+    # NTAS0023 publication off still built with NTASI_GPU_RESOURCE_PROFILE=1,
     # which carves the GPU reservations out of the memory map with no device to
     # own them; this profile turns both off.
     "ans-wireless",
@@ -344,6 +360,17 @@ if profile not in (
     # Mu owns ANS long enough to expose read-only Block I/O and enumerate the
     # internal GPT while retaining the normal GPU + wireless boot baseline.
     "internal-storage",
+    # Exact internal-storage handoff with only NTAS0023 publication omitted.
+    "internal-storage-gpu-noacpi",
+    # internal-storage-gpu-noacpi with wireless additionally off (no DRT0,
+    # no wireless SID-1 rails). Added 2026-08-14 for driver bring-up boots.
+    "internal-storage-gpu-noacpi-no-wireless",
+    # internal-storage plus the five DCP mailbox/DART vectors {911,932,933,
+    # 934,935} on NTAS0024, so DCP can deliver the D589 swap-complete callback
+    # and AppleAgxWddm can select DIRECT_V3 scanout (a present becomes a flip)
+    # instead of CPU-copying the whole surface every frame. Requires
+    # AppleAgxWddm >= 0.1.314. Added 2026-08-14.
+    "internal-storage-dcpirq",
 ):
     raise SystemExit("unified Mu manifest has an unsupported profile")
 record = manifest.get("firmware", {})
@@ -381,7 +408,10 @@ if not all(
 ANS_PROFILES = ("ans", "ans-gpu", "ans-gpu-wireless",
                 "ans-gpu-wireless-no-xhc2", "ans-wireless", "ans-live",
                 "ans-gpu-wireless-media", "ans-gpu-usb3-dual",
-                "ans-gpu-wireless-usb3-dual", "internal-storage")
+                "ans-gpu-wireless-usb3-dual", "internal-storage",
+                "internal-storage-gpu-noacpi",
+                "internal-storage-gpu-noacpi-no-wireless",
+                "internal-storage-dcpirq")
 GPU_PROFILES = (
     "gpu", "ans-gpu", "gpu-wireless", "ans-gpu-wireless",
     "ans-gpu-wireless-no-xhc2", "ans-live", "media-gpu",
@@ -391,16 +421,24 @@ GPU_PROFILES = (
     "gpu-noacpi",
     "gpu-usb3-dual", "gpu-wireless-usb3-dual", "ans-gpu-usb3-dual",
     "ans-gpu-wireless-usb3-dual", "internal-storage",
+    "internal-storage-gpu-noacpi",
+    "internal-storage-gpu-noacpi-no-wireless",
+    # internal-storage plus the DCP mailbox/DART vectors. Same carveout and
+    # NTAS0024 publication posture; only the interrupt grant differs.
+    "internal-storage-dcpirq",
 )
 WIRELESS_PROFILES = ("wireless", "gpu-wireless", "ans-gpu-wireless",
                      "ans-gpu-wireless-no-xhc2", "ans-live",
                      "ans-wireless", "ans-gpu-wireless-media",
                      "ans-noacpi-gpu-wireless", "gpu-wireless-usb3-dual",
-                     "ans-gpu-wireless-usb3-dual", "internal-storage")
+                     "ans-gpu-wireless-usb3-dual", "internal-storage",
+                     "internal-storage-gpu-noacpi",
+                     "internal-storage-dcpirq")
 MEDIA_PROFILES = ("media", "media-gpu", "ans-gpu-wireless-media")
 if bool(features.get("ans_publication")) != (profile in ANS_PROFILES):
     print("warning: unified Mu ANS feature/profile mismatch", file=sys.stderr)
-if profile == "internal-storage" and not all(
+if profile in ("internal-storage", "internal-storage-gpu-noacpi",
+               "internal-storage-gpu-noacpi-no-wireless") and not all(
     features.get(name) is True
     for name in ("ans_dxe_bringup", "ans_block_io", "ans_live_os_handoff")
 ):
@@ -418,16 +456,44 @@ if bool(features.get("gpu_carveout_reservation")) != (profile in GPU_PROFILES):
 # publication flag disagrees with its own profile name is refused rather than
 # launched, so a "baseline" FD that actually publishes a GPU -- or a "gpu" FD
 # that silently stopped -- can never be booted under the wrong label.
-GPU_ACPI_PROFILES = tuple(p for p in GPU_PROFILES if p != "gpu-noacpi")
+GPU_ACPI_PROFILES = tuple(
+    p for p in GPU_PROFILES
+    if p not in ("gpu-noacpi", "internal-storage-gpu-noacpi",
+                 "internal-storage-gpu-noacpi-no-wireless")
+)
 # A manifest sealed BEFORE the NTAS0023 work has no gpu_published_gsivs key at
 # all. Such firmware legitimately reports publication False even for a gpu
 # profile, and refusing it would make every previously sealed FD unbootable --
 # the same trap the media keys hit. Use the marker key to tell "old firmware"
 # from "new firmware that stopped publishing", and only cross-check the latter.
 gpu_contract_present = features.get("gpu_published_gsivs") is not None
-if gpu_contract_present and \
-        bool(features.get("gpu_acpi_ntas0023_publication")) != (profile in GPU_ACPI_PROFILES):
-    print("warning: unified Mu NTAS0023 publication feature/profile mismatch", file=sys.stderr)
+gpu_publication = features.get(
+    "gpu_acpi_publication",
+    features.get("gpu_acpi_ntas0023_publication"),
+)
+if gpu_contract_present and bool(gpu_publication) != (profile in GPU_ACPI_PROFILES):
+    raise SystemExit("unified Mu GPU ACPI publication feature/profile mismatch")
+
+# New seals name the exact runtime-generated _HID and tie it to the compiler
+# define captured in the same manifest. Both IDs are intentional: NTAS0023
+# binds AppleAgxGpu, NTAS0024 binds AppleAgxWddm. Older seals predate this key
+# and are unambiguously NTAS0023 because that was the only compiled identity.
+gpu_hid_present = "gpu_acpi_hid" in features
+gpu_hid = features.get("gpu_acpi_hid")
+if gpu_hid_present:
+    if profile in GPU_ACPI_PROFILES:
+        if gpu_hid not in ("NTAS0023", "NTAS0024"):
+            raise SystemExit("unified Mu manifest has an unsupported GPU ACPI HID")
+        expected_define = {"NTAS0023": "23", "NTAS0024": "24"}[gpu_hid]
+        actual_define = manifest.get("build", {}).get("defines", {}).get(
+            "NTASI_GPU_ACPI_HID"
+        )
+        if actual_define != expected_define:
+            raise SystemExit("unified Mu GPU ACPI HID/build-define mismatch")
+    elif gpu_hid is not None:
+        raise SystemExit("unified Mu unpublished GPU profile records an ACPI HID")
+elif profile in GPU_ACPI_PROFILES:
+    gpu_hid = "NTAS0023"
 # The published GSIV set for the GPU, pinned EXACTLY and in both directions.
 # There is exactly one: the AGX ASC mailbox, translated 46 -> 1146 by the CSRT
 # ALI2 tail. 'or []' for the same reason as the media keys below -- a manifest
@@ -439,9 +505,20 @@ if gpu_contract_present and \
 # regression to 40 would silently hand the audio DMA controller's interrupt to
 # the GPU on any FD carrying both. Refuse it here as well as at compile time.
 GPU_PUBLISHED_GSIVS = [46]
-expected_gpu_gsivs = GPU_PUBLISHED_GSIVS if profile in GPU_ACPI_PROFILES else []
+# internal-storage-dcpirq additionally grants the DCP DART fault (911) and the
+# DCP ASC mailbox quad (932-935) to the same unified node, so its published set
+# is the AGX doorbell plus those five. Named explicitly for the same reason 46
+# is: a silent change either way must be visible.
+DCP_PUBLISHED_GSIVS = [911, 932, 933, 934, 935]
+if profile in GPU_ACPI_PROFILES:
+    expected_gpu_gsivs = list(GPU_PUBLISHED_GSIVS)
+    if profile == "internal-storage-dcpirq":
+        expected_gpu_gsivs = sorted(expected_gpu_gsivs + DCP_PUBLISHED_GSIVS)
+else:
+    expected_gpu_gsivs = []
+gpu_gsivs_seen = sorted(features.get("gpu_published_gsivs") or [])
 gpu_gsivs = features.get("gpu_published_gsivs") or []
-if gpu_contract_present and gpu_gsivs != expected_gpu_gsivs:
+if gpu_contract_present and gpu_gsivs_seen != sorted(expected_gpu_gsivs):
     print("warning: unified Mu GPU published-GSIV set mismatch", file=sys.stderr)
 if 40 in gpu_gsivs:
     raise SystemExit("unified Mu GPU profile republishes GSIV 40 (collides with media admac-sio)")
@@ -524,20 +601,24 @@ profile_abi = profile_record.get("profile_abi")
 if not isinstance(profile_abi, str) or not profile_abi.startswith(
         ("aurora.j414s.windows.", "ntasi.j414s.windows.")):
     raise SystemExit("unified Mu manifest has no profile ABI")
-print(f"{firmware}\t{expected}\t{profile}\t{profile_abi}\t{commit}")
+print(f"{firmware}\t{expected}\t{profile}\t{profile_abi}\t{commit}\t{gpu_hid or 'none'}")
 PY
-IFS=$'\t' read -r MU_FIRMWARE MU_EXPECTED_SHA256 MU_PROFILE MU_PROFILE_ABI MU_SOURCE_COMMIT < <(
+IFS=$'\t' read -r MU_FIRMWARE MU_EXPECTED_SHA256 MU_PROFILE MU_PROFILE_ABI MU_SOURCE_COMMIT MU_GPU_ACPI_HID < <(
     python3 "$MU_RESOLVE_PY" "$MU_ARTIFACT_DIR" "$MU_MANIFEST_EXPECTED_SHA256"
 )
 rm -f -- "$MU_RESOLVE_PY"
 [[ -n "$MU_FIRMWARE" && -n "$MU_EXPECTED_SHA256" && -n "$MU_PROFILE" && \
-   -n "$MU_PROFILE_ABI" && -n "$MU_SOURCE_COMMIT" ]] || {
+   -n "$MU_PROFILE_ABI" && -n "$MU_SOURCE_COMMIT" && -n "$MU_GPU_ACPI_HID" ]] || {
     printf 'Failed to resolve immutable unified Mu artifacts: %s\n' \
         "$MU_ARTIFACT_DIR" >&2
     exit 1
 }
 
 if [[ -n "$WINPE_PROFILE_DIR" || -n "$WINPE_MANIFEST_EXPECTED_SHA256" ]]; then
+    [[ -z "$WINPE_IMAGE" && -z "$WINPE_IMAGE_EXPECTED_SHA256" ]] || {
+        printf 'Choose either a sealed WinPE profile or an exact-hash WinPE image, not both\n' >&2
+        exit 2
+    }
     [[ -n "$WINPE_PROFILE_DIR" ]] || {
         printf 'Missing required --winpe-profile\n' >&2
         exit 2
@@ -615,6 +696,22 @@ PY
         printf 'Failed to resolve paired WinPE GPT\n' >&2
         exit 1
     }
+elif [[ -n "$WINPE_IMAGE" || -n "$WINPE_IMAGE_EXPECTED_SHA256" ]]; then
+    [[ -f "$WINPE_IMAGE" ]] || {
+        printf 'Missing direct WinPE image: %s\n' "$WINPE_IMAGE" >&2
+        exit 2
+    }
+    [[ "$WINPE_IMAGE_EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+        printf 'Missing or invalid --winpe-image-sha256\n' >&2
+        exit 2
+    }
+    WINPE_IMAGE_ACTUAL_SHA256="$(shasum -a 256 "$WINPE_IMAGE" | awk '{print $1}')"
+    [[ "$WINPE_IMAGE_ACTUAL_SHA256" == "$WINPE_IMAGE_EXPECTED_SHA256" ]] || {
+        printf 'Direct WinPE image hash mismatch: expected %s, got %s\n' \
+            "$WINPE_IMAGE_EXPECTED_SHA256" "$WINPE_IMAGE_ACTUAL_SHA256" >&2
+        exit 1
+    }
+    RAMDISK_IMAGE="$WINPE_IMAGE"
 fi
 
 for required in "$PYTHON" "$M1N1_IMAGE" "$MU_FIRMWARE" "$M1N1_PROXY_CLIENT"; do
@@ -743,6 +840,7 @@ fi
 printf 'Selected Mu firmware: %s\n' "$MU_FIRMWARE"
 printf 'Selected Mu SHA-256: %s\n' "$MU_FIRMWARE_SHA256"
 printf 'Selected Mu profile: %s\n' "$MU_PROFILE"
+printf 'Selected Mu GPU ACPI HID: %s\n' "$MU_GPU_ACPI_HID"
 printf 'Selected m1n1 SHA-256: %s\n' "$M1N1_IMAGE_SHA256"
 
 if ((VALIDATE_ONLY)); then
@@ -752,6 +850,10 @@ fi
 
 export M1N1DEVICE="$M1N1_DEVICE"
 export M1N1TIMEOUT="${M1N1TIMEOUT:-5}"
+# The CDC node can be stable before m1n1 accepts framed NOPs.  Keep protocol
+# acquisition bounded and inside the process that will perform the operation,
+# so no close/reopen gap exists between a readiness probe and chainload.py.
+export M1N1BOOTSTRAPTIMEOUT="${M1N1BOOTSTRAPTIMEOUT:-8}"
 export PYTHONUNBUFFERED=1
 
 # Preserve the caller-selected endpoints across a reboot.  The target's USB
@@ -801,11 +903,20 @@ else
     printf '[1/3] Target reset was requested externally.\n'
 fi
 
-printf '[2/3] RAM-chainloading %s after confirmed USB re-enumeration...\n' "$M1N1_IMAGE"
-if ! "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE" 2>&1 \
-        | tail -3; then
-    printf 'Chainload failed after the confirmed USB cycle; preserving the target for ABG recovery.\n' >&2
-    exit 1
+if [[ "$REUSE_RESIDENT_M1N1" == "1" ]]; then
+    printf '[2/3] Reusing the live resident m1n1 proxy; RAM-refresh USB re-enumeration is bypassed.\n'
+else
+    printf '[2/3] RAM-chainloading %s after confirmed USB re-enumeration and bounded protocol acquisition...\n' "$M1N1_IMAGE"
+    chainload_attempt=1
+    while ! "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE" 2>&1; do
+        if (( chainload_attempt >= 2 )); then
+            printf 'Chainload failed twice after the confirmed USB cycle; preserving the target for ABG recovery.\n' >&2
+            exit 1
+        fi
+        printf 'Chainload transport failed on attempt %d; retrying the exact pinned image once.\n' \
+            "$chainload_attempt" >&2
+        ((chainload_attempt += 1))
+    done
 fi
 
 mkdir -p "$MU_LOG_DIR"
@@ -838,6 +949,18 @@ fi
 
 printf '[3/3] Launching Mu firmware; primary trace log: %s\n' "$MU_LOG"
 cd "$M1N1_DIR"
+
+# NTAS0024's KMD consumes the authenticated AGBP resource as a required
+# physical-ownership contract.  Tie reservation to the exact sealed Mu HID we
+# just verified instead of inheriting an operator shell toggle: a WDDM boot
+# must never enumerate NTAS0024 without resource 15, while recovery/legacy
+# profiles must not silently hide 1 GiB of guest RAM that no driver can own.
+if [[ "$MU_GPU_ACPI_HID" == "NTAS0024" ]]; then
+    export AURORADBG_GPU_BACKING_POOL=1
+else
+    unset AURORADBG_GPU_BACKING_POOL
+fi
+
 RUN_GUEST_ARGS=(-r -E 0 -l "$MU_LOG" --abort-on-script-error)
 if [[ -n "$RAMDISK_IMAGE" ]]; then
     RUN_GUEST_ARGS+=(--proxy-heap-size "$PROXY_HEAP_SIZE")

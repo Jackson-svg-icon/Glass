@@ -72,6 +72,21 @@ struct ntasi_agx_heap_set {
     struct ntasi_agx_heap heaps[NTASI_AGX_HEAP_CLASS_COUNT];
 };
 
+/*
+ * Exact firmware-cache garbage licensed by one cache-flushing DeviceControl
+ * command.  Counts are sampled before command publication and collection
+ * removes only those oldest objects after firmware acknowledges it.  Objects
+ * retired while the command is in flight therefore remain quarantined for a
+ * later flush, matching Linux Asahi's allocator-lock ordering without making
+ * the platform hold a blocking lock across a firmware wait.
+ */
+struct ntasi_agx_heap_garbage_snapshot {
+    uint32_t private_count;
+    uint32_t gpu_ro_count;
+    uint64_t private_bytes;
+    uint64_t gpu_ro_bytes;
+};
+
 struct ntasi_agx_heap_transaction_allocation {
     struct ntasi_agx_heap_allocation allocation;
     uint16_t role;
@@ -138,10 +153,37 @@ int ntasi_agx_heap_transaction_abort(
 int ntasi_agx_heap_transaction_retire(
     struct ntasi_agx_heap_set *set,
     struct ntasi_agx_heap_transaction *transaction);
+/* Drops a published transaction only when the platform proves none of its
+ * addresses crossed a firmware visibility boundary. Unlike retire, this
+ * bypasses private/GPU-RO quarantine and permits immediate exact DVA reuse. */
+int ntasi_agx_heap_transaction_discard_unobserved(
+    struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_transaction *transaction);
 /* Retires one published object from a compact copied allocation record.
  * This is the completion-ledger counterpart to whole-transaction retire. */
 int ntasi_agx_heap_allocation_retire(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_transaction_allocation *allocation);
+
+int ntasi_agx_heap_garbage_snapshot(
+    const struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_garbage_snapshot *out);
+
+/*
+ * Reports whether a cache-flushing DeviceControl command can make enough
+ * bookkeeping nodes available for the requested transaction. This is the
+ * shared allocator-pressure rule used by both Windows KMD front ends;
+ * platforms still own publication, acknowledgement, and collection.
+ */
+int ntasi_agx_heap_garbage_flush_required(
+    const struct ntasi_agx_heap_set *set,
+    const uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT],
+    bool *flush_required);
+
+/* Collects exactly the pre-command prefix captured by snapshot.  Both class
+ * counts are validated before either heap is mutated. */
+int ntasi_agx_heap_garbage_collect(
+    struct ntasi_agx_heap_set *set,
+    const struct ntasi_agx_heap_garbage_snapshot *snapshot);
 
 #endif /* NTASI_AGX_HEAP_SET_H */

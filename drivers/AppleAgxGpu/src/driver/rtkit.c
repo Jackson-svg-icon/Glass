@@ -13,18 +13,53 @@
 #define AGXKMD_KERNEL_ALLOCATION_RETRIES 16u
 #define AGXKMD_RTKIT_POLL_LIMIT 200000u          /* 200 ms at 1 us/service */
 
+/*
+ * Keep every ASC access inside the resource that was validated during
+ * PrepareHardware. A stale callback or a malformed register offset must
+ * become a transport failure/empty read, never an access through a pointer
+ * that happens to be adjacent to the mapped aperture. This is intentionally
+ * local to the Windows binding; Asahi's asc-core receives already-bounded
+ * platform resources from Linux's devm_ioremap_resource path.
+ */
+static PUCHAR
+AgxkmdMappedAddress(PUCHAR Base, SIZE_T Length, SIZE_T Offset, SIZE_T Width)
+{
+    if (Base == NULL || Width == 0 || Offset > Length ||
+        Width > Length - Offset)
+        return NULL;
+    return Base + Offset;
+}
+
 static uint32_t
 AgxkmdAscCpuRead32(void *Opaque, uint32_t Offset)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
-    return READ_REGISTER_ULONG((volatile ULONG *)(dev->AscCpuBase + Offset));
+    volatile ULONG *reg;
+
+    if (dev == NULL)
+        return 0;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        dev->AscCpuBase, dev->AscCpuLength, (SIZE_T)Offset,
+        sizeof(ULONG));
+    if (reg == NULL)
+        return 0;
+    return READ_REGISTER_ULONG(reg);
 }
 
 static void
 AgxkmdAscCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
-    WRITE_REGISTER_ULONG((volatile ULONG *)(dev->AscCpuBase + Offset), Value);
+    volatile ULONG *reg;
+
+    if (dev == NULL)
+        return;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        dev->AscCpuBase, dev->AscCpuLength, (SIZE_T)Offset,
+        sizeof(ULONG));
+    if (reg == NULL)
+        return;
+    WRITE_REGISTER_ULONG(reg, Value);
 }
 
 /*
@@ -50,25 +85,40 @@ AgxkmdAscCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
 static BOOLEAN
 AgxkmdAscReplayActive(PAGXKMD_DEVICE_CONTEXT Dev)
 {
-    return Dev->MailboxReplayActive && Dev->AscHw != NULL;
+    return Dev != NULL && Dev->MailboxReplayActive && Dev->AscHw != NULL;
 }
 
 static uint32_t
 AgxkmdAscMailboxRead32(void *Opaque, uint32_t Offset)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
+    volatile ULONG *reg;
 
+    if (dev == NULL)
+        return 0;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        dev->AscMailboxBase, dev->AscMailboxLength, (SIZE_T)Offset,
+        sizeof(ULONG));
+    if (reg == NULL)
+        return 0;
     if (AgxkmdAscReplayActive(dev) && Offset == dev->AscHw->i2a_control)
         return dev->MailboxReplayConsumed ? NTASI_ASC_MBOX_CONTROL_EMPTY : 0u;
-    return READ_REGISTER_ULONG(
-        (volatile ULONG *)(dev->AscMailboxBase + Offset));
+    return READ_REGISTER_ULONG(reg);
 }
 
 static uint64_t
 AgxkmdAscMailboxRead64(void *Opaque, uint32_t Offset)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
+    volatile ULONG64 *reg;
 
+    if (dev == NULL)
+        return 0;
+    reg = (volatile ULONG64 *)AgxkmdMappedAddress(
+        dev->AscMailboxBase, dev->AscMailboxLength, (SIZE_T)Offset,
+        sizeof(ULONG64));
+    if (reg == NULL)
+        return 0;
     if (AgxkmdAscReplayActive(dev) && !dev->MailboxReplayConsumed) {
         if (Offset == dev->AscHw->i2a_recv0)
             return dev->MailboxReplayMessage.payload;
@@ -80,16 +130,23 @@ AgxkmdAscMailboxRead64(void *Opaque, uint32_t Offset)
             return (uint64_t)dev->MailboxReplayMessage.endpoint;
         }
     }
-    return READ_REGISTER_ULONG64(
-        (volatile ULONG64 *)(dev->AscMailboxBase + Offset));
+    return READ_REGISTER_ULONG64(reg);
 }
 
 static void
 AgxkmdAscMailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
-    WRITE_REGISTER_ULONG64(
-        (volatile ULONG64 *)(dev->AscMailboxBase + Offset), Value);
+    volatile ULONG64 *reg;
+
+    if (dev == NULL)
+        return;
+    reg = (volatile ULONG64 *)AgxkmdMappedAddress(
+        dev->AscMailboxBase, dev->AscMailboxLength, (SIZE_T)Offset,
+        sizeof(ULONG64));
+    if (reg == NULL)
+        return;
+    WRITE_REGISTER_ULONG64(reg, Value);
 }
 
 static void
@@ -104,6 +161,20 @@ AgxkmdRtkitServicePause(void *Opaque)
 {
     UNREFERENCED_PARAMETER(Opaque);
     KeStallExecutionProcessor(1);
+}
+
+static uint32_t
+AgxkmdPmgrRead32ForTelemetry(PAGXKMD_DEVICE_CONTEXT Dev, SIZE_T Offset)
+{
+    volatile ULONG *reg;
+
+    if (Dev == NULL)
+        return 0;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        Dev->PmgrBase, Dev->PmgrLength, Offset, sizeof(ULONG));
+    if (reg == NULL)
+        return 0;
+    return READ_REGISTER_ULONG(reg);
 }
 
 NTSTATUS
@@ -137,16 +208,25 @@ AgxkmdKernelPagesAllocate(SIZE_T Size, BOOLEAN Cached,
 
     low.QuadPart = 0;
     high.QuadPart = 0x0000ffffffffffffull;
-    skip.QuadPart = 0;
+    /* Asahi's shmem allocator gives the GPU one physically contiguous
+     * 16-KiB page at a time, not one physically contiguous span for an
+     * entire channel. Ask Windows for the same contract explicitly: with
+     * REQUIRE_CONTIGUOUS_CHUNKS, SkipBytes is the chunk size and each
+     * returned 16-KiB UAT page is aligned and physically contiguous. */
+    skip.QuadPart = NTASI_AGX_UAT_PAGE_SIZE;
     cacheType = Cached ? MmCached : MmNonCached;
     windowsPagesPerUatPage = NTASI_AGX_UAT_PAGE_SIZE / PAGE_SIZE;
     for (uint32_t attempt = 0;
          attempt < AGXKMD_KERNEL_ALLOCATION_RETRIES; attempt++) {
         BOOLEAN allValid = TRUE;
 
+        /* The allocation flag above is the OS-level guarantee. Keep the
+         * explicit PFN validation below as a defense-in-depth check before
+         * any page is published to the AGX UAT. */
         Allocation->Mdl = MmAllocatePagesForMdlEx(
             low, high, skip, Size, cacheType,
-            MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_PREFER_CONTIGUOUS);
+            MM_ALLOCATE_FULLY_REQUIRED |
+                MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
         if (Allocation->Mdl == NULL)
             continue;
         if (MmGetMdlByteCount(Allocation->Mdl) < Size) {
@@ -357,7 +437,10 @@ AgxkmdRtkitValidateResources(PAGXKMD_DEVICE_CONTEXT Dev)
         return STATUS_INVALID_PARAMETER;
     if (!Dev->HardwarePresent || Dev->AscCpuBase == NULL ||
         Dev->AscMailboxBase == NULL || Dev->AscHw == NULL ||
-        Dev->AscCpuLength < NTASI_ASC_CPU_CONTROL + sizeof(uint32_t))
+        Dev->AscCpuLength < NTASI_ASC_CPU_CONTROL + sizeof(uint32_t) ||
+        Dev->AscCpuLength <
+            (SIZE_T)NTASI_AGX_T6020_MAILBOX_OFFSET +
+                (SIZE_T)NTASI_AGX_T6020_MAILBOX_SIZE)
         return STATUS_DEVICE_NOT_READY;
     mailboxLast = Dev->AscHw->i2a_recv1;
     if (Dev->AscHw->a2i_send1 > mailboxLast)
@@ -391,7 +474,56 @@ AgxkmdRtkitPlatformStartAsc(PAGXKMD_DEVICE_CONTEXT Dev)
                                 Dev, AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_ASC_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    /*
+     * THE RELEASE BOUNDARY, RECORDED WITHOUT CHANGING IT.
+     *
+     * The cap-13 J414s failure accepts CPU_CONTROL.RUN but never emits an
+     * RTKit HELLO. The old record sampled only after the 200 ms handshake
+     * budget and therefore could not say what state Windows inherited, or
+     * whether GFX moved at the write itself. Keep these loads immediately
+     * adjacent to the Asahi-shaped RMW below: no delay, retry, reset, FIFO
+     * drain, or decision depends on their values.
+     */
+    Dev->StartTelemetry.asc_start_cpu_control_before =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_CONTROL);
+    Dev->StartTelemetry.asc_start_cpu_status_before =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_STATUS);
+    Dev->StartTelemetry.asc_start_a2i_control_before =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->a2i_control);
+    Dev->StartTelemetry.asc_start_i2a_control_before =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->i2a_control);
+    Dev->StartTelemetry.asc_start_pmgr_gpx =
+        AgxkmdPmgrRead32ForTelemetry(
+            Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_GPX_PS_OFFSET);
+    Dev->StartTelemetry.asc_start_pmgr_afr =
+        AgxkmdPmgrRead32ForTelemetry(
+            Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_AFR_PS_OFFSET);
+    Dev->StartTelemetry.asc_start_pmgr_gfx =
+        AgxkmdPmgrRead32ForTelemetry(
+            Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_GFX_PS_OFFSET);
+    /* macOS's driver writes SGX+0xd14000 = 0x70001 (read first, then write)
+     * immediately before starting gfx-asc -- measured in its MMIO trace, and
+     * reproduced by m1n1's python AGX stack in poke_sgx() on every start.
+     * Neither m1n1's C boot path nor this driver ever did it. Semantics
+     * unknown; candidates are a geometry/tiler frontend enable, which fits a
+     * TA that accepts work and never executes while compute runs fine. */
+    if (Dev->SgxBase != NULL &&
+        Dev->SgxLength >= 0xd14000u + sizeof(ULONG)) {
+        (VOID)READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->SgxBase + 0xd14000u));
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->SgxBase + 0xd14000u), 0x70001u);
+    }
     ntasi_asc_cpu_start(&Dev->AscTransport);
+    Dev->StartTelemetry.asc_start_cpu_control_after =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_CONTROL);
+    Dev->StartTelemetry.asc_start_cpu_status_after =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_STATUS);
+    Dev->StartTelemetry.asc_start_a2i_control_after =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->a2i_control);
+    Dev->StartTelemetry.asc_start_i2a_control_after =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->i2a_control);
     /* Start is a posted CPU-control MMIO write. Record ownership before any
      * later UAT/RTKit operation can fail, then read back the start bit. */
     Dev->AscCpuStarted = TRUE;
@@ -441,6 +573,14 @@ AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_AGX_RTKIT_TRANSPORT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* The GPU ASC was released exactly once while GFX was forced ACTIVE,
+     * before this RTKit transport was constructed. This is Asahi's GPU
+     * ownership boundary: wait for firmware HELLO without touching
+     * CPU_CONTROL again and without sending IOP INIT first. WAKE is only for
+     * a previously booted RTKit peer and is wrong here; on J414s 0.8.18 it
+     * tried to enqueue INIT into the inherited full A2I FIFO. */
+    Dev->RtkitTransport.rtkit.boot_mode =
+        NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
     Dev->RtkitInitialized = TRUE;
     return STATUS_SUCCESS;
 }

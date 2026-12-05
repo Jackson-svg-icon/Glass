@@ -104,6 +104,32 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertFalse(params["xhc2"])
         self.assertFalse(params["usb3_right"])
 
+    def test_boot_gpu_initdata_opt_in_reaches_rpc(self):
+        args = build_parser().parse_args([
+            "boot", "start", "--profile", "internal-storage",
+            "--gpu-initdata",
+        ])
+        client = Mock()
+        client.request.return_value = {"state": "running"}
+
+        execute(args, client)
+
+        method, params = client.request.call_args.args
+        self.assertEqual(method, "boot.start")
+        self.assertTrue(params["gpu_initdata"])
+
+    def test_boot_gpu_initdata_defaults_on(self):
+        args = build_parser().parse_args([
+            "boot", "validate", "--profile", "internal-storage",
+        ])
+        client = Mock()
+        client.request.return_value = {"valid": True}
+
+        execute(args, client)
+
+        _, params = client.request.call_args.args
+        self.assertTrue(params["gpu_initdata"])
+
     def test_hidden_xhc2_never_arms_right_usb3(self):
         args = build_parser().parse_args(["boot", "validate", "--no-xhc2"])
         client = Mock()
@@ -123,9 +149,55 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertEqual(execute(args, client), {"lines": ["ok"]})
         client.request.assert_called_once_with("boot.tail", {"lines": 12})
 
-    def test_no_gpu_flag_is_not_exposed(self):
-        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            build_parser().parse_args(["boot", "run", "--no-gpu"])
+    def test_hv_state_requests_all_cpu_symbolized_capture(self):
+        client = Mock()
+        client.request.return_value = {"value": {"cpus": []}}
+        args = build_parser().parse_args([
+            "hv", "state", "--all", "--symbols", "--max-frames", "32",
+            "--timeout", "240",
+        ])
+
+        self.assertEqual(execute(args, client), {"value": {"cpus": []}})
+        client.request.assert_called_once_with(
+            "hv.call",
+            {
+                "scope": "debug",
+                "method": "win_cpu_states",
+                "args": [True, 32],
+                "timeout": 240.0,
+            },
+            timeout=240.0,
+        )
+
+    def test_boot_exact_artifact_paths_are_rpc_strings(self):
+        client = Mock()
+        client.request.return_value = {"valid": True}
+        args = build_parser().parse_args([
+            "boot", "validate", "--profile", "internal-storage",
+            "--m1n1-artifacts", "/sealed/m1n1/artifacts",
+            "--mu-artifacts", "/sealed/mu/artifacts",
+        ])
+
+        execute(args, client)
+
+        _, params = client.request.call_args.args
+        self.assertEqual(params["m1n1_artifacts"], "/sealed/m1n1/artifacts")
+        self.assertEqual(params["mu_artifacts"], "/sealed/mu/artifacts")
+
+    def test_boot_gpu_initdata_opt_out_reaches_rpc(self):
+        args = build_parser().parse_args([
+            "boot", "run", "--no-gpu-initdata",
+        ])
+        client = Mock()
+        with patch(
+            "auroradbg.cli._request_with_progress",
+            return_value={"prepared": True},
+        ) as request:
+            execute(args, client)
+
+        method, params = request.call_args.args[1:3]
+        self.assertEqual(method, "boot.run")
+        self.assertFalse(params["gpu_initdata"])
 
     def test_vdm_exposes_only_plain_normal_reboot(self):
         args = build_parser().parse_args(["vdm", "reboot"])

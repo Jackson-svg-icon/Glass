@@ -15,28 +15,41 @@ INTERNAL = REPO / "tools" / "internal" / "driver"
 
 DRIVERS = {
     "agx-gpu": "AppleAgxGpu",
+    "agx-wddm": "AppleAgxWddm",
     "aop-audio": "AppleAopAudio",
+    # Portable AOP bus design/core. It is not an installable FDO yet;
+    # aop-audio and lid-angle still bind their standalone ACPI devices.
+    "aop-bus": "AppleAopBus",
     "bcm-bluetooth": "AppleBcmBluetooth",
     "bcm-common": "AppleBcmCommon",
     "bcm-wifi": "AppleBcmWifi",
+    "centauri-wireless": "AppleCentauriCommon",
+    "centauri-platform": "AppleCentauriCommon",
     "clk": "AppleClk",
     "cpu-freq": "AppleCpuFreq",
     "dapf": "AppleDapf",
     "dart": "AppleDart",
-    "dcp": "AppleDcp",
+    "display": "AppleDisplay",
     "efuse": "AppleEfuse",
     "gpio": "AppleGpio",
     "gpu": "AppleGpu",
     "i2c": "AppleI2c",
     "isp": "AppleIsp",
     "kbd-backlight": "AppleKbdBacklight",
+    "lid-angle": "AppleLidAngle",
     "mca-audio": "AppleMcaAudio",
     "mtp-hid": "AppleMtpHid",
     "nvme": "AppleNvme",
     "pcie": "ApplePcie",
     "pmgr": "ApplePmgr",
     "rtkit": "AppleRtkit",
+    # The SD card reader has two mutually exclusive packages.  "sdhc" is an
+    # upper filter that leaves inbox sdbus.sys as the function driver and is
+    # now a diagnostic instrument only; "sdhost" REPLACES sdbus with an
+    # sdport.sys miniport and is the fix.  Install exactly one -- see
+    # drivers/AppleSdHost/README.md.
     "sdhc": "AppleSdhc",
+    "sdhost": "AppleSdHost",
     "serial": "AppleSerial",
     "sio": "AppleSio",
     "smc": "AppleSmc",
@@ -58,19 +71,24 @@ HOST_BUILD = {
     "aic-hal": "build-aic2-halext-macos.sh",
     "bcm-bluetooth": "build-apple-bcm-bluetooth-macos.sh",
     "bcm-wifi": "build-apple-bcm-wifi-macos.sh",
+    "centauri-wireless": "build-apple-centauri.py",
+    "centauri-platform": "build-apple-centauri.py",
     "dart": "build-apple-dart-macos.sh",
     "nvme": "build-apple-nvme-macos.sh",
 }
 
 PACKAGE = {
+    "agx-wddm": "build-apple-agx-wddm-package.sh",
     "aop-audio": "build-apple-aop-audio-package.sh",
     "bcm-wireless": "build-apple-bcm-wireless-pair-package.sh",
     "dart": "build-apple-dart-package.sh",
+    "display": "build-apple-display-package.sh",
     "isp": "build-apple-isp-package.sh",
     "kbd-backlight": "build-apple-kbd-backlight-package.sh",
     "mca-audio": "build-apple-mca-audio-package.sh",
     "mtp-hid": "build-apple-mtp-hid-package.sh",
     "sdhc": "build-apple-sdhc-filter-macos.sh",
+    "sdhost": "build-apple-sdhost-package.sh",
     "serial": "build-apple-serial-package.sh",
     "smc-battery": "build-apple-smc-battery-package.sh",
     "smc-gpio": "build-apple-smc-gpio-package.sh",
@@ -79,8 +97,12 @@ PACKAGE = {
 }
 
 VERIFY = {
+    "agx-wddm": "verify-apple-agx-wddm-package.sh",
     "bcm-wireless": "verify-apple-bcm-wireless-pair-package.sh",
+    "centauri-wireless": "verify-apple-centauri.py",
+    "centauri-platform": "verify-apple-centauri.py",
     "dart": "verify-apple-dart-package.sh",
+    "display": "verify-apple-display-package.sh",
     "kbd-backlight": "verify-apple-kbd-backlight-package.sh",
     "mtp-hid": "verify-apple-mtp-hid-package.py",
     "nvme": "verify-apple-nvme-package.sh",
@@ -92,6 +114,8 @@ VERIFY = {
 
 TEST = {
     "bcm-wireless": "test-apple-bcm-wireless-core.sh",
+    "centauri-wireless": "../../../tests/e2e/centauri-build.py",
+    "centauri-platform": "../../../tests/e2e/centauri-platform.py",
 }
 
 

@@ -4,8 +4,14 @@
 Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
-Provider = %ProviderName%
-DriverVer = 08/02/2026,0.28.0.0
+; Production contract:
+; - complete association from firmware events, then report ASSOCIATION_RESULT,
+;   link state, M3, and CONNECT_COMPLETE;
+; - keep CONNECT_COMPLETE before EAPOL key installation;
+; - synthesize association IEs only when firmware does not provide them;
+; - translate between Native Wi-Fi frames and firmware Ethernet frames;
+; - use one TX queue and serialize PTK/GTK firmware writes.
+DriverVer = 08/20/2026,0.148.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 
@@ -63,6 +69,7 @@ AppleBcmWifi.sys = 1,,
 Include = netvwifibus.inf
 Needs = VWiFiBus.CopyFiles
 CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
 Characteristics = 0x84
 BusType = 5
 *IfType = 71
@@ -82,6 +89,7 @@ AddReg = PhysicalTransportPolicy, Device_InterruptPolicy, Device_FirmwarePolicy
 Include = netvwifibus.inf
 Needs = VWiFiBus.CopyFiles
 CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
 Characteristics = 0x84
 BusType = 5
 *IfType = 71
@@ -96,6 +104,23 @@ NumberOfNetworkInterfaces = 1
 
 [Synthetic_Install.NT.HW]
 AddReg = SyntheticTransportPolicy, Device_InterruptPolicy
+
+; The native-802.11 Ndi bind-media declaration -- the load-bearing line for
+; WlanSvc visibility. WITHOUT it the interface advertises NO bind-media, so the
+; NDIS bind engine (NetSetupSvc) computes ZERO nwifi (Native WiFi LWF) bindings:
+; the mandatory filter never attaches, the operational WiFiCx adapter never
+; reaches WlanSvc, and "netsh wlan show interfaces" reports no wireless interface
+; even though every driver layer is up (firmware, CLM, caps, queues). LowerRange
+; "wlan" is exactly what nwifi's FilterMediaTypes matches (netnwifi.inf). Every
+; native-802.11 miniport and the Microsoft WiFiCx sample ship this verbatim; it
+; must live in the MAIN install section (HKR -> the class/software key), not .HW.
+; The bind-media is stamped into NetworkSetup2 at INSTALL time, so a fresh
+; (re)install of the package is required for it to take -- a runtime registry
+; add to Ndi does not re-trigger the stamp.
+[NativeWifiNdiReg]
+HKR, Ndi,            Service,    0, "AppleBcmWifi"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet"
 
 [PhysicalTransportPolicy]
 HKR,,"SyntheticTransport",0x00010001,0

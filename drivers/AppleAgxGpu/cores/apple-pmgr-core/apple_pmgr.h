@@ -172,6 +172,7 @@ struct apple_pmgr_gpu_power {
     bool active;
     bool committed;
     bool recovery_required;
+    bool auto_enabled;
     bool afr_written;
     bool gfx_written;
     uint32_t inherited_afr;
@@ -220,6 +221,9 @@ enum apple_pmgr_gpu_up_step {
     /* A restore failed on an abort path; ownership is RECOVERY_REQUIRED. */
     APPLE_PMGR_GPU_UP_STEP_ROLLBACK = 14,
     APPLE_PMGR_GPU_UP_STEP_COMPLETE = 15,
+    /* Retired after hardware proved a GFX reset invalidates the GPU firmware
+     * handoff. Published value 16 remains reserved and must not be reused. */
+    APPLE_PMGR_GPU_UP_STEP_GFX_RESET = 16,
 };
 
 /*
@@ -249,7 +253,10 @@ struct apple_pmgr_gpu_trace {
 /*
  * Execute the DT-pinned dependency sequence through caller-owned accessors.
  * Power-up validates GPX without writing it, transactionally programs AFR's
- * downstream-DT PS_MIN=4 policy, then activates AFR and GFX.
+ * downstream-DT PS_MIN=4 policy, then forces AFR and GFX ACTIVE with auto-PM
+ * disabled. The caller starts the firmware without resetting its iBoot/Mu
+ * handoff state, enables child-before-parent auto-PM only after RTKit proves
+ * the ASC is executing, then commits ownership.
  * Power-down sends Linux's exact target-zero request to GFX then AFR; AFR's
  * inherited PS_MIN=4 remains programmed and supplies the hardware clamp.
  * GPX is never written. A partial failure restores the full inherited
@@ -263,9 +270,62 @@ int apple_pmgr_gpu_power_up(const struct apple_pmgr_gpu_io *io,
 int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
                                    struct apple_pmgr_gpu_power *power,
                                    struct apple_pmgr_gpu_trace *trace);
+/* Enable Linux-style hardware auto-PM only after the ASC CPU has been
+ * released while both domains are still forced ACTIVE. */
+int apple_pmgr_gpu_enable_auto(const struct apple_pmgr_gpu_io *io,
+                               struct apple_pmgr_gpu_power *power);
 int apple_pmgr_gpu_power_commit(struct apple_pmgr_gpu_power *power);
 int apple_pmgr_gpu_power_abort(const struct apple_pmgr_gpu_io *io,
                                struct apple_pmgr_gpu_power *power);
+/*
+ * Reconcile software state with a domain that is ALREADY powered.
+ *
+ * After a PnP stop/start the adapter object is new, so `power` reads
+ * "inactive" while GFX/AFR are still ACTIVE from the previous instance --
+ * and every entry point here refuses that shape: power_up() runs its
+ * activate sequence against already-active domains and ends in a rollback it
+ * cannot complete (measured trace step 14 ROLLBACK, rc -6
+ * RECOVERY_REQUIRED, which the miniport reports as
+ * CM_PROB_FAILED_POST_START on every disable/enable), and power_down()
+ * refuses outright because !power->active.
+ *
+ * This adopts the live domains into `power` so the ordinary power_down() ->
+ * power_up() cycle becomes legal.  That cycle is what actually restarts the
+ * GPU: the AGX firmware boots once per power cycle, so a restart MUST gate
+ * GFX and bring it back rather than reuse a firmware that never saw reset.
+ * Returns OK whenever the domains were readable, with *adopted telling the
+ * caller whether anything was adopted; INVALID/IO on a bad argument or read.
+ * The "nothing to adopt" case must NOT be reported through the result code:
+ * APPLE_PMGR_TRANSITION_EMPTY belongs to the domain-change phase enum and its
+ * value is 0, identical to APPLE_PMGR_TRANSITION_OK, so a caller comparing
+ * against OK cannot tell the two apart.
+ */
+/*
+ * Drive one domain to `target_mode` with an explicit poll budget, and publish
+ * the last snapshot read.
+ *
+ * The ordinary path deliberately mirrors Linux's pmgr-pwrstate 100us budget,
+ * which is correct for a domain nobody else has touched.  It is NOT enough
+ * after the AGX firmware has run: the firmware leaves GFX under auto-PM and
+ * clock-gated (measured 0x1f00084f -- target ACTIVE, actual CLKGATE, BUSY and
+ * AUTO_ENABLE set), and bringing that back takes longer than 100us, so the
+ * activate times out, its rollback also times out, and the restart dies as
+ * RECOVERY_REQUIRED.  Escalating to a larger budget is only ever done after
+ * the parity path has already failed, so the cold-boot sequence is unchanged.
+ *
+ * Returns OK, TIMEOUT, BLOCKED (invalid target mode in the register) or IO.
+ */
+int apple_pmgr_gpu_drive_bounded(const struct apple_pmgr_gpu_io *io,
+                                 enum apple_pmgr_gpu_domain domain,
+                                 uint8_t target_mode,
+                                 uint32_t timeout_us,
+                                 uint32_t interval_us,
+                                 uint32_t *observed);
+
+int apple_pmgr_gpu_power_adopt_active(const struct apple_pmgr_gpu_io *io,
+                                      struct apple_pmgr_gpu_power *power,
+                                      bool *adopted);
+
 int apple_pmgr_gpu_power_down(const struct apple_pmgr_gpu_io *io,
                               struct apple_pmgr_gpu_power *power);
 

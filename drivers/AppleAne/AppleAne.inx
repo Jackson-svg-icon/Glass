@@ -1,0 +1,69 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAne.inx - Apple M5 (T8142 / J813) H17 Neural Engine MCDM NPU Driver
+;
+; Registers under Class=ComputeAccelerator ({f01a9d53-3ff6-48d2-9f97-c8a7004be10c})
+; with DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU ({D46140C4-ADD7-451B-9E56-06FE8C3B58ED})
+; so Windows 11 DXCore and Task Manager recognize and display the Apple Neural
+; Engine natively as an NPU.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ComputeAccelerator
+ClassGuid   = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Provider    = %ProviderName%
+DriverVer   = 12/04/2026,0.2.2.0
+CatalogFile = AppleAne.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAne.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA8145
+%AppleAne.DeviceDesc% = AppleAne_Device, ROOT\APPLEANE
+
+[AppleAne_Device.NT]
+FeatureScore = F6
+CopyFiles    = AppleAne_CopyFiles
+AddReg       = AppleAne_AddReg
+
+[AppleAne_CopyFiles]
+AppleAne.sys
+
+[AppleAne_AddReg]
+; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
+HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine (H17)"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 ANE (T8142 H17)"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H17 RTKit"
+
+[AppleAne_Device.NT.Services]
+AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
+
+[AppleAne_Service_Inst]
+DisplayName    = %AppleAne.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\AppleAne.sys
+
+[Strings]
+ProviderName        = "Aurora Silicon"
+ManufacturerName    = "Aurora Silicon"
+DiskName            = "Aurora Silicon Apple Neural Engine Driver Disk"
+AppleAne.DeviceDesc = "Apple Neural Engine (H17)"
+AppleAne.ServiceDesc= "Apple Neural Engine MCDM NPU Driver"
+REG_MULTI_SZ        = 0x00010000
+REG_SZ              = 0x00000000
+REG_DWORD           = 0x00010001

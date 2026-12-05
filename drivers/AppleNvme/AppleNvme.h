@@ -16,6 +16,10 @@
 #define APPLE_NVME_MAILBOX_OFFSET       0x8000u
 #define APPLE_NVME_MAILBOX_REQUIRED     0x8840u
 #define APPLE_NVME_NVME_REQUIRED        0x28124u
+/* Mu publishes reg[9] from an ASC wrapper v6 `nvme-secure-bar` node as the
+ * fourth ACPI memory range.  Require the complete firmware-described BAR so
+ * a truncated resource can never be mistaken for this hardware contract. */
+#define APPLE_NVME_NVME_CTRL_REQUIRED   0x10000u
 #define APPLE_NVME_SART_V02_REQUIRED    0x80u
 #define APPLE_NVME_SART_V3_REQUIRED     0xc0u
 #define APPLE_NVME_PMGR_RESET_REQUIRED  0x4u
@@ -44,9 +48,22 @@
 #define APPLE_NVME_MMIO_BLOCK_NVME      3u
 #define APPLE_NVME_MMIO_BLOCK_SART      4u
 #define APPLE_NVME_DMA_POOL_SIZE        (16u * 1024u * 1024u)
+/*
+ * Crash StorPort cannot allocate the normal 16 MiB common buffer.  Reserve a
+ * small, physically contiguous dump region during the live boot instead.
+ * 128 KiB covers the current worst-case controller layout even when the
+ * region begins 12 KiB short of the required 16 KiB queue alignment:
+ * separate admin/I/O SQs, CQs and TCBs, two PRP-list pages, and Identify.
+ * The dump path adopts the already-running RTKit session and therefore never
+ * allocates crashlog/syslog/IOReport buffers from this region.
+ */
+#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
 #define APPLE_NVME_PRP_LIST_PAGES       2u
+#define APPLE_NVME_ASYNC_MAX_SLOTS      64u
+#define APPLE_NVME_ASYNC_COMP_RING      128u
+#define APPLE_NVME_ASYNC_COMP_MASK      (APPLE_NVME_ASYNC_COMP_RING - 1u)
 #define APPLE_NVME_POLL_LIMIT           2000000u
 #define APPLE_NVME_ASC_STOP_SETTLE_POLLS 1000u
 #define APPLE_NVME_NAMESPACE_ID         1u
@@ -108,15 +125,18 @@ typedef struct _APPLE_NVME_ADAPTER {
     PUCHAR CpuBase;
     PUCHAR MailboxBase;
     PUCHAR NvmeBase;
+    PUCHAR NvmeCtrlBase;
     PUCHAR SartBase;
     PUCHAR PmgrPowerBase[APPLE_NVME_PMGR_DOMAIN_COUNT];
     /* Physical addresses, retained so bring-up can validate them pre-write. */
     ULONGLONG PmgrPowerPhysical[APPLE_NVME_PMGR_DOMAIN_COUNT];
     ULONG CpuLength;
     ULONG NvmeLength;
+    ULONG NvmeCtrlLength;
     ULONG SartLength;
     ULONG PmgrPowerLength[APPLE_NVME_PMGR_DOMAIN_COUNT];
     enum apple_nvme_profile Profile;
+    const struct ntasi_ans_pmgr_soc_layout *PmgrSoc;
     const struct ntasi_ans_hw *NvmeHw;
     const struct ntasi_asc_hw *AscHw;
     const struct ntasi_sart_params *SartParams;
@@ -134,6 +154,14 @@ typedef struct _APPLE_NVME_ADAPTER {
     struct ntasi_apple_nvme_scsi_policy ScsiPolicy;
 
     BOOLEAN ResourcesMapped;
+    /*
+     * The crash-dump image is a separate copy of this miniport, entered above
+     * PASSIVE_LEVEL with no normal PnP services.  Keep the mode in adapter
+     * state so every callback can refuse normal-only work (passive init,
+     * RTKit allocation, bus restart, and interrupt synchronization).
+     */
+    BOOLEAN CrashDumpMode;
+    UCHAR DumpMode;
     /*
      * HwPassiveInitialize was entered, i.e. bring-up actually ran.
      *
@@ -232,6 +260,7 @@ typedef struct _APPLE_NVME_ADAPTER {
      * fingerprint mismatch is checkable offline instead of costing a boot. */
     ULONGLONG AscAperturePhysical;
     ULONGLONG NvmeAperturePhysical;
+    ULONGLONG NvmeCtrlAperturePhysical;
     ULONGLONG SartAperturePhysical;
     ULONG AccessRangeMemoryMask;
     ULONG PmgrWordUsable;
@@ -399,6 +428,25 @@ typedef struct _APPLE_NVME_ADAPTER {
      * why a StorPort miniport can nonetheless reach PLUGPLAY_REGKEY_DRIVER.
      */
     struct apple_nvme_start_telemetry_v1 StartTelemetry;
+
+    /*
+     * Async interrupt-driven QD<=64 full-duplex I/O state (normal mode only;
+     * CrashDumpMode stays on the synchronous tag-0 path inside DumpRegion).
+     */
+    volatile LONG AsyncIoActive;
+    ULONG AsyncSlotCount;
+    volatile LONG64 AsyncFreeMask;
+    volatile LONG AsyncInFlightCount;
+    ULONG AsyncSubmitCount;
+    struct ntasi_ans_prp_list_page
+        AsyncPrpLists[APPLE_NVME_ASYNC_MAX_SLOTS][APPLE_NVME_PRP_LIST_PAGES];
+    PSCSI_REQUEST_BLOCK AsyncSlotSrb[APPLE_NVME_ASYNC_MAX_SLOTS];
+    BOOLEAN AsyncSlotIsFlush[APPLE_NVME_ASYNC_MAX_SLOTS];
+    STOR_DPC AsyncCompDpc;
+    struct ntasi_ans_io_completion AsyncCompRing[APPLE_NVME_ASYNC_COMP_RING];
+    volatile LONG AsyncCompHead;
+    volatile LONG AsyncCompTail;
+    volatile LONG AsyncCompDraining;
 } APPLE_NVME_ADAPTER, *PAPPLE_NVME_ADAPTER;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -407,5 +455,6 @@ HW_INITIALIZE AppleNvmeHwInitialize;
 HW_PASSIVE_INITIALIZE_ROUTINE AppleNvmeHwPassiveInitialize;
 HW_STARTIO AppleNvmeHwStartIo;
 HW_INTERRUPT AppleNvmeHwInterrupt;
+HW_DPC_ROUTINE AppleNvmeAsyncCompletionDpc;
 HW_RESET_BUS AppleNvmeHwResetBus;
 HW_ADAPTER_CONTROL AppleNvmeHwAdapterControl;

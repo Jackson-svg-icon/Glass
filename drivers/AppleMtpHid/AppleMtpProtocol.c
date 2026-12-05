@@ -369,12 +369,16 @@ AppleMtpBuildResetInterfacePacket(
     uint8_t Sequence,
     uint8_t TargetInterface,
     uint8_t State,
+    uint8_t Method,
+    uint8_t Phase,
+    uint32_t Status,
     uint8_t *Output,
     size_t OutputCapacity,
     size_t *OutputLength
     )
 {
-    uint8_t payload[4];
+    uint8_t payload[9];
+    size_t payloadLength;
 
     if (TargetInterface == APPLE_MTP_INTERFACE_COMM ||
         TargetInterface >= APPLE_MTP_MAX_INTERFACES)
@@ -382,13 +386,30 @@ AppleMtpBuildResetInterfacePacket(
     if (State != 0U && State != 2U)
         return AppleMtpUnsupportedMessage;
     payload[0] = APPLE_MTP_COMMAND_RESET_INTERFACE;
-    payload[1] = 1U;
+    payload[1] = Method;
     payload[2] = TargetInterface;
     payload[3] = State;
+    if (Method == APPLE_MTP_POWER_METHOD_DIRECT) {
+        if (Phase != APPLE_MTP_POWER_PHASE_WILL_CHANGE || Status != 0U)
+            return AppleMtpUnsupportedMessage;
+        payloadLength = 4U;
+    } else if (Method == APPLE_MTP_POWER_METHOD_TRANSACTIONAL) {
+        if (Phase != APPLE_MTP_POWER_PHASE_WILL_CHANGE &&
+            Phase != APPLE_MTP_POWER_PHASE_HAS_CHANGED)
+            return AppleMtpUnsupportedMessage;
+        payload[4] = Phase;
+        payload[5] = (uint8_t)(Status & 0xffU);
+        payload[6] = (uint8_t)((Status >> 8) & 0xffU);
+        payload[7] = (uint8_t)((Status >> 16) & 0xffU);
+        payload[8] = (uint8_t)((Status >> 24) & 0xffU);
+        payloadLength = 9U;
+    } else {
+        return AppleMtpUnsupportedMessage;
+    }
     return AppleMtpBuildMessagePacket(
         APPLE_DOCKCHANNEL_CHANNEL_COMMAND, Sequence,
         APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
-        AppleMtpSetReport, 0U, payload, sizeof(payload), Output,
+        AppleMtpSetReport, 0U, payload, payloadLength, Output,
         OutputCapacity, OutputLength);
 }
 
@@ -490,7 +511,10 @@ AppleMtpParseControlCommand(
         return AppleMtpSuccess;
 
     case APPLE_MTP_COMMAND_RESET_INTERFACE:
-        if (Message->PayloadLength != 4U || payload[1] != 1U)
+        if ((Message->PayloadLength != 4U ||
+             payload[1] != APPLE_MTP_POWER_METHOD_DIRECT) &&
+            (Message->PayloadLength != 9U ||
+             payload[1] != APPLE_MTP_POWER_METHOD_TRANSACTIONAL))
             return AppleMtpMalformedMessage;
         if (payload[2] == APPLE_MTP_INTERFACE_COMM ||
             payload[2] >= APPLE_MTP_MAX_INTERFACES)
@@ -500,6 +524,20 @@ AppleMtpParseControlCommand(
         View->Kind = AppleMtpControlCommandReset;
         View->TargetInterface = payload[2];
         View->ResetState = payload[3];
+        View->PowerMethod = payload[1];
+        if (payload[1] == APPLE_MTP_POWER_METHOD_DIRECT) {
+            View->PowerPhase = APPLE_MTP_POWER_PHASE_WILL_CHANGE;
+            View->PowerStatus = 0U;
+            return AppleMtpSuccess;
+        }
+        if (payload[4] != APPLE_MTP_POWER_PHASE_WILL_CHANGE &&
+            payload[4] != APPLE_MTP_POWER_PHASE_HAS_CHANGED)
+            return AppleMtpUnsupportedMessage;
+        View->PowerPhase = payload[4];
+        View->PowerStatus = (uint32_t)payload[5] |
+                            ((uint32_t)payload[6] << 8) |
+                            ((uint32_t)payload[7] << 16) |
+                            ((uint32_t)payload[8] << 24);
         return AppleMtpSuccess;
 
     case APPLE_MTP_COMMAND_ACK_GPIO:

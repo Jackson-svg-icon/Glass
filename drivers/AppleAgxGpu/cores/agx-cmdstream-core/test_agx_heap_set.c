@@ -232,6 +232,188 @@ static void test_compact_allocation_retire(void)
     free(tx);
 }
 
+static void test_unobserved_publication_reuse(void)
+{
+    struct ntasi_agx_heap_set set;
+    struct ntasi_agx_heap_transaction *tx;
+    struct ntasi_agx_heap_transaction_allocation allocation;
+    struct ntasi_agx_heap_transaction_allocation private_allocation;
+    struct ntasi_agx_heap_transaction_allocation shared_allocation;
+    enum ntasi_agx_heap_node_state state;
+    uint32_t iteration;
+    uint32_t item;
+
+    tx = calloc(1, sizeof(*tx));
+    check(tx != NULL &&
+              ntasi_agx_heap_set_init(&set, NULL) == NTASI_AGX_HEAP_SET_OK,
+          "initialize unobserved-publication reuse fixture");
+    check(ntasi_agx_heap_transaction_begin(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, tx, NTASI_AGX_HEAP_PRIVATE, 1, 0x100, 0x80,
+                  &private_allocation) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, tx, NTASI_AGX_HEAP_SHARED, 2, 0x100, 0x80,
+                  &shared_allocation) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_publish(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+          "publish atomic unobserved-discard fixture");
+    tx->tokens[NTASI_AGX_HEAP_SHARED][0].generation++;
+    check(ntasi_agx_heap_transaction_discard_unobserved(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_ERR_HEAP &&
+              ntasi_agx_heap_lookup(
+                  &set.heaps[NTASI_AGX_HEAP_PRIVATE],
+                  private_allocation.allocation.token, NULL, &state) ==
+                  NTASI_AGX_HEAP_OK &&
+              state == NTASI_AGX_HEAP_NODE_PUBLISHED,
+          "stale later heap prevents partial unobserved discard");
+    tx->tokens[NTASI_AGX_HEAP_SHARED][0] =
+        shared_allocation.allocation.token;
+    check(ntasi_agx_heap_transaction_discard_unobserved(&set, tx) ==
+              NTASI_AGX_HEAP_SET_OK,
+          "valid exact token set discards atomically");
+    for (iteration = 0; iteration < 128; iteration++) {
+        check(ntasi_agx_heap_transaction_begin(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+              "begin repeated unobserved publication");
+        for (item = 0; item < 8; item++)
+            check(ntasi_agx_heap_transaction_reserve(
+                      &set, tx, NTASI_AGX_HEAP_PRIVATE,
+                      (uint16_t)(item + 1u), 0x100, 0x80,
+                      &allocation) == NTASI_AGX_HEAP_SET_OK,
+                  "reserve repeated firmware-private queue backing");
+        check(ntasi_agx_heap_transaction_reserve(
+                  &set, tx, NTASI_AGX_HEAP_GPU_RO, 9, 0x100, 0x80,
+                  &allocation) == NTASI_AGX_HEAP_SET_OK &&
+                  ntasi_agx_heap_transaction_reserve(
+                      &set, tx, NTASI_AGX_HEAP_SHARED, 10, 0x100, 0x80,
+                      &allocation) == NTASI_AGX_HEAP_SET_OK &&
+                  ntasi_agx_heap_transaction_publish(&set, tx) ==
+                      NTASI_AGX_HEAP_SET_OK &&
+                  ntasi_agx_heap_transaction_discard_unobserved(&set, tx) ==
+                      NTASI_AGX_HEAP_SET_OK,
+              "discard repeated queue backing before firmware visibility");
+        check(set.heaps[NTASI_AGX_HEAP_PRIVATE].active_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_GPU_RO].active_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_GPU_RO].quarantine_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_SHARED].active_count == 0,
+              "unobserved discard leaves no active or quarantined nodes");
+    }
+    free(tx);
+}
+
+static void test_cache_flush_snapshot_boundary(void)
+{
+    struct ntasi_agx_heap_set set;
+    struct ntasi_agx_heap_transaction *old_tx;
+    struct ntasi_agx_heap_transaction *new_tx;
+    struct ntasi_agx_heap_transaction_allocation old_private;
+    struct ntasi_agx_heap_transaction_allocation old_gpu_ro;
+    struct ntasi_agx_heap_transaction_allocation new_private;
+    struct ntasi_agx_heap_transaction_allocation new_gpu_ro;
+    struct ntasi_agx_heap_garbage_snapshot snapshot;
+    enum ntasi_agx_heap_node_state state;
+
+    old_tx = calloc(1, sizeof(*old_tx));
+    new_tx = calloc(1, sizeof(*new_tx));
+    check(old_tx != NULL && new_tx != NULL &&
+              ntasi_agx_heap_set_init(&set, NULL) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_begin(&set, old_tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, old_tx, NTASI_AGX_HEAP_PRIVATE, 1, 0x100, 0x80,
+                  &old_private) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, old_tx, NTASI_AGX_HEAP_GPU_RO, 2, 0x200, 0x80,
+                  &old_gpu_ro) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_publish(&set, old_tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_retire(&set, old_tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_garbage_snapshot(&set, &snapshot) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              snapshot.private_count == 1 && snapshot.gpu_ro_count == 1 &&
+              snapshot.private_bytes == 0x100 &&
+              snapshot.gpu_ro_bytes == 0x200,
+          "snapshot exact pre-flush firmware-cache garbage");
+
+    /* Model an allocation retiring while DeviceControl is in flight.  It was
+     * not visible to the command's pre-publication snapshot and must survive
+     * this collection even though it is quarantined before the ack arrives. */
+    check(ntasi_agx_heap_transaction_begin(&set, new_tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, new_tx, NTASI_AGX_HEAP_PRIVATE, 3, 0x180, 0x80,
+                  &new_private) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, new_tx, NTASI_AGX_HEAP_GPU_RO, 4, 0x280, 0x80,
+                  &new_gpu_ro) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_publish(&set, new_tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_retire(&set, new_tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_garbage_collect(&set, &snapshot) ==
+                  NTASI_AGX_HEAP_SET_OK,
+          "acknowledged flush collects the captured prefix only");
+    check(ntasi_agx_heap_lookup(
+              &set.heaps[NTASI_AGX_HEAP_PRIVATE],
+              old_private.allocation.token, NULL, &state) ==
+                  NTASI_AGX_HEAP_ERR_STALE &&
+              ntasi_agx_heap_lookup(
+                  &set.heaps[NTASI_AGX_HEAP_GPU_RO],
+                  old_gpu_ro.allocation.token, NULL, &state) ==
+                  NTASI_AGX_HEAP_ERR_STALE &&
+              ntasi_agx_heap_lookup(
+                  &set.heaps[NTASI_AGX_HEAP_PRIVATE],
+                  new_private.allocation.token, NULL, &state) ==
+                  NTASI_AGX_HEAP_OK &&
+              state == NTASI_AGX_HEAP_NODE_QUARANTINED &&
+              ntasi_agx_heap_lookup(
+                  &set.heaps[NTASI_AGX_HEAP_GPU_RO],
+                  new_gpu_ro.allocation.token, NULL, &state) ==
+                  NTASI_AGX_HEAP_OK &&
+              state == NTASI_AGX_HEAP_NODE_QUARANTINED &&
+              set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count == 1 &&
+              set.heaps[NTASI_AGX_HEAP_GPU_RO].quarantine_count == 1,
+          "post-snapshot garbage remains quarantined for a later flush");
+
+    free(new_tx);
+    free(old_tx);
+}
+
+static void test_cache_flush_pressure(void)
+{
+    struct ntasi_agx_heap_set set;
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
+    bool flush_required = false;
+
+    memset(required, 0, sizeof(required));
+    check(ntasi_agx_heap_set_init(&set, NULL) == NTASI_AGX_HEAP_SET_OK,
+          "pressure set init");
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].active_count = 3u;
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count =
+        NTASI_AGX_HEAP_MAX_NODES - 3u;
+    required[NTASI_AGX_HEAP_PRIVATE] = 1u;
+    check(ntasi_agx_heap_garbage_flush_required(
+              &set, required, &flush_required) == NTASI_AGX_HEAP_SET_OK &&
+              flush_required,
+          "quarantined node pressure requires firmware cache flush");
+    required[NTASI_AGX_HEAP_PRIVATE] = 0u;
+    check(ntasi_agx_heap_garbage_flush_required(
+              &set, required, &flush_required) == NTASI_AGX_HEAP_SET_OK &&
+              !flush_required,
+          "no requested nodes does not require cache flush");
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].active_count =
+        NTASI_AGX_HEAP_MAX_NODES;
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count = 1u;
+    check(ntasi_agx_heap_garbage_flush_required(
+              &set, required, &flush_required) ==
+              NTASI_AGX_HEAP_SET_ERR_STATE,
+          "impossible heap accounting is rejected");
+}
+
 int main(void)
 {
     test_exact_classes();
@@ -240,6 +422,9 @@ int main(void)
     test_runtime_prefixes();
     test_abort_keeps_backing();
     test_compact_allocation_retire();
+    test_unobserved_publication_reuse();
+    test_cache_flush_snapshot_boundary();
+    test_cache_flush_pressure();
     printf("agx-heap-set: exact classes and cross-heap transaction passed\n");
     return 0;
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../AppleRtkitRuntimeCore.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,6 +110,7 @@ static uint64_t fake_mailbox_read64(void *opaque, uint32_t offset)
 }
 
 static void prepare_successful_boot(struct fake_runtime *fake);
+static void prepare_successful_boot_without_crashlog(struct fake_runtime *fake);
 
 static void fake_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 {
@@ -224,12 +226,21 @@ static uint64_t epmap(uint32_t bitmap, bool done)
     return message;
 }
 
+static uint64_t epmap_at(uint8_t base, uint32_t bitmap, bool done)
+{
+    uint64_t message = epmap(bitmap, done);
+
+    message |= (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
+    return message;
+}
+
 static uint64_t power(uint8_t type, enum ntasi_rtkit_power_state state)
 {
     return typed(type) | (uint64_t)state;
 }
 
-static void prepare_successful_boot(struct fake_runtime *fake)
+static void prepare_successful_boot_with_options(struct fake_runtime *fake,
+                                                 bool include_crashlog)
 {
     uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
                      NTASI_RTKIT_MIN_VERSION |
@@ -242,8 +253,9 @@ static void prepare_successful_boot(struct fake_runtime *fake)
 
     enqueue(fake, NTASI_RTKIT_EP_MGMT, hello);
     enqueue(fake, NTASI_RTKIT_EP_MGMT, epmap(endpoints, true));
-    enqueue(fake, NTASI_RTKIT_EP_CRASHLOG,
-            typed(1) | (UINT64_C(1) << 44));
+    if (include_crashlog)
+        enqueue(fake, NTASI_RTKIT_EP_CRASHLOG,
+                typed(1) | (UINT64_C(1) << 44));
     enqueue(fake, NTASI_RTKIT_EP_MGMT,
             power(7, NTASI_RTKIT_POWER_ON));
     /*
@@ -255,6 +267,16 @@ static void prepare_successful_boot(struct fake_runtime *fake)
      */
     enqueue(fake, NTASI_RTKIT_EP_MGMT,
             power(0x0b, NTASI_RTKIT_POWER_ON));
+}
+
+static void prepare_successful_boot(struct fake_runtime *fake)
+{
+    prepare_successful_boot_with_options(fake, true);
+}
+
+static void prepare_successful_boot_without_crashlog(struct fake_runtime *fake)
+{
+    prepare_successful_boot_with_options(fake, false);
 }
 
 static void test_boot_service_and_sleep(void)
@@ -361,6 +383,41 @@ static void test_boot_service_and_sleep(void)
               runtime.ioreport.cpu_address == NULL &&
               runtime.oslog.cpu_address == NULL,
           "shared system buffers released and cleared");
+}
+
+static void test_sleep_drains_interleaved_application_messages(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+
+    memset(&fake, 0, sizeof(fake));
+    prepare_successful_boot(&fake);
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "sleep-app ASC init");
+    check(ntasi_rtkit_runtime_init(
+              &runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+          "sleep-app runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == 0,
+          "sleep-app boot succeeds");
+
+    /* m1n1's shutdown loop consumes non-system traffic while it waits for
+     * each power acknowledgement. A final AGX RX doorbell is therefore not a
+     * protocol error and cannot prevent the no-DMA boundary. */
+    enqueue(&fake, NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT,
+            UINT64_C(0x4200000000000001));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(0x0b, NTASI_RTKIT_POWER_QUIESCED));
+    enqueue(&fake, NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT + 1u,
+            UINT64_C(0x4200000000000002));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(7, NTASI_RTKIT_POWER_SLEEP));
+    check(ntasi_rtkit_runtime_sleep_drain_application(&runtime) == 0,
+          "sleep consumes APP traffic interleaved with both power ACKs");
+    check(fake.incoming_head == fake.incoming_count,
+          "sleep consumes every interleaved application message and ACK");
+    check(!runtime.booted && !ntasi_asc_cpu_running(&asc),
+          "interleaved APP traffic cannot prevent the verified ASC stop");
 }
 
 static void test_fail_closed_paths(void)
@@ -519,7 +576,86 @@ static void test_missing_ap_power_ack_is_reported_not_fatal(void)
           "the AP wait must not overwrite poll_attempts: that field belongs "
           "to whichever bounded wait FAILED, and a boot that timed out at "
           "wait-HELLO must not have its budget evidence rewritten by a later "
-          "wait that merely gave up");
+              "wait that merely gave up");
+}
+
+static void test_application_message_is_not_discarded_during_ap_power_wait(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
+                     NTASI_RTKIT_MIN_VERSION |
+                     (uint64_t)NTASI_RTKIT_MAX_VERSION << 16;
+
+    memset(&fake, 0, sizeof(fake));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT, hello);
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            epmap(UINT32_C(1) << NTASI_RTKIT_EP_MGMT, true));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(7, NTASI_RTKIT_POWER_ON));
+    enqueue(&fake, 0x20, UINT64_C(0xdeadbeef));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "AP-wait application-message ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 8) == 0,
+          "AP-wait application-message runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) ==
+              NTASI_RTKIT_RUNTIME_ERR_PROTOCOL,
+          "application traffic during AP wait fails closed instead of being dropped");
+    check(!runtime.booted && fake.incoming_head == 4,
+          "the unowned application message is consumed only by the failing decision");
+}
+
+static void test_application_endpoints_require_advertisement_and_power(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
+                     NTASI_RTKIT_MIN_VERSION |
+                     (uint64_t)NTASI_RTKIT_MAX_VERSION << 16;
+
+    memset(&fake, 0, sizeof(fake));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT, hello);
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            epmap_at(0, UINT32_C(1) << NTASI_RTKIT_EP_MGMT, false));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            epmap_at(1, UINT32_C(1) << 0, true)); /* endpoint 0x20 */
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(7, NTASI_RTKIT_POWER_ON));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(0x0b, NTASI_RTKIT_POWER_ON));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "application endpoint ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+          "application endpoint runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == NTASI_RTKIT_RUNTIME_OK,
+          "application endpoint boot succeeds");
+    check((runtime.advertised_endpoints[1] & 1u) != 0,
+          "the complete endpoint map retains endpoint 0x20");
+    check(ntasi_rtkit_runtime_start_endpoint(&runtime, 0x20) ==
+              NTASI_RTKIT_RUNTIME_OK,
+          "advertised application endpoint can start while powered");
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x20, UINT64_C(0x55)) ==
+              NTASI_RTKIT_RUNTIME_OK,
+          "advertised application endpoint can send while powered");
+    check(ntasi_rtkit_runtime_start_endpoint(&runtime, 0x21) ==
+              NTASI_RTKIT_RUNTIME_ERR_STATE,
+          "unadvertised application endpoint cannot start");
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x21, UINT64_C(0x66)) ==
+              NTASI_RTKIT_RUNTIME_ERR_STATE,
+          "unadvertised application endpoint cannot send");
+    runtime.ap_power = NTASI_RTKIT_POWER_OFF;
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x20, UINT64_C(0x77)) ==
+              NTASI_RTKIT_RUNTIME_ERR_STATE,
+          "application traffic is gated until AP power is ON");
+    runtime.iop_power = (enum ntasi_rtkit_power_state)
+        (NTASI_RTKIT_POWER_ON | 0x100u);
+    runtime.ap_power = (enum ntasi_rtkit_power_state)
+        (NTASI_RTKIT_POWER_ON | 0x100u);
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x20, UINT64_C(0x88)) ==
+              NTASI_RTKIT_RUNTIME_OK,
+          "power flags above the Asahi state byte do not block application traffic");
 }
 
 /*
@@ -653,7 +789,7 @@ static void test_the_first_management_message_is_byte_exact(void)
 }
 
 /*
- * THE THREE BRING-UP SHAPES, AND THAT THEY ARE ACTUALLY DIFFERENT.
+ * THE FOUR BRING-UP SHAPES, AND THAT THEY ARE ACTUALLY DIFFERENT.
  *
  * Linux apple_nvme_reset_work() picks one of two shapes on the run bit
  * (drivers/nvme/host/apple.c:1100-1121):
@@ -736,8 +872,32 @@ static void test_the_boot_mode_selects_the_reference_shape(void)
           "the wake path does not drain: a live core's queued HELLO is the "
           "handshake, not leftovers");
 
-    /* Mode 0 stays the historical blend, so callers that never set it are
-     * unaffected -- AppleAgxGpu is one. */
+    /* ALREADY_RELEASED: AppleAgxGpu has already released ASC before it creates
+     * the RTKit transport, so the runtime must only observe the live core and
+     * wait for the firmware to open with HELLO. */
+    memset(&fake, 0, sizeof(fake));
+    fake.cpu_control = NTASI_ASC_CPU_CONTROL_START; /* already executing */
+    prepare_successful_boot(&fake);
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "already-released ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) ==
+              0, "already-released runtime init");
+    runtime.boot_mode = NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
+    check(ntasi_rtkit_runtime_boot(&runtime) == 0,
+          "already-released boot succeeds");
+    check(fake.cpu_writes == 0,
+          "the already-released path never writes CPU_CONTROL");
+    check(runtime.cpu_control_written == 0 &&
+              runtime.cpu_control_before_start == NTASI_ASC_CPU_CONTROL_START &&
+              runtime.cpu_control_readback == NTASI_ASC_CPU_CONTROL_START,
+          "the already-released record proves the live CPU was only sampled");
+    check(fake.outgoing_count == 8 &&
+              ntasi_rtkit_mgmt_type(fake.outgoing[0].payload) ==
+                  NTASI_RTKIT_MGMT_HELLO_ACK,
+          "the already-released path sends no IOP INIT before HELLO");
+
+    /* Mode 0 stays the historical blend, so callers that never set it remain
+     * unaffected. */
     memset(&fake, 0, sizeof(fake));
     prepare_successful_boot(&fake);
     check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "blend ASC init");
@@ -751,16 +911,304 @@ static void test_the_boot_mode_selects_the_reference_shape(void)
           "the blend still releases the core AND transmits INIT");
 }
 
+/*
+ * MEASURED ON HARDWARE, 2026-08-03, J414s / M2 Pro, telemetry record v14.
+ *
+ * The cold RTKit boot's very first message was endpoint 1 (EP_CRASHLOG) with
+ * payload 0x00104103d9870000 -- a crashlog buffer request naming an IOVA the
+ * coprocessor already held from the previous owner. The boot rejected it and
+ * returned ERR_PROTOCOL at WAIT_HELLO, so AppleNvme's whole StartHardware died
+ * on the first message rather than on the absence of HELLO. Neither Linux nor
+ * m1n1 requires HELLO to arrive first; both dispatch on the endpoint.
+ */
+static void test_traffic_before_hello_does_not_fail_the_boot(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+
+    memset(&fake, 0, sizeof(fake));
+    /* The exact shape seen on hardware, ahead of everything else. */
+    enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
+    prepare_successful_boot_without_crashlog(&fake);
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 32) == 0,
+          "runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == NTASI_RTKIT_RUNTIME_OK,
+          "a pre-HELLO crashlog message must not fail the boot");
+    check(runtime.booted, "runtime booted");
+    check(runtime.unexpected_mgmt_messages == 1,
+          "the serviced message is counted, not silently dropped");
+    check(runtime.inherited_buffers ==
+              (UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG) &&
+              runtime.crashlog.device_address == UINT64_C(0x103d9870000) &&
+              runtime.crashlog.cpu_address == NULL && fake.allocations == 0,
+          "the pre-HELLO inherited buffer is acknowledged without allocation");
+    check(fake.outgoing_count == 9 &&
+              fake.outgoing[1].endpoint == NTASI_RTKIT_EP_CRASHLOG &&
+              fake.outgoing[1].payload == UINT64_C(0x00104103d9870000),
+          "the pre-HELLO inherited buffer request is answered in place");
+    check(runtime.boot_step == NTASI_RTKIT_BOOT_STEP_DONE, "boot completed");
+}
+
+/*
+ * ...and the budget is real: absorbing must not become hanging. A coprocessor
+ * that talks forever without ever saying HELLO still fails, and it fails as
+ * ERR_PROTOCOL rather than as a timeout, so the record keeps saying "it talked
+ * but never introduced itself".
+ */
+static void test_endless_traffic_without_hello_still_fails(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    unsigned int index;
+
+    memset(&fake, 0, sizeof(fake));
+    for (index = 0; index < NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET + 2u; ++index)
+        enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 32) == 0,
+          "runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == NTASI_RTKIT_RUNTIME_ERR_PROTOCOL,
+          "endless non-HELLO traffic must still fail closed");
+    check(runtime.unexpected_mgmt_messages >
+              NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET,
+          "the budget must be what stopped it");
+}
+
+/*
+ * A buffer request that NAMES an IOVA means the coprocessor already owns that
+ * region -- which is exactly what an inherited, still-running coprocessor says
+ * when a new owner re-initialises the mailbox under it. Measured on J414s
+ * 2026-08-03: EP_CRASHLOG payload 0x00104103d9870000 = 4 pages at IOVA
+ * 0x103d9870000, held over from Mu's session.
+ *
+ * This used to return ERR_BUFFER, and AppleNvme's NvmeService() turns any
+ * negative service status except CRASHED into adapter->Fatal -- so a logging
+ * endpoint's buffer negotiation could kill a healthy NVMe bring-up. Linux's
+ * apple_rtkit_common_rx_get_buffer() uses a supplied address instead of
+ * allocating; so do we now, and we never dereference it.
+ */
+static void test_inherited_buffer_request_is_acknowledged(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    int status;
+
+    memset(&fake, 0, sizeof(fake));
+    enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+          "runtime init");
+    status = ntasi_rtkit_runtime_service(&runtime, NULL);
+    check(status == NTASI_RTKIT_RUNTIME_OK,
+          "an inherited-buffer request must be acknowledged, not ERR_BUFFER");
+    check(runtime.inherited_buffers ==
+              (UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG),
+          "the inherited endpoint is recorded");
+    check(runtime.crashlog.device_address == UINT64_C(0x103d9870000),
+          "the coprocessor's own IOVA is what gets recorded");
+    check(runtime.crashlog.cpu_address == NULL,
+          "an inherited buffer must never be allocated or mapped by us");
+    check(!runtime.crashed, "a buffer request is negotiation, not a crash");
+}
+
+
+/* J813 DCP: Linux's t8142 rtkit_ops behaviour, behind compat_flags
+ * (AppleDisplay/tests/J813-SESSION-FAILURE-MODEL.md items 1-8). */
+_Static_assert(offsetof(struct ntasi_rtkit_runtime, compat_flags) ==
+                   offsetof(struct ntasi_rtkit_runtime, cpu_start_exclusive) + 1,
+               "compat_flags lives in the padding after cpu_start_exclusive");
+_Static_assert(offsetof(struct ntasi_rtkit_runtime, boot_mode) ==
+                   offsetof(struct ntasi_rtkit_runtime, cpu_start_exclusive) + 4,
+               "boot_mode did not move");
+
+/* A firmware-placed crashlog was never mapped by us: the crash hook gets
+ * its device address and a NULL CPU address, and must not dereference it. */
+static void compat_crashed(void *opaque,
+                           const struct ntasi_rtkit_shared_buffer *crashlog)
+{
+    struct fake_runtime *fake = opaque;
+
+    check(crashlog->cpu_address == NULL &&
+              crashlog->device_address == UINT64_C(0x103d9870000),
+          "placed crashlog reaches the crash hook unmapped");
+    fake->crash_called = true;
+}
+
+static void compat_runtime(struct fake_runtime *fake,
+                           struct ntasi_asc_transport *asc,
+                           struct ntasi_rtkit_runtime *runtime, uint8_t flags)
+{
+    struct ntasi_rtkit_runtime_ops ops = g_runtime_ops;
+
+    ops.crashed = compat_crashed;
+    memset(fake, 0, sizeof(*fake));
+    check(ntasi_asc_init(asc, &g_asc_ops, fake, 8) == 0, "compat ASC init");
+    check(ntasi_rtkit_runtime_init(runtime, asc, &ops, fake, 16) == 0,
+          "compat runtime init");
+    runtime->compat_flags = flags;
+}
+
+static int compat_service_one(struct fake_runtime *fake,
+                              struct ntasi_rtkit_runtime *runtime,
+                              uint8_t endpoint, uint64_t payload)
+{
+    enqueue(fake, endpoint, payload);
+    return ntasi_rtkit_runtime_service(runtime, NULL);
+}
+
+static void test_linux_dcp_t8142_compat(void)
+{
+    const uint8_t on = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    const uint64_t placed_crashlog = UINT64_C(0x00104103d9870000);
+    const uint64_t oslog_placed = (UINT64_C(1) << 56) | (UINT64_C(0x2000) << 36) |
+                                  (UINT64_C(0x10007000000) >> 12);
+    const uint64_t oslog_log = UINT64_C(2) << 56;
+
+    /* 1. Placed buffer: recorded, NOT answered; the next crashlog request is
+     * a crash. Without the flag the historical reply is still sent. */
+    compat_runtime(&fake, &asc, &runtime, on);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_CRASHLOG,
+                             placed_crashlog) == NTASI_RTKIT_RUNTIME_OK,
+          "placed crashlog accepted");
+    check(fake.outgoing_count == 0, "placed buffer gets no reply on t8142");
+    check(runtime.crashlog.device_address == UINT64_C(0x103d9870000) &&
+              runtime.crashlog.cpu_address == NULL && fake.allocations == 0,
+          "placed buffer recorded, never allocated");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_CRASHLOG,
+                             placed_crashlog) == NTASI_RTKIT_RUNTIME_ERR_CRASHED &&
+              runtime.crashed && fake.crash_called,
+          "a later crashlog request after a placed buffer is a crash");
+    compat_runtime(&fake, &asc, &runtime, 0);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_CRASHLOG,
+                             placed_crashlog) == NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 1,
+          "flags off: the historical reply is unchanged");
+
+    /* 2. Placed OSLog buffer and OSLog log traffic. */
+    compat_runtime(&fake, &asc, &runtime, on);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_OSLOG,
+                             oslog_placed) == NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 0 &&
+              runtime.oslog.device_address == UINT64_C(0x10007000000) &&
+              runtime.oslog.size == 0x2000,
+          "placed OSLog buffer recorded, not answered");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_OSLOG, oslog_log) ==
+                  NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 0,
+          "OSLog log is not acked on t8142");
+    compat_runtime(&fake, &asc, &runtime, 0);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_OSLOG,
+                             oslog_placed) == NTASI_RTKIT_RUNTIME_ERR_BUFFER,
+          "flags off: placed OSLog still refused");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_OSLOG, oslog_log) ==
+              NTASI_RTKIT_RUNTIME_ERR_PROTOCOL,
+          "flags off: OSLog log still a protocol error");
+
+    /* 3. Unknown system types tolerated; known echoes unchanged. */
+    compat_runtime(&fake, &asc, &runtime, on);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_SYSLOG, typed(3)) ==
+                  NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 0,
+          "unknown syslog type tolerated without reply");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_IOREPORT,
+                             typed(0x8) | 0x1234) == NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 1 &&
+              fake.outgoing[0].payload == (typed(0x8) | 0x1234),
+          "ioreport 0x8 still echoed");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_SYSLOG,
+                             typed(5) | 7) == NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 2 &&
+              fake.outgoing[1].payload == (typed(5) | 7),
+          "syslog log still echoed");
+    compat_runtime(&fake, &asc, &runtime, 0);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_SYSLOG, typed(3)) ==
+              NTASI_RTKIT_RUNTIME_ERR_PROTOCOL,
+          "flags off: unknown syslog type still a protocol error");
+
+    /* 4. A repeated, larger buffer request is refused without a reply. */
+    compat_runtime(&fake, &asc, &runtime, on);
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_SYSLOG,
+                             typed(1) | (UINT64_C(1) << 44)) ==
+                  NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 1 && fake.allocations == 1,
+          "first syslog buffer allocated and answered");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_SYSLOG,
+                             typed(1) | (UINT64_C(1) << 44)) ==
+                  NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 2,
+          "identical geometry answered again");
+    check(compat_service_one(&fake, &runtime, NTASI_RTKIT_EP_SYSLOG,
+                             typed(1) | (UINT64_C(2) << 44)) ==
+                  NTASI_RTKIT_RUNTIME_OK &&
+              fake.outgoing_count == 2 && fake.allocations == 1,
+          "a larger repeat is refused, never answered with the small buffer");
+}
+
+static void test_linux_dcp_t8142_startep_order(void)
+{
+    static const uint8_t ascending[] = {1, 2, 3, 4, 8, 0x0a};
+    static const uint8_t historical[] = {3, 1, 2, 4, 8, 0x0a};
+    for (int pass = 0; pass < 2; ++pass) {
+        struct fake_runtime fake;
+        struct ntasi_asc_transport asc;
+        struct ntasi_rtkit_runtime runtime;
+        uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) | NTASI_RTKIT_MIN_VERSION |
+                         (uint64_t)NTASI_RTKIT_MAX_VERSION << 16;
+        uint32_t endpoints = 1u | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 |
+                             1u << 8 | 1u << 0x0a;
+        unsigned int starts = 0;
+
+        compat_runtime(&fake, &asc, &runtime,
+                       pass ? NTASI_RTKIT_COMPAT_LINUX_DCP_T8142 : 0);
+        fake.cpu_control = NTASI_ASC_CPU_CONTROL_START; /* live DCP */
+        enqueue(&fake, NTASI_RTKIT_EP_MGMT, hello);
+        enqueue(&fake, NTASI_RTKIT_EP_MGMT, epmap(endpoints, true));
+        enqueue(&fake, NTASI_RTKIT_EP_MGMT, power(7, NTASI_RTKIT_POWER_ON));
+        enqueue(&fake, NTASI_RTKIT_EP_MGMT, power(0x0b, NTASI_RTKIT_POWER_ON));
+        runtime.boot_mode = NTASI_RTKIT_BOOT_MODE_WAKE;
+        check(ntasi_rtkit_runtime_boot(&runtime) == 0, "compat wake boot");
+        check(fake.cpu_writes == 0, "the wake path never writes CPU_CONTROL");
+        for (unsigned int i = 0; i < fake.outgoing_count; ++i) {
+            const struct ntasi_asc_message *m = &fake.outgoing[i];
+            if (m->endpoint != NTASI_RTKIT_EP_MGMT ||
+                ntasi_rtkit_mgmt_type(m->payload) != 5)
+                continue;
+            check(starts < 6, "six system endpoints started");
+            check((uint8_t)(m->payload >> 32) ==
+                      (pass ? ascending : historical)[starts],
+                  pass ? "t8142 starts system endpoints in ascending order"
+                       : "flags off: the historical order is unchanged");
+            starts++;
+        }
+        check(starts == 6, "every advertised system endpoint started");
+    }
+}
+
 int main(void)
 {
     test_the_first_management_message_is_byte_exact();
     test_the_boot_mode_selects_the_reference_shape();
     test_boot_service_and_sleep();
+    test_sleep_drains_interleaved_application_messages();
     test_the_release_shape_is_selectable_and_recorded();
     test_boot_step_trace_separates_the_timeout_sites();
     test_missing_ap_power_ack_is_reported_not_fatal();
+    test_application_message_is_not_discarded_during_ap_power_wait();
+    test_application_endpoints_require_advertisement_and_power();
     test_unknown_management_message_is_counted_not_fatal();
     test_fail_closed_paths();
+    test_traffic_before_hello_does_not_fail_the_boot();
+    test_endless_traffic_without_hello_still_fails();
+    test_inherited_buffer_request_is_acknowledged();
+    test_linux_dcp_t8142_compat();
+    test_linux_dcp_t8142_startep_order();
     puts("apple-rtkit-runtime: boot/system-buffer/service/sleep contract passed");
     return 0;
 }

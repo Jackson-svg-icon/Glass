@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * AppleAneHw.h - Internal interface between the MCDM WDDM 2.6 NPU miniport
+ * (AppleAneMcdm.c) and the verified Apple H17 (T8142) ANE hardware backend
+ * (AppleAne.c).
+ */
+#ifndef APPLE_ANE_HW_H_
+#define APPLE_ANE_HW_H_
+
+#include "AppleAneIoctl.h"
+
+typedef struct _ANE_DEVICE_STATE *ANE_HW_HANDLE;
+
+NTSTATUS AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle);
+VOID AneHwDestroy(_In_opt_ ANE_HW_HANDLE Handle);
+NTSTATUS AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage);
+NTSTATUS AneHwDispatch(
+    _In_ ANE_HW_HANDLE Handle,
+    _In_ uint32_t IoControlCode,
+    _In_reads_bytes_opt_(InLen) const void *InBuf,
+    _In_ uint32_t InLen,
+    _Out_writes_bytes_opt_(OutLen) void *OutBuf,
+    _In_ uint32_t OutLen,
+    _Out_ uint32_t *OutWritten);
+NTSTATUS AneHwExecuteExisting(
+    _In_ ANE_HW_HANDLE Handle,
+    _In_ uint32_t ProgramHandle,
+    _In_ uint32_t ProcedureId,
+    _In_ uint32_t RepeatCount);
+VOID AneHwQueryStats(
+    _In_ ANE_HW_HANDLE Handle,
+    _Out_ uint32_t *Stage,
+    _Out_ uint64_t *ExecCount,
+    _Out_ uint64_t *SharedBytes);
+BOOLEAN AneHwIsrAck(_In_opt_ ANE_HW_HANDLE Handle);
+
+#endif /* APPLE_ANE_HW_H_ */

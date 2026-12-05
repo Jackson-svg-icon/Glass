@@ -259,6 +259,22 @@ static void check_gpu_active(const struct fake_gpu_io *fake, const char *what)
           what);
 }
 
+static void check_gpu_forced_active(const struct fake_gpu_io *fake,
+                                    const char *what)
+{
+    check(apple_pmgr_ps_actual(fake->regs[APPLE_PMGR_GPU_AFR]) ==
+              APPLE_PMGR_PS_ACTIVE &&
+              (fake->regs[APPLE_PMGR_GPU_AFR] &
+               APPLE_PMGR_AUTO_ENABLE) == 0 &&
+              apple_pmgr_ps_actual(fake->regs[APPLE_PMGR_GPU_GFX]) ==
+              APPLE_PMGR_PS_ACTIVE &&
+              (fake->regs[APPLE_PMGR_GPU_GFX] &
+               APPLE_PMGR_AUTO_ENABLE) == 0 &&
+              (fake->regs[APPLE_PMGR_GPU_GFX] &
+               (APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE)) == 0,
+          what);
+}
+
 static void test_gpu_power_sequence(void)
 {
     struct fake_gpu_io fake;
@@ -271,23 +287,38 @@ static void test_gpu_power_sequence(void)
     check(apple_pmgr_gpu_power_up(&io, &power) ==
               APPLE_PMGR_TRANSITION_OK,
           "GPU parent-order power-up succeeds");
-    check(power.active && !power.committed && !power.recovery_required,
+    check(power.active && !power.committed && !power.recovery_required &&
+              !power.auto_enabled,
           "GPU acquisition recorded before commit");
-    check(fake.write_count == 5 &&
+    check(fake.write_count == 3 &&
               fake.write_domains[0] == APPLE_PMGR_GPU_AFR &&
               fake.write_domains[1] == APPLE_PMGR_GPU_AFR &&
-              fake.write_domains[2] == APPLE_PMGR_GPU_AFR &&
-              fake.write_domains[3] == APPLE_PMGR_GPU_GFX &&
-              fake.write_domains[4] == APPLE_PMGR_GPU_GFX,
-          "AFR PS_MIN then AFR/GFX mode and AUTO writes");
-    check_gpu_active(&fake, "AFR and GFX active with AUTO enabled");
+              fake.write_domains[2] == APPLE_PMGR_GPU_GFX,
+          "AFR PS_MIN then forced-active parent and child domains");
+    check_gpu_forced_active(&fake,
+                            "bootstrap keeps AFR/GFX forced active");
     check(apple_pmgr_ps_actual(fake.regs[APPLE_PMGR_GPU_GPX]) ==
               APPLE_PMGR_PS_CLKGATE,
           "GPX remains at inherited minimum");
-    for (uint32_t i = 0; i < fake.write_count; i++)
+    for (uint32_t i = 0; i < fake.write_count; i++) {
         check(fake.write_domains[i] != APPLE_PMGR_GPU_GPX,
               "GPX is never written");
+        check((fake.write_values[i] &
+               (APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE)) == 0,
+              "GPU bootstrap preserves the firmware handoff without reset");
+    }
 
+    check(apple_pmgr_gpu_power_commit(&power) ==
+              APPLE_PMGR_TRANSITION_INVALID,
+          "ownership cannot commit before ASC release enables auto-PM");
+    check(apple_pmgr_gpu_enable_auto(&io, &power) ==
+              APPLE_PMGR_TRANSITION_OK && power.auto_enabled,
+          "ASC release enables child-then-parent auto-PM");
+    check(fake.write_count == 5 &&
+              fake.write_domains[3] == APPLE_PMGR_GPU_GFX &&
+              fake.write_domains[4] == APPLE_PMGR_GPU_AFR,
+          "auto-PM is enabled child before parent");
+    check_gpu_active(&fake, "AFR and GFX active with AUTO enabled");
     check(apple_pmgr_gpu_power_commit(&power) ==
               APPLE_PMGR_TRANSITION_OK && power.committed,
           "successful D0 acquisition commits ownership");
@@ -475,6 +506,8 @@ static void test_gpu_power_down_rollback(void)
     io = fake_gpu_ops(&fake);
     check(apple_pmgr_gpu_power_up(&io, &power) == 0,
           "setup active GPU for down rollback");
+    check(apple_pmgr_gpu_enable_auto(&io, &power) == 0,
+          "enable auto-PM for down rollback");
     check(apple_pmgr_gpu_power_commit(&power) == 0,
           "commit setup GPU for down rollback");
     fake.write_count = 0;
@@ -494,6 +527,8 @@ static void test_gpu_power_down_rollback(void)
           "down succeeds after reversible failure");
     check(apple_pmgr_gpu_power_up(&io, &power) == 0,
           "setup active GPU for AFR down rollback");
+    check(apple_pmgr_gpu_enable_auto(&io, &power) == 0,
+          "enable auto-PM for AFR down rollback");
     check(apple_pmgr_gpu_power_commit(&power) == 0,
           "commit setup GPU for AFR down rollback");
     fake.write_count = 0;
@@ -558,14 +593,18 @@ static void test_gpu_power_timeout_and_auto_failure(void)
           "GFX timeout restores failed GFX then AFR");
 
     fake_gpu_init(&fake);
-    fake.fail_write_number = 2; /* AFR AUTO_ENABLE second write */
     io = fake_gpu_ops(&fake);
     check(apple_pmgr_gpu_power_up(&io, &power) ==
+              APPLE_PMGR_TRANSITION_OK,
+          "forced-active bootstrap succeeds before AUTO failure");
+    fake.fail_write_number = fake.write_count + 2; /* AFR AUTO after GFX */
+    check(apple_pmgr_gpu_enable_auto(&io, &power) ==
               APPLE_PMGR_TRANSITION_IO,
           "AUTO_ENABLE write failure reported");
-    check(!power.active && !power.recovery_required &&
-              apple_pmgr_ps_actual(fake.regs[APPLE_PMGR_GPU_AFR]) == 0,
-          "AUTO_ENABLE failure restores failed AFR snapshot");
+    check(power.active && !power.auto_enabled && !power.recovery_required,
+          "AUTO_ENABLE failure retains uncommitted power ownership");
+    check_gpu_forced_active(&fake,
+                            "AUTO_ENABLE failure restores forced-active state");
 }
 
 static void test_gpu_power_min_write_failure(void)

@@ -379,6 +379,20 @@ AppleBcmDartClientAcquire(PAPPLE_BCM_DART_CLIENT Client, uint32_t Rid,
     }
 
     /*
+     * The provider has committed the lease at this point. Record its token
+     * before doing any client-side geometry checks so every later failure is
+     * visible to AppleBcmDartClientClose and therefore sends RELEASE. Keeping
+     * Acquired false until the very end leaked RID 0x101 when a validation
+     * failed: the provider retained the lease, Close believed there was
+     * nothing to release, and every subsequent Bluetooth start received
+     * ERR_DUPLICATE.
+     */
+    Client->Token = reply.token;
+    Client->Acquired = TRUE;
+    Client->ReleaseConfirmed = FALSE;
+    Client->Rid = Rid;
+
+    /*
      * Cross-check the provider's self-described geometry against this build's
      * own constants. A provider that disagrees about the granule or the PA
      * width is not a provider this client knows how to talk to, and trusting
@@ -403,9 +417,6 @@ AppleBcmDartClientAcquire(PAPPLE_BCM_DART_CLIENT Client, uint32_t Rid,
     }
 
     Client->LastStep = (uint8_t)NTASI_DART_CLIENT_STEP_ACQUIRED;
-    Client->Token = reply.token;
-    Client->Acquired = TRUE;
-    Client->Rid = Rid;
     Client->PartitionBase = reply.partition_base;
     Client->PartitionLength = reply.partition_length;
     Client->MsiDoorbellIova = reply.msi_doorbell_iova;
@@ -572,8 +583,18 @@ AppleBcmDartArenaCreate(PAPPLE_BCM_DART_CLIENT Client,
     request.physical_address = alignedPhysical;
     request.length = mappedLength;
     status = AppleBcmDartSend(Client, &request, &reply, LogPrefix);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        /*
+         * A transport failure produced NO reply: the provider's code never
+         * ran, no PTEs were written, and freeing is safe. A short reply
+         * (STATUS_DEVICE_PROTOCOL_ERROR) is the opposite: the provider DID
+         * run but speaks a different ABI, so what it did with the request is
+         * unknowable by definition -- the memory must be leaked, not freed.
+         */
+        if (status == STATUS_DEVICE_PROTOCOL_ERROR)
+            goto FailLeak;
         goto FailFree;
+    }
 
     coreStatus = ntasi_dart_client_validate_map_reply(
         &reply, sizeof(reply), mappedLength, Client->PartitionBase,
@@ -591,7 +612,45 @@ AppleBcmDartArenaCreate(PAPPLE_BCM_DART_CLIENT Client,
         status = coreStatus == NTASI_DART_CLIENT_ERR_NOT_READY
                      ? STATUS_DEVICE_NOT_READY
                      : STATUS_DEVICE_CONFIGURATION_ERROR;
-        goto FailFree;
+        /*
+         * A structurally-valid reply that says anything but OK is a genuine
+         * REFUSAL: the provider ran, answered, and installed nothing, so the
+         * memory is safe to free. Anything else in here means the provider
+         * ran but cannot be believed -- either the reply is not even shaped
+         * like a MAP reply (ABI mismatch, side effects unknowable), or it
+         * claims OK for an IOVA this client refuses to program into the
+         * device. Both may have live PTEs, so retraction must be CONFIRMED
+         * before the memory can be freed, exactly as in ArenaDestroy.
+         */
+        if (ntasi_dart_client_validate_reply(&reply, sizeof(reply),
+                                             NTASI_DART_CLIENT_OP_MAP) !=
+            NTASI_DART_CLIENT_OK)
+            goto FailLeak;
+        if (reply.core_status != NTASI_DART_CLIENT_OK)
+            goto FailFree;
+        /*
+         * core_status == OK but the IOVA failed client-side validation: the
+         * provider believes it mapped [reply.iova,+reply.length). Attempt to
+         * retract that mapping -- guarded by the same alignment sanity the
+         * UNMAP opcode itself demands, so a wild IOVA is never sent -- and
+         * free only if the provider CONFIRMS the retraction.
+         */
+        if ((reply.iova & (granule - 1u)) == 0 && reply.length != 0 &&
+            (reply.length & (granule - 1u)) == 0 &&
+            reply.length <= UINT64_MAX - reply.iova) {
+            struct ntasi_dart_client_reply unmapReply;
+
+            ntasi_dart_client_request_init(&request,
+                                           NTASI_DART_CLIENT_OP_UNMAP);
+            request.token = Client->Token;
+            request.iova = reply.iova;
+            request.length = reply.length;
+            if (NT_SUCCESS(AppleBcmDartSend(Client, &request, &unmapReply,
+                                            LogPrefix)) &&
+                unmapReply.core_status == NTASI_DART_CLIENT_OK)
+                goto FailFree; /* retraction confirmed */
+        }
+        goto FailLeak;
     }
 
     Arena->Iova = reply.iova;
@@ -607,6 +666,23 @@ AppleBcmDartArenaCreate(PAPPLE_BCM_DART_CLIENT Client,
 
 FailFree:
     MmFreeContiguousMemory(Arena->BaseVirtual);
+    RtlZeroMemory(Arena, sizeof(*Arena));
+    return status;
+
+FailLeak:
+    /*
+     * The provider may still hold PTEs into this memory and retraction was
+     * not confirmed. Leak the arena deliberately and say so -- a leak is
+     * recoverable, DMA into reused memory is not (same doctrine as
+     * ArenaDestroy's unmap-failure path).
+     */
+    DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+              "map reply cannot be trusted and PTE retraction is not "
+              "confirmed (va=%p pa=0x%llx len=0x%llx); intentionally LEAKING "
+              "this arena rather than freeing memory the DART may still "
+              "translate to\n",
+              Arena->BaseVirtual, (unsigned long long)alignedPhysical,
+              (unsigned long long)mappedLength);
     RtlZeroMemory(Arena, sizeof(*Arena));
     return status;
 }
@@ -644,6 +720,25 @@ AppleBcmDartArenaDestroy(PAPPLE_BCM_DART_CLIENT Client,
             return;
         }
         Arena->Mapped = FALSE;
+    }
+    /*
+     * Destroy-after-Close: Acquired is gone, so no UNMAP can be sent. Only a
+     * RELEASE the provider CONFIRMED proves the PTEs were retracted; without
+     * that confirmation the memory must be leaked, never freed. (Both drivers
+     * order Destroy before Close -- see the contract on this function's
+     * declaration -- so this is the fail-safe for the unsafe order, not a
+     * path they take.)
+     */
+    if (Arena->Mapped && !Client->ReleaseConfirmed) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "arena (iova=0x%llx len=0x%llx) is still mapped and "
+                  "neither a confirmed unmap nor a confirmed release "
+                  "retracted its PTEs; intentionally LEAKING it rather than "
+                  "freeing memory the DART may still translate to\n",
+                  (unsigned long long)Arena->Iova,
+                  (unsigned long long)Arena->Length);
+        RtlZeroMemory(Arena, sizeof(*Arena));
+        return;
     }
     if (Arena->BaseVirtual != NULL)
         MmFreeContiguousMemory(Arena->BaseVirtual);
@@ -692,10 +787,29 @@ AppleBcmDartClientClose(PAPPLE_BCM_DART_CLIENT Client, PCSTR LogPrefix)
     if (Client->Acquired) {
         struct ntasi_dart_client_request request;
         struct ntasi_dart_client_reply reply;
+        NTSTATUS status;
 
         ntasi_dart_client_request_init(&request, NTASI_DART_CLIENT_OP_RELEASE);
         request.token = Client->Token;
-        (VOID)AppleBcmDartSend(Client, &request, &reply, LogPrefix);
+        status = AppleBcmDartSend(Client, &request, &reply, LogPrefix);
+        /*
+         * Only a received reply saying OK proves the provider retracted
+         * every PTE this client still held. Record that separately from
+         * Acquired (which is cleared either way): ArenaDestroy's free
+         * decision consults ReleaseConfirmed for the Destroy-after-Close
+         * order, and leaks rather than frees when retraction was never
+         * confirmed. See the ordering contract in AppleBcmDartClient.h.
+         */
+        Client->ReleaseConfirmed =
+            NT_SUCCESS(status) && reply.core_status == NTASI_DART_CLIENT_OK;
+        if (!Client->ReleaseConfirmed) {
+            DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                      "release was not confirmed (0x%08lx, core=%d %s); any "
+                      "arena destroyed after this close will be LEAKED "
+                      "rather than freed\n",
+                      status, reply.core_status,
+                      ntasi_dart_client_status_text(reply.core_status));
+        }
         Client->Acquired = FALSE;
         Client->Token = 0;
     }

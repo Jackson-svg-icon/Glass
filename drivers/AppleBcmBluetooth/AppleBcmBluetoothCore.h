@@ -42,7 +42,25 @@
 #define APPLE_BCM_BT_CONTROL_MESSAGE_SIZE     0x34u
 #define APPLE_BCM_BT_CONTROL_CREATE_TRANSFER  1u
 #define APPLE_BCM_BT_CONTROL_CREATE_COMPLETION 2u
+/*
+ * BCM4377_CONTROL_MSG_DESTROY_XFER_RING / _DESTROY_COMPLETION_RING,
+ * hci_bcm4377.c:190-191. bcm4377_hci_close() destroys every transfer and
+ * completion ring with these on an orderly stop (:1377-1396); until 0.23.0.0
+ * this driver never sent either, so a warm restart's controller kept twelve
+ * live rings the next instance could neither reuse nor tear down.
+ */
+#define APPLE_BCM_BT_CONTROL_DESTROY_TRANSFER   3u
+#define APPLE_BCM_BT_CONTROL_DESTROY_COMPLETION 4u
 #define APPLE_BCM_BT_TRANSFER_VIRTUAL         (1u << 7)
+/*
+ * BCM4377_XFER_RING_FLAG_SYNC, hci_bcm4377.c:273. Set on exactly the two SCO
+ * transfer rings (sco_h2d at hci_bcm4377.c:1747, sco_d2h at :1752) and on no
+ * others. The ring table has carried a Sync column since physical bring-up;
+ * until 0.21.0.0 AppleBcmBtBuildCreateTransfer never consumed it, so the flag
+ * was correct in this driver's own description of the topology and absent from
+ * the create-ring message actually put on the wire.
+ */
+#define APPLE_BCM_BT_TRANSFER_SYNC            (1u << 8)
 
 /*
  * Shared common-buffer layout. These are pure protocol/ABI facts (Broadcom
@@ -178,6 +196,19 @@ typedef struct _APPLE_BCM_BT_CREATE_TRANSFER {
     uint8_t Reserved2[20];
 } APPLE_BCM_BT_CREATE_TRANSFER;
 
+/*
+ * One shape serves both destroy messages: bcm4377_destroy_transfer_ring_msg
+ * (hci_bcm4377.c:286-293) and bcm4377_destroy_completion_ring_msg (:234-241)
+ * are byte-identical apart from msg_type -- msg_type u8, one pad byte, ring_id
+ * LE16, then 48 bytes of padding to the fixed 0x34-byte control message.
+ */
+typedef struct _APPLE_BCM_BT_DESTROY_RING {
+    uint8_t MessageType;
+    uint8_t Reserved0;
+    uint16_t RingId;
+    uint8_t Reserved1[48];
+} APPLE_BCM_BT_DESTROY_RING;
+
 typedef struct _APPLE_BCM_BT_CONTEXT {
     uint16_t Version;
     uint16_t Size;
@@ -253,7 +284,14 @@ void AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
                                    uint16_t EntryCount,
                                    uint16_t CompletionRingId,
                                    uint16_t Doorbell, uint16_t FooterBytes,
-                                   int VirtualRing);
+                                   int VirtualRing, int SyncRing);
+/* bcm4377_destroy_transfer_ring (hci_bcm4377.c:1110-1112) and
+ * bcm4377_destroy_completion_ring (:1020-1022): msg_type plus the ring id,
+ * everything else zero. */
+void AppleBcmBtBuildDestroyTransfer(APPLE_BCM_BT_DESTROY_RING *Message,
+                                    uint16_t RingId);
+void AppleBcmBtBuildDestroyCompletion(APPLE_BCM_BT_DESTROY_RING *Message,
+                                      uint16_t RingId);
 
 /*
  * Physical PCI resource classification. Unlike the synthetic (QEMU) path,
@@ -428,45 +466,10 @@ typedef struct _APPLE_BCM_BT_CONFIG_WINDOWS {
 void AppleBcmBt4388GetConfigWindows(APPLE_BCM_BT_CONFIG_WINDOWS *Windows);
 
 /*
- * ------------------------------------------------------------------
- * COLD DEVICE OR ALREADY-RUNNING DEVICE
- * ------------------------------------------------------------------
- *
- * MEASURED, three versions running: EVERY success has been a cold boot and
- * EVERY warm restart has failed.
- *
- *   0.11.0.0  warm `pnputil /restart-device` -> 0xC000009E
- *   0.12.0.0  cold boot                      -> stage 21, radio live
- *   0.13.0.0  warm `pnputil /restart-device` -> 0xC00000A3, stage 255,
- *                                               0 commands, 0 BAR refusals
- *
- * On a restart the BCM4388 is still running the firmware the PREVIOUS instance
- * downloaded: the vendor config windows are programmed, RTI is up, the rings
- * are live and the controller is bus-mastering into IOVAs that instance owned.
- * The start path then issues a function-level reset into exactly that, and the
- * function does not come back inside the spec's budget -- which is what every
- * one of the pre-BAR STATUS_DEVICE_NOT_READY sites in the reset/config-restore
- * path reports. Nothing had ever established which of the two devices it was
- * talking to.
- *
- * THE PROBE IS CONFIGURATION SPACE FIRST, AND THAT IS NOT AN OPTIMISATION.
- * Configuration reads are answered by the host bridge whatever state the
- * memory decodes are in, so they cannot abort; a BAR read of a device in an
- * unknown window state can, and on this platform an abort costs the boot. The
- * five vendor window dwords are therefore the primary evidence: a cold part
- * out of iBoot does not hold the five exact values this driver writes, so all
- * five matching means a previous instance of THIS driver programmed them.
- * Only once that is established -- i.e. once the windows are known good -- is
- * it safe to confirm with BAR2's BOOTSTAGE and RTI_STATUS.
- *
- * ADOPTION IS NOT ON THE MENU, AND THE REASON IS DMA. This start allocated a
- * fresh DART arena, fresh firmware/context IOVAs and fresh ring generations;
- * the running controller holds the PREVIOUS instance's IOVAs, which the DART
- * provider has already retracted. Adopting it would leave a bus master writing
- * into retracted mappings -- the same hazard class as a DART left in bypass.
- * So a warm device is made COLD, deliberately: revoke its host window, take
- * RTI down, and only then reset. What the start path used to do was reset a
- * live bus master and hope.
+ * Classify cold versus warm state from configuration space before touching a
+ * BAR. Exact vendor windows make the BAR2 bootstage/RTI probe safe. A warm
+ * running controller can be resumed only when this device object retained the
+ * exact DART arena and converged-IPC context that firmware is still using.
  */
 #define APPLE_BCM_BT_CONFIG_WINDOW_COUNT 5u
 #define APPLE_BCM_BT_CONFIG_WINDOW_ALL   0x1fu /* all five dwords matched */
@@ -483,13 +486,11 @@ enum APPLE_BCM_BT_START_PATH {
     AppleBcmBtStartPathNotProbed = 0,
     /* Windows not ours: a cold part. The original path, unchanged. */
     AppleBcmBtStartPathCold = 1,
-    /* Windows ours, firmware confirmed up. Quiesced, then reset. */
-    AppleBcmBtStartPathWarmQuiesced = 2,
+    /* Windows ours, firmware and RTI still running. */
+    AppleBcmBtStartPathWarmRunning = 2,
     /*
      * Windows ours but the firmware did not confirm (bootstage/RTI not at 2).
-     * Half-initialised is still not cold, so it is quiesced the same way; the
-     * value is kept apart because "we interrupted a previous start" and "we
-     * restarted a healthy radio" are different histories.
+     * Half-initialised is still warm; keep it distinct for diagnostics.
      */
     AppleBcmBtStartPathWarmUnconfirmed = 3,
 };
@@ -501,117 +502,21 @@ enum APPLE_BCM_BT_START_PATH {
  */
 uint8_t AppleBcmBtClassifyStartPath(uint32_t WindowMask, uint32_t Bootstage,
                                     uint32_t RtiStatus);
-
 /* A stable, decoder-free name for a start path. Never NULL. */
 const char *AppleBcmBtStartPathName(uint8_t Path);
 /* Applies BCM4388's read-modify-write rule to the raw offset-0x88
  * subsystem-control dword: set bit 16, leave bit 19 untouched. */
 uint32_t AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue);
 
-/* ------------------------------------------------------------------ *
- * PCI configuration save/restore around a driver-issued function-level
- * reset.
- *
- * WHY THIS EXISTS -- this is the fix for a measured hard failure.
- *
- * The driver issues its own FLR by writing Initiate FLR (bit 15) into the
- * PCI Express capability's Device Control register, citing hci_bcm4377.c:2316
- * as precedent. But that line calls pci_reset_function_locked(), and in
- * drivers/pci/pci.c:5258-5275 that helper is a SANDWICH:
- *
- *     pci_dev_save_and_disable(dev);      <- pci_save_state()
- *     __pci_reset_function_locked(dev);   <- the FLR itself
- *     pci_dev_restore(dev);               <- pci_restore_state()
- *
- * Only the middle third was ported. PCIe defines FLR as resetting the
- * function's configuration space to its default values, so the reset left
- * COMMAND == 0x0000 (memory decode OFF, bus-master OFF), the BARs zeroed and
- * the MSI capability blank -- state Windows' PCI bus driver has no idea it
- * needs to reapply, because it never asked for the reset.
- *
- * The driver then read BAR0 + 0x415c (the OTP window). The function no longer
- * decoded that address, the root complex returned an Unsupported Request, and
- * the CPU took an unhandled synchronous external abort
- * (ESR 0x92000010, DFSC 0b010000) inside AppleBcmBtReadOtp.
- *
- * These helpers are the two missing thirds, expressed as pure logic so the
- * ordering rules can be tested on the host.
- * ------------------------------------------------------------------ */
-
-/*
- * Snapshot the whole 256-byte legacy configuration space. Sixteen dwords is
- * what pci_save_state() keeps (pci.c:1750-1757), but that is only sufficient
- * for Linux because it separately saves each capability it knows about
- * (pci_save_pcie_state, pci_save_msi_state, ...). Keeping all 64 dwords is
- * simpler and strictly covers more: the MSI capability, the PCI Express
- * capability and this chip's vendor windows at 0x70-0x88 all live inside it.
- */
-#define APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS  64u
-#define APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES   (APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS * 4u)
-
-/* Type-0 header fields this module reasons about. */
+/* Type-0 header fields this module reads. */
 #define APPLE_BCM_BT_CFG_VENDOR_DEVICE       0x00u
 #define APPLE_BCM_BT_CFG_COMMAND             0x04u
-#define APPLE_BCM_BT_CFG_CAP_POINTER         0x34u
-#define APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET    0x40u
 
 /* PCI COMMAND register bits (PCI Local Bus spec 3.0 section 6.2.2). */
 #define APPLE_BCM_BT_CMD_IO_SPACE            (1u << 0)
 #define APPLE_BCM_BT_CMD_MEMORY_SPACE        (1u << 1)
 #define APPLE_BCM_BT_CMD_BUS_MASTER          (1u << 2)
 #define APPLE_BCM_BT_CMD_INTX_DISABLE        (1u << 10)
-
-/* PCI Express capability layout (PCIe base spec section 7.5.3). */
-#define APPLE_BCM_BT_PCIE_CAP_ID             0x10u
-#define APPLE_BCM_BT_PCIE_DEVICE_CONTROL     0x08u  /* from cap base */
-#define APPLE_BCM_BT_PCIE_INITIATE_FLR       (1u << 15)
-
-/*
- * Produces the order in which saved dwords must be written back, as byte
- * offsets. Mirrors pci_restore_config_space() (pci.c:1800-1820) for a type-0
- * header, which restores in DESCENDING order within three ranges:
- *
- *   dwords 10..15 (0x28..0x3c), then
- *   dwords  4..9  (0x10..0x24) -- "Restore BARs before the command register",
- *   dwords  0..3  (0x00..0x0c) -- COMMAND at 0x04 is therefore next to last.
- *
- * Two deliberate differences from Linux:
- *
- *  - The capability region 0x40..0xfc is emitted FIRST, before any of the
- *    header. That is where the MSI capability and the PCI Express Device
- *    Control register live. Restoring MSI before COMMAND.BUS_MASTER comes
- *    back means the function cannot emit a message in the window between the
- *    two; the opposite order has a real, if small, race. Linux reaches the
- *    same end state by restoring its saved capability state around
- *    pci_restore_config_space() (pci_restore_state, pci.c:1826-1850).
- *
- *  - Offset 0x00 (Vendor/Device) is emitted last and is read-only, so the
- *    write is a no-op. It is kept only so the emitted plan is exactly the
- *    saved snapshot and no dword is silently skipped.
- *
- * Returns the number of offsets written, or 0 if the output buffer is too
- * small. The required capacity is APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS.
- */
-size_t AppleBcmBtBuildConfigRestoreOrder(uint32_t *OffsetsOut,
-                                         size_t OffsetsOutCount);
-
-/*
- * Filters a saved dword on its way back into configuration space.
- *
- * Exactly one dword needs filtering: the PCI Express capability's Device
- * Control register at PcieCapOffset + 0x08. Initiate FLR is a write-only
- * trigger that always reads back 0, so a snapshot taken before the reset can
- * never contain it -- but restoring an unmasked value would be a second,
- * unintended reset if that assumption were ever wrong, and the cost of being
- * sure is one AND. PcieCapOffset of 0 means "no PCI Express capability was
- * found", in which case nothing is filtered.
- *
- * Everything else is written back verbatim. Read-only fields ignore the
- * write; write-1-to-clear status bits are cleared to the values they had at
- * snapshot time, which is what pci_restore_state does too.
- */
-uint32_t AppleBcmBtSanitizeConfigRestoreValue(uint32_t Offset, uint32_t Value,
-                                              uint32_t PcieCapOffset);
 
 /*
  * TRUE when a COMMAND dword permits the memory decode every BAR access in
@@ -798,6 +703,176 @@ size_t AppleBcmBtChunkCount(size_t DataLength, size_t ChunkSize);
 #define APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE  3u
 #define APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE    2u
 #define APPLE_BCM_BT_HCI_MAX_PARAMETERS       255u
+/*
+ * The two inbound HCI event codes the Add-a-device modal alone produces: it is
+ * the only Windows surface that runs classic inquiry (0x2f once
+ * Write_Inquiry_Mode has selected extended results) and LE scanning (0x3e, the
+ * LE Meta event that carries every advertising report) at the same time.
+ * Counted by name so a record can say whether that traffic ever reached the
+ * Bluetooth stack.
+ */
+#define APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT 0x2fu
+#define APPLE_BCM_BT_HCI_EVENT_LE_META                 0x3eu
+/*
+ * LE Meta subevent 0x0d, LE Extended Advertising Report
+ * (include/net/bluetooth/hci.h:3000). Its per-report fixed part is 24 bytes --
+ * struct hci_ev_le_ext_adv_info at hci.h:3001-3015 -- followed by Data_Length
+ * payload bytes, with Primary_PHY at byte 9 and Secondary_PHY at byte 10.
+ *
+ * Bits 5-7 of both PHY bytes are RESERVED by the core specification. The
+ * BCM4388 sets them anyway (hci_bcm4377.c:502-505, :2521), which upstream
+ * discards through HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY at
+ * net/bluetooth/hci_event.c:6524-6528.
+ */
+#define APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT             0x0du
+#define APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED           24u
+#define APPLE_BCM_BT_LE_PHY_MASK                       0x1fu
+
+/*
+ * Discards the reserved Primary/Secondary_PHY bits the BCM4388 abuses, in
+ * place, on a caller-owned COPY of an inbound HCI event. Returns the number of
+ * reports actually modified and, through ReportsSeen, the number walked -- so
+ * "the erratum is real on this part" and "it never fires" stay distinguishable
+ * in the record. A frame that is not an LE Extended Advertising Report, or is
+ * malformed, is left untouched and reports 0.
+ */
+uint32_t AppleBcmBtFixupLeExtAdvReportPhy(uint8_t *Data, size_t Length,
+                                          uint32_t *ReportsSeen);
+
+/*
+ * THE OTHER TWO QUIRKS IN THE REFERENCE'S BCM4388 ENTRY. hci_bcm4377.c's
+ * BCM4388 table sets THREE host-behavior quirks (:2520-2522):
+ *
+ *     .broken_mws_transport_config = true,
+ *     .broken_le_coded = true,
+ *     .broken_le_ext_adv_report_phy = true,
+ *
+ * 0.21.0.0 ported only the third (the fixup above). These two are the same
+ * shape of defect -- the chip CLAIMS a capability whose implementation is
+ * broken -- and Linux handles both by making the host IGNORE the claim, not by
+ * touching the wire. Windows has no quirk mechanism, so the only equivalent is
+ * to remove the claim from the one place BthPort learns it: the Command
+ * Complete that carries it. Both helpers below operate on a caller-owned COPY
+ * of the frame (never the DART arena), match the answering opcode explicitly
+ * so no other Command Complete is touched, and are counted seen/stripped so
+ * the record can distinguish "the reply never passed" from "the chip does not
+ * claim it".
+ *
+ * Command Complete framing, from the event code (the same base every other
+ * validator here indexes): [0]=0x0e, [1]=param_len, [2]=Num_HCI_Command_
+ * Packets, [3..4]=opcode LE16, [5]=status, [6..]=return parameters.
+ */
+/*
+ * LE Coded PHY: the BCM4388 falsely claims it in LE_Read_Local_Supported_
+ * Features (opcode 0x2003), whose reply carries LE_Features[0..7] at [6..13];
+ * spec bit 11 (LE Coded PHY) is byte 1 bit 0x08 -- exactly the bit Linux tests
+ * as `le_features[1] & HCI_LE_PHY_CODED` (hci_core.h:1984-1986, hci.h:643).
+ * HCI_QUIRK_BROKEN_LE_CODED (raised for this part at hci_bcm4377.c:2395-2396,
+ * documented at hci.h:333-341 -- "erroneously claim to support it but it
+ * causes problems with extended scanning") makes le_coded_capable() false, so
+ * upstream never adds Coded to the default PHYs (hci_sync.c:4931-4936) and
+ * never includes LE_SCAN_PHY_CODED in extended-scan parameters
+ * (hci_sync.c:2996-3001). Clearing the feature bit before BthPort reads it
+ * produces the identical host behavior.
+ */
+#define APPLE_BCM_BT_HCI_OP_LE_READ_LOCAL_FEATURES     0x2003u
+#define APPLE_BCM_BT_LE_FEATURES_OFFSET                6u  /* after status   */
+#define APPLE_BCM_BT_LE_FEATURE_CODED_PHY_BYTE         1u  /* spec bit 11    */
+#define APPLE_BCM_BT_LE_FEATURE_CODED_PHY_MASK         0x08u
+/*
+ * MWS transport config: mws_transport_config_capable() is `(commands[30] &
+ * 0x08) && !quirk` (hci_core.h:2080), gating HCI_OP_GET_MWS_TRANSPORT_CONFIG
+ * during init (hci_sync.c:4810-4817). The claim reaches the host in
+ * Read_Local_Supported_Commands (opcode 0x1002): 64 octets at [6..69], octet
+ * 30 at [36], bit 0x08.
+ */
+#define APPLE_BCM_BT_HCI_OP_READ_LOCAL_COMMANDS        0x1002u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_OCTETS         64u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_OCTET      30u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_MASK       0x08u
+
+/*
+ * Each returns nonzero when it actually CLEARED the claim, and reports through
+ * RepliesSeen (0 or 1) whether the frame was a successful Command Complete for
+ * its opcode at all. A frame for any other opcode, a failed reply, or a
+ * truncated one is left byte-for-byte untouched and reports 0 seen.
+ */
+int AppleBcmBtMaskLeCodedPhyClaim(uint8_t *Data, size_t Length,
+                                  uint32_t *RepliesSeen);
+int AppleBcmBtMaskMwsTransportConfigClaim(uint8_t *Data, size_t Length,
+                                          uint32_t *RepliesSeen);
+
+/*
+ * THE FOUR LE SCAN CONTROL COMMANDS, NAMED SO THE RECORD CAN SAY WHETHER THE
+ * ADD-A-DEVICE MODAL EVER TRIED TO SCAN AND IN WHICH DIALECT (0.24.0.0).
+ *
+ * The 0.22.0.0 record proved a paradox: the modal fails while the transport is
+ * flawless (commands written == completed, zero timeouts/drops/malformed) and
+ * LeExtAdvReports stays 0 for the whole session. Reports are only produced by
+ * extended scanning, so either BthPort never STARTED a scan when the modal was
+ * clicked -- which moves the fault above this driver -- or it started one and
+ * something about the exchange was wrong in a way no existing counter can see.
+ * The throttled persist could not separate those histories per click. These
+ * opcodes, counted individually and traced through the host-opcode ring,
+ * separate them in ONE capture.
+ *
+ * Linux gates the choice of dialect at hci_core.h:2013-2015 (use_ext_scan:
+ * Supported_Commands octet 37 bits 0x20 AND 0x40) and issues either
+ * HCI_OP_LE_SET_EXT_SCAN_PARAMS/ENABLE (hci_sync.c:3018) or the legacy pair
+ * (hci_sync.c:3013-3037). Windows' equivalent selection has no public source,
+ * which is exactly why it has to be measured.
+ */
+#define APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_PARAM          0x200bu
+#define APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_ENABLE         0x200cu
+#define APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS     0x2041u
+#define APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_ENABLE     0x2042u
+
+/* Mirrored value-for-value by the offline reader; 0 deliberately means "not a
+ * scan command" so a zeroed field can never impersonate one. */
+enum APPLE_BCM_BT_LE_SCAN_OPCODE {
+    AppleBcmBtLeScanOpcodeNone = 0,
+    AppleBcmBtLeScanOpcodeExtParams = 1,   /* 0x2041 */
+    AppleBcmBtLeScanOpcodeExtEnable = 2,   /* 0x2042 */
+    AppleBcmBtLeScanOpcodeLegacyParams = 3,/* 0x200b */
+    AppleBcmBtLeScanOpcodeLegacyEnable = 4,/* 0x200c */
+};
+
+int AppleBcmBtClassifyLeScanOpcode(uint16_t Opcode);
+
+/*
+ * Parse a Command Complete (0x0e) or Command Status (0x0f) for BOTH the
+ * answered opcode and the status byte. AppleBcmBtHciEventCompletedOpcode
+ * deliberately reports only the opcode; the status is what decides whether the
+ * chip ACCEPTED a scan command -- a completion counter alone cannot tell
+ * "completed" from "refused with Unsupported Feature (0x11) / Invalid
+ * Parameters (0x12)", and that distinction is the whole difference between
+ * "the modal's scan ran" and "the chip refused the modal's scan".
+ * Returns nonzero only when both fields were present and parsed.
+ */
+int AppleBcmBtHciCommandCompleteStatus(const uint8_t *Event, size_t Length,
+                                       uint16_t *Opcode, uint8_t *Status);
+
+/*
+ * THE HOST-COMMAND LATENCY HISTOGRAM: eight log2 buckets in milliseconds.
+ *
+ *   0: <1   1: 1-2   2: 2-4   3: 4-8
+ *   4: 8-16 5: 16-32 6: 32-64 7: >=64
+ *
+ * The ladder is chosen so that the 32 ms poll interval falls exactly on the
+ * bucket 5/6 boundary. With MSI undelivered the completion ring is drained by
+ * the periodic timer and by BthMini's own read pump, so a command's reply is
+ * expected to land uniformly inside one poll interval: a healthy distribution
+ * is concentrated in buckets 0-5 and EMPTY in 6-7. Weight in 6-7 means replies
+ * are taking longer than a whole poll period, which is the only shape that
+ * supports a latency explanation for a UI that gives up.
+ *
+ * A histogram rather than a maximum because a single outlier and a sustained
+ * mean demand opposite responses, and MaxCommandLatencyUs could not tell them
+ * apart -- which is exactly how a 329 ms figure that belonged to firmware
+ * download was read on 2026-08-05 as if it described the Bluetooth stack.
+ */
+#define APPLE_BCM_BT_LATENCY_BUCKETS 8u
+uint8_t AppleBcmBtLatencyBucket(uint32_t Microseconds);
 #define APPLE_BCM_BT_HCI_MAX_COMMAND_TRANSFER \
     (APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE + APPLE_BCM_BT_HCI_MAX_PARAMETERS)
 #define APPLE_BCM_BT_HCI_MAX_EVENT_TRANSFER \
@@ -992,6 +1067,18 @@ uint8_t AppleBcmBtValidateBthxReadPacketType(uint32_t PacketType);
 int AppleBcmBtValidateHciCommandFrame(const uint8_t *Data, size_t Length);
 int AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length);
 int AppleBcmBtValidateHciAclFrame(const uint8_t *Data, size_t Length);
+/*
+ * The publish rule for completion ring 2's HCI event branch. Nonzero only when
+ * the completion names the expected transfer ring, fits that ring's footer,
+ * and is a well-formed HCI event. The payload-location flag is deliberately
+ * NOT an input: hci_bcm4377.c:670 consults it only for d2h_buffers_only rings,
+ * of which the event ring is not one, so the payload is in the footer either
+ * way and refusing on the flag would drop frames the reference delivers.
+ */
+int AppleBcmBtEventCompletionIsPublishable(uint8_t ExpectedTransferRing,
+                                           uint8_t TransferRingId,
+                                           size_t Length, size_t FooterSize,
+                                           const uint8_t *Data);
 
 /* IOCTL_BTHX_WRITE_HCI returns the number of HCI data bytes accepted, not
  * the BTHX_HCI_PACKET_TYPE value.  Information is the size of that ULONG. */

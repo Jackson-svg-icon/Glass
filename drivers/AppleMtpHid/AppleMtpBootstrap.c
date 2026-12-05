@@ -34,8 +34,39 @@ AppleMtpBootstrapInitialize(
     Context->State = AppleMtpBootstrapNeedResources;
     Context->InterfaceKind = InterfaceKind;
     Context->Interface = Interface;
+    Context->PowerMethod = APPLE_MTP_POWER_METHOD_TRANSACTIONAL;
     Context->RequiresFirmware =
         InterfaceKind == AppleMtpInterfaceMultiTouch;
+    return AppleMtpBootstrapSuccess;
+}
+
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapRestart(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    )
+{
+    APPLE_MTP_GPIO_REQUIREMENT gpio;
+    APPLE_MTP_INTERFACE_KIND interfaceKind;
+    uint8_t interface;
+    int readyObserved;
+    APPLE_MTP_BOOTSTRAP_STATUS status;
+
+    if (Context == NULL ||
+        Context->State == AppleMtpBootstrapUninitialized)
+        return AppleMtpBootstrapInvalidArgument;
+    if (Context->State == AppleMtpBootstrapReady)
+        return AppleMtpBootstrapSuccess;
+
+    gpio = Context->Gpio;
+    interfaceKind = Context->InterfaceKind;
+    interface = Context->Interface;
+    readyObserved = Context->ReadyObserved;
+    status = AppleMtpBootstrapInitialize(
+        Context, interfaceKind, interface);
+    if (status != AppleMtpBootstrapSuccess)
+        return status;
+    Context->Gpio = gpio;
+    Context->ReadyObserved = readyObserved;
     return AppleMtpBootstrapSuccess;
 }
 
@@ -60,6 +91,31 @@ AppleMtpRecordGpioRequirement(
     memcpy(Requirement->Name, Block->String, Block->StringLength);
     Requirement->Name[Block->StringLength] = 0U;
     return AppleMtpBootstrapSuccess;
+}
+
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpGpioConnectionIndex(
+    const APPLE_MTP_GPIO_REQUIREMENT *Requirement,
+    uint32_t *ConnectionIndex
+    )
+{
+    static const uint8_t afeReset[] = "afe-reset";
+    static const uint8_t stmReset[] = "stm-reset";
+
+    if (Requirement == NULL || ConnectionIndex == NULL ||
+        !Requirement->Present)
+        return AppleMtpBootstrapInvalidArgument;
+    if (Requirement->NameLength == sizeof(afeReset) - 1U &&
+        memcmp(Requirement->Name, afeReset, sizeof(afeReset) - 1U) == 0) {
+        *ConnectionIndex = APPLE_MTP_GPIO_CONNECTION_AFE_RESET;
+        return AppleMtpBootstrapSuccess;
+    }
+    if (Requirement->NameLength == sizeof(stmReset) - 1U &&
+        memcmp(Requirement->Name, stmReset, sizeof(stmReset) - 1U) == 0) {
+        *ConnectionIndex = APPLE_MTP_GPIO_CONNECTION_STM_RESET;
+        return AppleMtpBootstrapSuccess;
+    }
+    return AppleMtpBootstrapInvalidGpio;
 }
 
 APPLE_MTP_BOOTSTRAP_STATUS
@@ -94,6 +150,10 @@ AppleMtpBootstrapResourcesReady(
         Context->State = AppleMtpBootstrapFailed;
         return AppleMtpBootstrapMissingResource;
     }
+    /* J414s advertises its reset GPIO in INIT and uses Asahi's method 1. */
+    Context->PowerMethod = Context->Gpio.Present ?
+        APPLE_MTP_POWER_METHOD_DIRECT :
+        APPLE_MTP_POWER_METHOD_TRANSACTIONAL;
     Context->State = AppleMtpBootstrapNeedEnable;
     return AppleMtpBootstrapSuccess;
 }
@@ -110,10 +170,14 @@ AppleMtpBootstrapNextCommand(
         return AppleMtpBootstrapCommandEnable;
     case AppleMtpBootstrapNeedFirmware:
         return AppleMtpBootstrapCommandFirmware;
-    case AppleMtpBootstrapNeedResetAssert:
-        return AppleMtpBootstrapCommandResetAssert;
-    case AppleMtpBootstrapNeedResetRelease:
-        return AppleMtpBootstrapCommandResetRelease;
+    case AppleMtpBootstrapNeedResetAssertWill:
+        return AppleMtpBootstrapCommandResetAssertWill;
+    case AppleMtpBootstrapNeedResetAssertHas:
+        return AppleMtpBootstrapCommandResetAssertHas;
+    case AppleMtpBootstrapNeedResetReleaseWill:
+        return AppleMtpBootstrapCommandResetReleaseWill;
+    case AppleMtpBootstrapNeedResetReleaseHas:
+        return AppleMtpBootstrapCommandResetReleaseHas;
     default:
         return AppleMtpBootstrapCommandNone;
     }
@@ -134,11 +198,17 @@ AppleMtpBootstrapCommandSent(
     case AppleMtpBootstrapCommandFirmware:
         Context->State = AppleMtpBootstrapWaitFirmware;
         break;
-    case AppleMtpBootstrapCommandResetAssert:
-        Context->State = AppleMtpBootstrapWaitResetAssert;
+    case AppleMtpBootstrapCommandResetAssertWill:
+        Context->State = AppleMtpBootstrapWaitResetAssertWill;
         break;
-    case AppleMtpBootstrapCommandResetRelease:
-        Context->State = AppleMtpBootstrapWaitResetRelease;
+    case AppleMtpBootstrapCommandResetAssertHas:
+        Context->State = AppleMtpBootstrapWaitResetAssertHas;
+        break;
+    case AppleMtpBootstrapCommandResetReleaseWill:
+        Context->State = AppleMtpBootstrapWaitResetReleaseWill;
+        break;
+    case AppleMtpBootstrapCommandResetReleaseHas:
+        Context->State = AppleMtpBootstrapWaitResetReleaseHas;
         break;
     default:
         return AppleMtpBootstrapInvalidState;
@@ -164,11 +234,17 @@ AppleMtpBootstrapCommandComplete(
     case AppleMtpBootstrapCommandFirmware:
         expected = AppleMtpBootstrapWaitFirmware;
         break;
-    case AppleMtpBootstrapCommandResetAssert:
-        expected = AppleMtpBootstrapWaitResetAssert;
+    case AppleMtpBootstrapCommandResetAssertWill:
+        expected = AppleMtpBootstrapWaitResetAssertWill;
         break;
-    case AppleMtpBootstrapCommandResetRelease:
-        expected = AppleMtpBootstrapWaitResetRelease;
+    case AppleMtpBootstrapCommandResetAssertHas:
+        expected = AppleMtpBootstrapWaitResetAssertHas;
+        break;
+    case AppleMtpBootstrapCommandResetReleaseWill:
+        expected = AppleMtpBootstrapWaitResetReleaseWill;
+        break;
+    case AppleMtpBootstrapCommandResetReleaseHas:
+        expected = AppleMtpBootstrapWaitResetReleaseHas;
         break;
     default:
         return AppleMtpBootstrapInvalidState;
@@ -186,12 +262,25 @@ AppleMtpBootstrapCommandComplete(
             AppleMtpBootstrapNeedFirmware : AppleMtpBootstrapReady;
         break;
     case AppleMtpBootstrapCommandFirmware:
-        Context->State = AppleMtpBootstrapNeedResetAssert;
+        Context->State = AppleMtpBootstrapNeedResetAssertWill;
         break;
-    case AppleMtpBootstrapCommandResetAssert:
-        Context->State = AppleMtpBootstrapNeedResetRelease;
+    case AppleMtpBootstrapCommandResetAssertWill:
+        Context->State = Context->PowerMethod ==
+            APPLE_MTP_POWER_METHOD_DIRECT ?
+            AppleMtpBootstrapNeedResetReleaseWill :
+            AppleMtpBootstrapNeedResetAssertHas;
         break;
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertHas:
+        Context->State = AppleMtpBootstrapNeedResetReleaseWill;
+        break;
+    case AppleMtpBootstrapCommandResetReleaseWill:
+        Context->State = Context->PowerMethod ==
+            APPLE_MTP_POWER_METHOD_DIRECT ?
+            (Context->ReadyObserved ? AppleMtpBootstrapReady :
+                                      AppleMtpBootstrapWaitReady) :
+            AppleMtpBootstrapNeedResetReleaseHas;
+        break;
+    case AppleMtpBootstrapCommandResetReleaseHas:
         Context->State = Context->ReadyObserved ?
             AppleMtpBootstrapReady : AppleMtpBootstrapWaitReady;
         break;

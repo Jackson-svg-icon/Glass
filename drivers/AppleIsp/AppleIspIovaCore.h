@@ -259,7 +259,7 @@ bool ntasi_isp_iova_expected_firmware_mapping(uint64_t iova, uint64_t *physical)
  *     free, so the allocator cannot itself allocate at IRQL and cannot fail in
  *     a way that leaves the table inconsistent.
  */
-#define NTASI_ISP_IOVA_MAX_NODES 64u
+#define NTASI_ISP_IOVA_MAX_NODES 512u
 
 struct ntasi_isp_iova_node {
     uint64_t start;

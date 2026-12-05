@@ -223,6 +223,61 @@ static void test_ring_backpressure_and_reuse(void)
           "wrapped reservation still aborts safely");
 }
 
+static void test_idle_event_reuse_does_not_reregister_workqueue(void)
+{
+    struct ntasi_agx_queue_store store;
+    struct ntasi_agx_queue_reservation reservation;
+    struct ntasi_agx_queue_outcome outcome;
+    uint32_t compute[3] = {0, 0, 1};
+    uint32_t generation;
+    uint32_t previous_stamp = 0;
+    uint8_t slot = NTASI_AGX_QUEUE_NO_SLOT;
+
+    ntasi_agx_queue_store_init(&store);
+    create_queue(&store, 7, 4, &generation);
+
+    /* Seven complete idle cycles reproduce the live failure boundary: the
+     * seventh compute is published at ring index 2 (done/rptr=2, wptr=3).
+     * Only cycle zero may advertise the persistent QueueInfo as new. */
+    for (uint32_t submit = 0; submit < 7u; submit++) {
+        check(ntasi_agx_queue_prepare(
+                  &store, 7, compute, compute, NULL, 0, &reservation) ==
+                  NTASI_AGX_QUEUE_OK,
+              "prepare repeated compute on persistent WorkQueue");
+        if (submit == 0) {
+            slot = reservation.event_slot[2];
+            check(reservation.new_pipe_mask ==
+                      NTASI_AGX_QUEUE_PIPE_COMPUTE_BIT,
+                  "first compute registers its WorkQueue exactly once");
+        } else {
+            check(reservation.event_slot[2] == slot,
+                  "same WorkQueue reacquires its tokenized Event slot");
+            check(reservation.new_pipe_mask == 0,
+                  "Event reacquisition does not re-register QueueInfo");
+            check(reservation.start_stamp[2] == previous_stamp,
+                  "reacquired Event preserves stamp continuity");
+        }
+        check(reservation.start_wptr[2] == submit % 4u &&
+                  reservation.end_wptr[2] == (submit + 1u) % 4u,
+              "persistent WorkQueue advances and wraps exact ring slots");
+        previous_stamp = reservation.target_stamp[2];
+        check(ntasi_agx_queue_arm(&store, reservation.token) ==
+                      NTASI_AGX_QUEUE_OK &&
+                  ntasi_agx_queue_publish(&store, reservation.token) ==
+                      NTASI_AGX_QUEUE_OK &&
+                  ntasi_agx_queue_complete_slot(
+                      &store, slot, reservation.target_stamp[2]) ==
+                      NTASI_AGX_QUEUE_OK &&
+                  ntasi_agx_queue_take_outcome(&store, &outcome) ==
+                      NTASI_AGX_QUEUE_OK,
+              "complete repeated compute and release idle Event slot");
+        check(!store.slots[slot].in_use &&
+                  store.queues[6].pipes[2].event_slot ==
+                      NTASI_AGX_QUEUE_NO_SLOT,
+              "idle Event release does not recreate WorkQueue");
+    }
+}
+
 static void test_prior_dependency_snapshot(void)
 {
     struct ntasi_agx_queue_store store;
@@ -315,6 +370,63 @@ static void test_invalid_stamp_fault_and_recovery(void)
               NTASI_AGX_QUEUE_OK,
           "queue recovers after cleanup");
     check(recovered_generation == generation + 1, "recovery increments generation");
+}
+
+static void test_whole_gpu_halt_resume_preserves_ring_epoch(void)
+{
+    struct ntasi_agx_queue_store store;
+    struct ntasi_agx_queue_reservation failed;
+    struct ntasi_agx_queue_reservation replacement;
+    struct ntasi_agx_queue_outcome outcome;
+    uint32_t commands[3] = {2, 0, 1};
+    uint32_t next[3] = {1, 0, 1};
+    uint32_t generation;
+    uint32_t vertex_wptr;
+    uint32_t compute_wptr;
+
+    ntasi_agx_queue_store_init(&store);
+    create_queue(&store, 17, 8, &generation);
+    check(ntasi_agx_queue_prepare(
+              &store, 17, commands, commands, NULL, 0, &failed) ==
+              NTASI_AGX_QUEUE_OK &&
+          ntasi_agx_queue_arm(&store, failed.token) == NTASI_AGX_QUEUE_OK &&
+          ntasi_agx_queue_publish(&store, failed.token) ==
+              NTASI_AGX_QUEUE_OK,
+          "publish mixed-pipe work before whole-GPU halt");
+    vertex_wptr = failed.end_wptr[0];
+    compute_wptr = failed.end_wptr[2];
+
+    check(ntasi_agx_queue_fail(
+              &store, 17, NTASI_AGX_QUEUE_FAULT_RESET) ==
+              NTASI_AGX_QUEUE_OK,
+          "whole-GPU halt fails old queue epoch");
+    check(ntasi_agx_queue_resume_after_halt(&store, 17) ==
+              NTASI_AGX_QUEUE_ERR_BUSY,
+          "halt resume refuses before old outcome is consumed");
+    check(ntasi_agx_queue_take_outcome(&store, &outcome) ==
+              NTASI_AGX_QUEUE_OK &&
+          !outcome.succeeded && outcome.token == failed.token,
+          "whole-GPU halt drains exact old outcome");
+    check(ntasi_agx_queue_resume_after_halt(&store, 17) ==
+              NTASI_AGX_QUEUE_OK,
+          "halt resume reopens drained retained queue");
+    check(store.queues[16].generation == generation,
+          "halt resume preserves persistent queue generation");
+
+    check(ntasi_agx_queue_prepare(
+              &store, 17, next, next, NULL, 0, &replacement) ==
+              NTASI_AGX_QUEUE_OK,
+          "retained queue accepts replacement work");
+    check(replacement.start_wptr[0] == vertex_wptr &&
+          replacement.start_wptr[2] == compute_wptr,
+          "retained queue continues at post-fault ring pointers");
+    check((replacement.new_pipe_mask & 0x5u) == 0x5u,
+          "first post-halt work re-registers each used pipe");
+    check(replacement.target_stamp[0] ==
+              ntasi_agx_stamp_next(failed.target_stamp[0]) &&
+          replacement.target_stamp[2] ==
+              ntasi_agx_stamp_next(failed.target_stamp[2]),
+          "post-halt events advance beyond discarded stamp baselines");
 }
 
 static void test_fail_phase_rules(void)
@@ -477,9 +589,11 @@ int main(void)
     test_retained_arm_unarm_and_prior_query();
     test_multpipe_completion_transaction();
     test_ring_backpressure_and_reuse();
+    test_idle_event_reuse_does_not_reregister_workqueue();
     test_prior_dependency_snapshot();
     test_stamp_window_backpressure();
     test_invalid_stamp_fault_and_recovery();
+    test_whole_gpu_halt_resume_preserves_ring_epoch();
     test_fail_phase_rules();
     test_failed_slot_reuse_rejects_late_completion();
     test_event_slot_exhaustion_is_atomic();

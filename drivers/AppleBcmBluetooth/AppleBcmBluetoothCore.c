@@ -165,7 +165,8 @@ AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
                               uint16_t RingId, uint64_t RingAddress,
                               uint16_t EntryCount,
                               uint16_t CompletionRingId, uint16_t Doorbell,
-                              uint16_t FooterBytes, int VirtualRing)
+                              uint16_t FooterBytes, int VirtualRing,
+                              int SyncRing)
 {
     memset(Message, 0, sizeof(*Message));
     Message->MessageType = APPLE_BCM_BT_CONTROL_CREATE_TRANSFER;
@@ -176,7 +177,39 @@ AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
     Message->EntryCount = EntryCount;
     Message->CompletionRingId = CompletionRingId;
     Message->Doorbell = Doorbell;
-    Message->Flags = VirtualRing ? APPLE_BCM_BT_TRANSFER_VIRTUAL : 0;
+    /*
+     * BOTH flags, exactly as bcm4377_create_transfer_ring composes them
+     * (hci_bcm4377.c:1043-1046). SYNC was dropped here until 0.21.0.0: the
+     * ring table said the two SCO rings were sync rings and the create-ring
+     * message never said so, which is a divergence this driver could not see
+     * because both halves lived in different files.
+     */
+    Message->Flags =
+        (uint16_t)((VirtualRing ? APPLE_BCM_BT_TRANSFER_VIRTUAL : 0u) |
+                   (SyncRing ? APPLE_BCM_BT_TRANSFER_SYNC : 0u));
+}
+
+/*
+ * The two destroy messages, exactly as bcm4377_destroy_transfer_ring
+ * (hci_bcm4377.c:1110-1112) and bcm4377_destroy_completion_ring (:1020-1022)
+ * compose them: memset to zero, msg_type, ring_id, nothing else.
+ */
+void
+AppleBcmBtBuildDestroyTransfer(APPLE_BCM_BT_DESTROY_RING *Message,
+                               uint16_t RingId)
+{
+    memset(Message, 0, sizeof(*Message));
+    Message->MessageType = APPLE_BCM_BT_CONTROL_DESTROY_TRANSFER;
+    Message->RingId = RingId;
+}
+
+void
+AppleBcmBtBuildDestroyCompletion(APPLE_BCM_BT_DESTROY_RING *Message,
+                                 uint16_t RingId)
+{
+    memset(Message, 0, sizeof(*Message));
+    Message->MessageType = APPLE_BCM_BT_CONTROL_DESTROY_COMPLETION;
+    Message->RingId = RingId;
 }
 
 int
@@ -326,51 +359,6 @@ AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue)
      * is false (only BCM4387 sets it), so bit 19 must be left untouched
      * here; only bit 16 is unconditionally set for every variant. */
     return CurrentValue | (1u << 16);
-}
-
-size_t
-AppleBcmBtBuildConfigRestoreOrder(uint32_t *OffsetsOut, size_t OffsetsOutCount)
-{
-    size_t produced = 0;
-    uint32_t offset;
-    int index;
-
-    if (OffsetsOut == NULL ||
-        OffsetsOutCount < APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS)
-        return 0;
-
-    /*
-     * 1. Capability region 0x40..0xfc, ascending. MSI and PCI Express live
-     *    here, and both must be back before the decodes are re-enabled below.
-     */
-    for (offset = APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET;
-         offset < APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES; offset += 4u)
-        OffsetsOut[produced++] = offset;
-
-    /* 2. Header dwords 15..10 (0x3c..0x28), descending -- pci.c:1803. */
-    for (index = 15; index >= 10; index--)
-        OffsetsOut[produced++] = (uint32_t)index * 4u;
-
-    /* 3. Header dwords 9..4 (0x24..0x10): the BARs, before COMMAND -- :1805. */
-    for (index = 9; index >= 4; index--)
-        OffsetsOut[produced++] = (uint32_t)index * 4u;
-
-    /* 4. Header dwords 3..0 (0x0c..0x00): COMMAND at 0x04 next to last, and
-     *    the read-only ID dword at 0x00 last -- pci.c:1806. */
-    for (index = 3; index >= 0; index--)
-        OffsetsOut[produced++] = (uint32_t)index * 4u;
-
-    return produced;
-}
-
-uint32_t
-AppleBcmBtSanitizeConfigRestoreValue(uint32_t Offset, uint32_t Value,
-                                     uint32_t PcieCapOffset)
-{
-    if (PcieCapOffset != 0u &&
-        Offset == PcieCapOffset + APPLE_BCM_BT_PCIE_DEVICE_CONTROL)
-        return Value & ~(uint32_t)APPLE_BCM_BT_PCIE_INITIATE_FLR;
-    return Value;
 }
 
 int
@@ -655,6 +643,353 @@ AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length)
                : 0;
 }
 
+/*
+ * THE BCM4388 STUFFS PRIVATE FLAGS INTO RESERVED PHY BITS OF EVERY LE EXTENDED
+ * ADVERTISING REPORT, AND LINUX HAS A CORE QUIRK FOR IT.
+ *
+ * hci_bcm4377.c:2521 sets `.broken_le_ext_adv_report_phy = true` for BCM4388
+ * (and :2507 for BCM4387). :502-505 states what it means: "this chip stuffs
+ * flags inside reserved bits of Primary/Secondary_PHY inside LE Extended
+ * Advertising Report events which have to be ignored". :2397-2398 turns it
+ * into HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY, whose own documentation
+ * (include/net/bluetooth/hci.h:352-360) says the reserved bits "are discarded
+ * ... required for some Apple/Broadcom controllers which abuse these reserved
+ * bits for unrelated flags", and net/bluetooth/hci_event.c:6524-6528 performs
+ * the discard:
+ *
+ *     info->primary_phy   &= 0x1f;
+ *     info->secondary_phy &= 0x1f;
+ *
+ * WHY THIS DRIVER HAS TO DO IT AND LINUX'S TRANSPORT DOES NOT. On Linux the
+ * fix lives in the HCI core because the core has a quirk mechanism. Windows
+ * has none: BthPort cannot be told a controller is out of spec, so the
+ * transport is the ONLY layer that sees the raw event and can normalise it.
+ *
+ * WHY IT IS SAFE. Bits 5-7 of Primary_PHY and Secondary_PHY are RESERVED by
+ * the Bluetooth core specification. A conforming consumer must ignore them, so
+ * clearing them cannot change the meaning of a report for anything that is
+ * reading it correctly -- it can only stop a consumer that is NOT ignoring
+ * them from seeing values the spec does not define.
+ *
+ * WHY IT IS INTERESTING HERE. An LE Extended Advertising Report is produced by
+ * LE extended scanning and by nothing else, and on Windows the surface that
+ * starts LE extended scanning is the Settings "Add a device" modal -- the one
+ * surface that fails on this machine while ordinary pairing works. This is
+ * therefore a HYPOTHESIS about that failure, not a demonstration of it: the
+ * erratum is proven from the reference for this exact part, but nothing here
+ * establishes what BthPort does when it sees a reserved bit set. The caller
+ * counts reports seen and reports actually carrying reserved bits, so the next
+ * capture answers both questions from the record.
+ *
+ * Returns the number of reports whose PHY bytes were modified. Operates in
+ * place on a caller-owned COPY of the frame; it must never be pointed at the
+ * DART arena.
+ */
+uint32_t
+AppleBcmBtFixupLeExtAdvReportPhy(uint8_t *Data, size_t Length,
+                                 uint32_t *ReportsSeen)
+{
+    size_t offset;
+    uint8_t remaining;
+    uint32_t fixed = 0;
+
+    if (ReportsSeen != NULL)
+        *ReportsSeen = 0;
+    /* LE Meta (0x3e) / subevent LE Extended Advertising Report (0x0d), with a
+     * self-consistent parameter length and a report count. */
+    if (Data == NULL || Length < 4u)
+        return 0;
+    if (Data[0] != APPLE_BCM_BT_HCI_EVENT_LE_META ||
+        Data[2] != APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT)
+        return 0;
+    if ((size_t)Data[1] != Length - APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE)
+        return 0;
+
+    remaining = Data[3];
+    offset = 4u;
+    while (remaining != 0) {
+        uint8_t dataLength;
+
+        /* The fixed part of one report is 24 bytes; struct
+         * hci_ev_le_ext_adv_info, include/net/bluetooth/hci.h:3001-3015. A
+         * report that does not fit ends the walk rather than reading past the
+         * frame -- a truncated burst is still worth the reports that DID fit. */
+        if (offset + APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED > Length)
+            break;
+        dataLength = Data[offset + 23u];
+        if (offset + APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED + (size_t)dataLength >
+            Length)
+            break;
+
+        if (ReportsSeen != NULL)
+            (*ReportsSeen)++;
+        if (((Data[offset + 9u] | Data[offset + 10u]) &
+             (uint8_t)~APPLE_BCM_BT_LE_PHY_MASK) != 0) {
+            Data[offset + 9u] &= APPLE_BCM_BT_LE_PHY_MASK;
+            Data[offset + 10u] &= APPLE_BCM_BT_LE_PHY_MASK;
+            fixed++;
+        }
+
+        offset += APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED + (size_t)dataLength;
+        remaining--;
+    }
+    return fixed;
+}
+
+/*
+ * Common gate for the two capability-claim strips below: is this frame a
+ * SUCCESSFUL Command Complete for `Opcode`, long enough to carry `ParamBytes`
+ * of return parameters after the status byte, with a self-consistent embedded
+ * length? Anything else must pass through byte-for-byte untouched -- the
+ * opcode is matched explicitly (both bytes) so no other Command Complete can
+ * ever be modified, and a failed reply (status != 0) is left alone because its
+ * return parameters are not valid data to edit.
+ */
+static int
+AppleBcmBtIsSuccessfulCommandComplete(const uint8_t *Data, size_t Length,
+                                      uint16_t Opcode, size_t ParamBytes)
+{
+    if (Data == NULL || Length < 6u + ParamBytes)
+        return 0;
+    if (Data[0] != APPLE_BCM_BT_HCI_EVT_COMMAND_COMPLETE)
+        return 0;
+    /* The embedded parameter length must describe exactly the bytes present
+     * -- the same rule every publishable event already satisfies. */
+    if ((size_t)Data[1] != Length - APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE)
+        return 0;
+    /* Opcode LE16 at [3..4], matched explicitly on both bytes. */
+    if (Data[3] != (uint8_t)(Opcode & 0xffu) ||
+        Data[4] != (uint8_t)(Opcode >> 8))
+        return 0;
+    /* Status at [5]: only a SUCCESSFUL reply carries meaningful params. */
+    if (Data[5] != 0x00u)
+        return 0;
+    return 1;
+}
+
+/*
+ * THE BCM4388 FALSELY CLAIMS LE CODED PHY, AND LINUX HAS A CORE QUIRK FOR IT.
+ *
+ * hci_bcm4377.c:2521 sets `.broken_le_coded = true` for BCM4388 (:2506 for
+ * BCM4387, :2492 for BCM4378) and :2395-2396 raises HCI_QUIRK_BROKEN_LE_CODED,
+ * documented at include/net/bluetooth/hci.h:333-341: "When this quirk is set,
+ * LE Coded PHY shall not be used ... erroneously claim to support it but it
+ * causes problems with extended scanning". The commit that applied it to this
+ * silicon family (41e9cdea9c4a, "Bluetooth: hci_bcm4377: Mark bcm4378/bcm4387
+ * as BROKEN_LE_CODED") measured the failure: "claim to support LE Coded PHY
+ * but fail to pair (reliably) with BLE devices if it is enabled ... pairing
+ * appears to be completely broken".
+ *
+ * EFFECT IN THE LINUX CORE. le_coded_capable(dev) is `(dev->le_features[1] &
+ * HCI_LE_PHY_CODED) && !quirk` (hci_core.h:1984-1986, HCI_LE_PHY_CODED 0x08 at
+ * hci.h:643), so the quirked host never adds Coded to the default PHYs
+ * (hci_sync.c:4931-4936) and never sets LE_SCAN_PHY_CODED in
+ * LE_Set_Extended_Scan_Parameters (hci_sync.c:2996-3001). The controller is
+ * never asked to scan on the PHY it cannot deliver.
+ *
+ * WHY THE TRANSPORT DOES IT HERE. Windows has no quirk mechanism: BthPort
+ * selects extended-scan PHYs from the controller's own LE feature claims, and
+ * the claim travels in exactly one standard place -- the Command Complete for
+ * LE_Read_Local_Supported_Features (0x2003). Clearing the bit there produces
+ * the identical host behavior the reference produces. A host that never
+ * intended to use Coded PHY reads a byte it would have ignored; a host that
+ * did is stopped from driving the exact configuration upstream calls broken.
+ *
+ * WHY IT IS INTERESTING HERE. The Settings "Add a device" modal is the only
+ * Windows surface that starts LE EXTENDED scanning -- the precise surface this
+ * quirk exists for -- and it is the one surface still failing after 0.21.0.0
+ * proved the report frames themselves arrive clean. Every working surface
+ * (Control-Center pairing: classic ACL + plain HCI events) never touches Coded
+ * PHY.
+ *
+ * Frame layout, from the event code (same base as every validator above):
+ * [0]=0x0e [1]=plen [2]=num_pkts [3..4]=opcode LE [5]=status
+ * [6..13]=LE_Features[0..7]; byte 1 at [7], bit 0x08 = LE Coded PHY (spec bit
+ * 11). Operates in place on a caller-owned COPY; never point it at the DART
+ * arena.
+ */
+int
+AppleBcmBtMaskLeCodedPhyClaim(uint8_t *Data, size_t Length,
+                              uint32_t *RepliesSeen)
+{
+    size_t codedByte =
+        APPLE_BCM_BT_LE_FEATURES_OFFSET + APPLE_BCM_BT_LE_FEATURE_CODED_PHY_BYTE;
+
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 0;
+    if (!AppleBcmBtIsSuccessfulCommandComplete(
+            Data, Length, APPLE_BCM_BT_HCI_OP_LE_READ_LOCAL_FEATURES,
+            8u /* LE_Features */))
+        return 0;
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 1;
+    if ((Data[codedByte] & APPLE_BCM_BT_LE_FEATURE_CODED_PHY_MASK) == 0)
+        return 0;
+    Data[codedByte] &= (uint8_t)~APPLE_BCM_BT_LE_FEATURE_CODED_PHY_MASK;
+    return 1;
+}
+
+/*
+ * THE BCM4388 ALSO CLAIMS A BROKEN MWS TRANSPORT CONFIG IMPLEMENTATION.
+ *
+ * hci_bcm4377.c:2520 sets `.broken_mws_transport_config = true` for BCM4388;
+ * :2391-2392 raises HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG, and the core's
+ * mws_transport_config_capable() -- `(dev->commands[30] & 0x08) && !quirk`
+ * (hci_core.h:2080) -- then skips HCI_OP_GET_MWS_TRANSPORT_CONFIG during init
+ * (hci_sync.c:4810-4817). The claim the quirk suppresses reaches the host in
+ * the Command Complete for Read_Local_Supported_Commands (0x1002): octet 30
+ * bit 0x08 of the 64-octet Supported_Commands mask. BthPort reads that reply
+ * during its own init, so this IS a Windows-visible surface, and the analogous
+ * strip is to clear the bit there. A host that never issues the MWS command is
+ * unaffected; one that would have is spared a reply from an implementation the
+ * vendor marks broken. Not the modal's bug -- init demonstrably survives --
+ * ported for parity and counted so the record can say whether it ever fires.
+ *
+ * Frame layout: [0]=0x0e [1]=plen(0x44) [2]=num_pkts [3]=0x02 [4]=0x10
+ * [5]=status [6..69]=Supported_Commands[0..63]; octet 30 at [36], bit 0x08.
+ */
+int
+AppleBcmBtMaskMwsTransportConfigClaim(uint8_t *Data, size_t Length,
+                                      uint32_t *RepliesSeen)
+{
+    size_t mwsByte = APPLE_BCM_BT_LE_FEATURES_OFFSET +
+                     APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_OCTET;
+
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 0;
+    if (!AppleBcmBtIsSuccessfulCommandComplete(
+            Data, Length, APPLE_BCM_BT_HCI_OP_READ_LOCAL_COMMANDS,
+            APPLE_BCM_BT_SUPPORTED_COMMANDS_OCTETS))
+        return 0;
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 1;
+    if ((Data[mwsByte] & APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_MASK) == 0)
+        return 0;
+    Data[mwsByte] &= (uint8_t)~APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_MASK;
+    return 1;
+}
+
+int
+AppleBcmBtClassifyLeScanOpcode(uint16_t Opcode)
+{
+    switch (Opcode) {
+    case APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS:
+        return (int)AppleBcmBtLeScanOpcodeExtParams;
+    case APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_ENABLE:
+        return (int)AppleBcmBtLeScanOpcodeExtEnable;
+    case APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_PARAM:
+        return (int)AppleBcmBtLeScanOpcodeLegacyParams;
+    case APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_ENABLE:
+        return (int)AppleBcmBtLeScanOpcodeLegacyEnable;
+    default:
+        return (int)AppleBcmBtLeScanOpcodeNone;
+    }
+}
+
+/*
+ * Opcode AND status, from either reply shape. The layouts diverge after the
+ * event header and both are pinned by the same spec section every other
+ * validator here cites:
+ *
+ *   Command Complete: [0]=0x0e [1]=plen [2]=num_pkts [3..4]=opcode [5]=status
+ *   Command Status:   [0]=0x0f [1]=plen [2]=status [3]=num_pkts [4..5]=opcode
+ *
+ * Six bytes are required either way, which is also what
+ * AppleBcmBtHciEventCompletedOpcode requires for a Command Status -- a
+ * five-byte Command Complete would let that helper name an opcode this one
+ * cannot supply a status for, so the two disagree only on a frame the
+ * publishable-event rule already rejects (embedded length never matches).
+ */
+int
+AppleBcmBtHciCommandCompleteStatus(const uint8_t *Event, size_t Length,
+                                   uint16_t *Opcode, uint8_t *Status)
+{
+    if (Event == NULL || Opcode == NULL || Status == NULL || Length < 6u)
+        return 0;
+    if (Event[0] == APPLE_BCM_BT_HCI_EVT_COMMAND_COMPLETE) {
+        *Opcode = (uint16_t)((uint16_t)Event[3] | ((uint16_t)Event[4] << 8));
+        *Status = Event[5];
+        return 1;
+    }
+    if (Event[0] == APPLE_BCM_BT_HCI_EVT_COMMAND_STATUS) {
+        *Opcode = (uint16_t)((uint16_t)Event[4] | ((uint16_t)Event[5] << 8));
+        *Status = Event[2];
+        return 1;
+    }
+    return 0;
+}
+
+uint8_t
+AppleBcmBtLatencyBucket(uint32_t Microseconds)
+{
+    uint32_t milliseconds = Microseconds / 1000u;
+    uint8_t bucket = 0;
+
+    /* <1 ms is bucket 0; every doubling after that is the next bucket, and
+     * everything at or above 64 ms saturates in the last one. */
+    while (milliseconds != 0 && bucket < APPLE_BCM_BT_LATENCY_BUCKETS - 1u) {
+        milliseconds >>= 1;
+        bucket++;
+    }
+    return bucket;
+}
+
+/*
+ * THE RULE FOR PUBLISHING AN INBOUND COMPLETION TO BthPort AS AN HCI EVENT.
+ *
+ * THE PAYLOAD-LOCATION FLAG IS DELIBERATELY NOT CONSULTED HERE, AND THAT IS A
+ * CORRECTION TO THIS FUNCTION'S FIRST VERSION.
+ *
+ * bcm4377_handle_event (hci_bcm4377.c:670-683) re-points the payload at the
+ * mapped pool ONLY when `ring->d2h_buffers_only && (flags & PAYLOAD_MAPPED)`.
+ * d2h_buffers_only is set on exactly one ring, acl_d2h (hci_bcm4377.c:1777);
+ * hci_d2h (:1735-1739) and sco_d2h (:1748-1753) do not set it. So on the event
+ * ring the reference IGNORES the flag entirely and always takes the payload
+ * from the completion footer.
+ *
+ * 0.21.0.0's first draft REFUSED a ring-2 event whose PAYLOAD_MAPPED bit was
+ * set. That was wrong in the dangerous direction: if the controller ever sets
+ * that bit on the event ring -- spuriously, or carrying a meaning we do not
+ * know -- the reference still delivers the frame correctly from the footer,
+ * while we would have DROPPED it, and a dropped Command Complete is a BthMini
+ * command timeout and a dead radio. Refusing is not the conservative choice
+ * when the payload is demonstrably in the footer either way.
+ *
+ * The flag is now an OBSERVATION rather than a verdict: the drain counts it
+ * into EventPayloadMappedCount and delivers the footer regardless, exactly as
+ * the reference does. If that counter is ever nonzero then the event ring does
+ * map payloads on this part and the drain needs a pool -- but that will have
+ * been MEASURED rather than guessed at, and no frame is lost proving it.
+ *
+ * The three predicates that remain, in the order a completion fails them:
+ *
+ *   1. The completion must name the transfer ring the caller expects.
+ *      Completion ring 2 carries BOTH hci_d2h and acl_d2h
+ *      (hci_bcm4377.c:1710-1712), so "which ring reported" is a real question
+ *      there and the caller must not assume it. The reference makes the same
+ *      check as a ring-membership mask at hci_bcm4377.c:757.
+ *   2. The payload must fit the footer it is claimed to be in.
+ *   3. It must be a well-formed HCI event -- its embedded parameter-length
+ *      byte must equal its length.
+ *
+ * PREDICATE 3 IS A DELIBERATE DIVERGENCE, NOT AN OVERSIGHT ON EITHER SIDE. The
+ * reference validates nothing: hci_bcm4377.c:685-692 allocates an skb and
+ * hands the bytes straight to hci_recv_frame. Windows' BthPort is markedly
+ * less forgiving than Linux's HCI core, and 0.18.0.0 added exact
+ * embedded-length checks on the strength of a measured failure. It stays.
+ */
+int
+AppleBcmBtEventCompletionIsPublishable(uint8_t ExpectedTransferRing,
+                                       uint8_t TransferRingId, size_t Length,
+                                       size_t FooterSize, const uint8_t *Data)
+{
+    if (TransferRingId != ExpectedTransferRing)
+        return 0;
+    if (Length > FooterSize)
+        return 0;
+    return AppleBcmBtValidateHciEventFrame(Data, Length);
+}
+
 int
 AppleBcmBtValidateHciAclFrame(const uint8_t *Data, size_t Length)
 {
@@ -803,7 +1138,7 @@ AppleBcmBtClassifyStartPath(uint32_t WindowMask, uint32_t Bootstage,
         return (uint8_t)AppleBcmBtStartPathCold;
     if (Bootstage == APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED &&
         RtiStatus == APPLE_BCM_BT_CORE_RTI_STATE_TWO)
-        return (uint8_t)AppleBcmBtStartPathWarmQuiesced;
+        return (uint8_t)AppleBcmBtStartPathWarmRunning;
     return (uint8_t)AppleBcmBtStartPathWarmUnconfirmed;
 }
 
@@ -815,8 +1150,8 @@ AppleBcmBtStartPathName(uint8_t Path)
         return "not-probed";
     case AppleBcmBtStartPathCold:
         return "cold";
-    case AppleBcmBtStartPathWarmQuiesced:
-        return "warm-quiesced";
+    case AppleBcmBtStartPathWarmRunning:
+        return "warm-running";
     case AppleBcmBtStartPathWarmUnconfirmed:
         return "warm-unconfirmed";
     default:
@@ -883,10 +1218,16 @@ AppleBcmBtClampPollIntervalMs(uint32_t Requested, int Present)
 {
     if (!Present)
         return APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS;
-    /* 0 is a MEANINGFUL value here -- "disable the timer" -- and must survive
-     * the clamp rather than being read as "unset" and replaced by the default.
-     * That is the whole point of the separate Present flag, and it is the A/B
-     * control for the 0.16.0.0 latency regression. */
+    /* 0 is a MEANINGFUL value here -- "disable" -- and must survive the clamp
+     * rather than being read as "unset" and replaced by the default; that is
+     * the whole point of the separate Present flag. Since 0.19.0.0 only the
+     * IDLE knob's caller still accepts the 0 this returns ("never demote once
+     * MSI proves itself"). The ACTIVE knob's caller REFUSES it and runs at
+     * the default: with the 0.18.0.0 write contract, a disabled timer on a
+     * platform without MSI delivery leaves a host command's reply with no
+     * drain source at all, and on 2026-08-03 a stale 0 override did exactly
+     * that to a live radio (see AppleBcmBtCreatePollTimer). The distinction
+     * lives at the callers because only they know which knob this is. */
     if (Requested == 0u)
         return 0u;
     /*
@@ -963,6 +1304,10 @@ _Static_assert(sizeof(APPLE_BCM_BT_CREATE_COMPLETION) == 0x34,
                "Broadcom Bluetooth create-completion ABI changed");
 _Static_assert(sizeof(APPLE_BCM_BT_CREATE_TRANSFER) == 0x34,
                "Broadcom Bluetooth create-transfer ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_DESTROY_RING) == 0x34,
+               "Broadcom Bluetooth destroy-ring ABI changed "
+               "(hci_bcm4377.c:240-241, :292-293 pin both to "
+               "BCM4377_CONTROL_MSG_SIZE)");
 _Static_assert(sizeof(APPLE_BCM_BT_CONTEXT) == 0x68,
                "Broadcom Bluetooth context ABI changed");
 _Static_assert(sizeof(APPLE_BCM_BT_RING_STATE) == 0x3c,

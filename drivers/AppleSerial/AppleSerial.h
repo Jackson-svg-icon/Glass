@@ -78,6 +78,8 @@ typedef struct _APPLE_SERIAL_CONTEXT {
     SERIAL_CHARS Chars;
     SERIAL_HANDFLOW HandFlow;
     ULONG WaitMask;
+    WDFQUEUE WaitMaskQueue;
+    KSPIN_LOCK WaitMaskLock;
     ULONG ShadowModemControl; /* SERIAL_DTR_STATE / SERIAL_RTS_STATE bits */
 
     apple_serial_ring_t RxRing;
