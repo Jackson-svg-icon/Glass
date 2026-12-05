@@ -673,6 +673,9 @@ struct agxw_g17_job {
     uint32_t submitted_generation;
     uint32_t compute_submitted_generation;
     uint32_t template_slot;
+    /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
+     * when boot->config.is_g15c != 0; NULL on J813 G17). */
+    void *g15;
 };
 
 enum agxw_g17_job_phase {

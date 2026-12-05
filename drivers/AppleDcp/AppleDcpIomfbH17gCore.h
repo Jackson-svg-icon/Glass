@@ -61,10 +61,20 @@ int asi_dcp_h17g_method_sizes(enum asi_dcp_h17g_method method,
                               uint32_t *in_size, uint32_t *out_size);
 
 /* Source tags for RGB surfaces. The internal panel takes P3-D65 (its EDID
- * primaries) so the firmware shows the compositor's values unconverted. */
+ * primaries) so the firmware shows the compositor's values unconverted.
+ * Wire values match Linux drivers/gpu/drm/apple/iomfb_plane.h. */
 enum asi_dcp_h17g_colorspace {
     ASI_DCP_H17G_COLORSPACE_UNSPECIFIED = 0,
+    ASI_DCP_H17G_COLORSPACE_BT709 = 2,
+    ASI_DCP_H17G_COLORSPACE_BT2020 = 9,
     ASI_DCP_H17G_COLORSPACE_P3_D65 = 12
+};
+
+/* Transfer functions for DCP surface headers (zero = sRGB/SDR default). */
+enum asi_dcp_h17g_xfer_func {
+    ASI_DCP_H17G_XFER_SRGB = 0,   /* DCP wire 13 (DCP_XFER_FUNC_SDR) */
+    ASI_DCP_H17G_XFER_PQ = 1,     /* DCP wire 16 (DCP_XFER_FUNC_PQ / ST 2084) */
+    ASI_DCP_H17G_XFER_LINEAR = 2  /* DCP wire 8  (DCP_XFER_FUNC_LINEAR) */
 };
 
 struct asi_dcp_h17g_rect { uint32_t x, y, width, height; };
@@ -90,6 +100,8 @@ struct asi_dcp_h17g_surface {
     enum asi_dcp_h17g_colorspace colorspace;
     /* Zero (BGRA8) for every caller written before L10R existed. */
     enum asi_dcp_h17g_format format;
+    /* Zero (sRGB/SDR) for every caller written before HDR/PQ existed. */
+    enum asi_dcp_h17g_xfer_func xfer_func;
 };
 
 struct asi_dcp_h17g_plane {
@@ -117,6 +129,11 @@ struct asi_dcp_h17g_swap {
     bool brightness_update;
     uint32_t brightness_nits;
     uint32_t brightness_max_nits;
+    /* Optional EDR headroom in milli-units (0 or 1000 = 1.0x SDR; up to 16000
+     * = 16.0x XDR on J516c mini-LED). Panel peak ceiling (e.g. 1600 nits)
+     * applies when edr_headroom_x1000 > 1000; 0 falls back to brightness_max_nits. */
+    uint32_t edr_headroom_x1000;
+    uint32_t edr_peak_nits;
 };
 
 struct asi_dcp_h17g_submit_reply {

@@ -153,6 +153,17 @@ int asi_dcp_iomfb_parse_timing_elements(
     const uint8_t *data, size_t data_len,
     struct asi_dcp_iomfb_timing_catalog *result);
 
+/*
+ * Parse one complete DCP TimingElements blob matching a specific active panel
+ * geometry (active_width x active_height, or 0 x 0 to accept any non-virtual
+ * native geometry). Used by firmware 27.2 multi-mode ProMotion panels (J516c
+ * 3456x2234 @ 60/120 Hz).
+ */
+int asi_dcp_iomfb_parse_timing_elements_for_size(
+    const uint8_t *data, size_t data_len,
+    uint32_t active_width, uint32_t active_height,
+    struct asi_dcp_iomfb_timing_catalog *result);
+
 struct asi_dcp_iomfb_property_result {
     struct asi_dcp_iomfb_timing_catalog timing_catalog;
     int32_t timing_status;

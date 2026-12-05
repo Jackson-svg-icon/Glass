@@ -43,6 +43,21 @@ extern "C" {
 #define AGXW_G17_GFX1_WRAPPER_BASE UINT64_C(0x582e00000)
 #define AGXW_G17_WRAPPER_SIZE UINT64_C(0x88000)
 
+/* Fixed J516c (T6031, G15C, 26B123) windows (GPUF.asl indices 0..1). */
+#define AGXW_G15C_SGX_BASE UINT64_C(0x408000000)
+#define AGXW_G15C_SGX_SIZE UINT64_C(0x2000000)
+#define AGXW_G15C_ASC_BASE UINT64_C(0x40a400000)
+#define AGXW_G15C_ASC_SIZE UINT64_C(0x6c000)
+
+/* Firmware segment sizes for J516c 26B123 (RTKit-3514.41.1). */
+#define AGXW_G15C_TEXT_SIZE UINT64_C(0x60000)
+#define AGXW_G15C_DATA_SIZE UINT64_C(0x12c000)
+#define AGXW_G15C_SHARED_RO_SIZE UINT64_C(0x8000)
+#define AGXW_G15C_HANDOFF_MIN UINT64_C(0x648)
+#define AGXW_G15C_TTBS_MIN UINT64_C(0x400)
+#define AGXW_G15C_PAGETABLES_MIN UINT64_C(0x40000)
+#define AGXW_G15C_SHARED_L2_MIN UINT64_C(0x4000)
+
 /* Firmware DATA sizes the 25G76 firmware runs with (live_boot.rs). */
 #define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
 #define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
@@ -173,6 +188,10 @@ struct agxw_g17_boot_ops {
      * with powered_on=0 right after stop_confirm confirms both CPUs stopped
      * and BEFORE power_off_domain(PMGR_GFX). */
     void (*on_power_state)(void *context, uint32_t powered_on);
+    /* Optional data-cache clean to Point of Coherency (`dc cvac` + `dsb sy`).
+     * Required on T6031 G15C where the GPU UAT table walker does not snoop CPU
+     * caches (Linux asahi mmu.rs clean_poc: true). NULL-safe on snooping SoCs. */
+    void (*clean_poc)(void *context, const void *ptr, size_t len);
 };
 
 struct agxw_g17_boot_config {
@@ -199,6 +218,12 @@ struct agxw_g17_boot_config {
         uint64_t counter_ticks; /* ops.counter delta over the window */
         uint64_t qpc_ticks;     /* KeQueryPerformanceCounter delta, same window */
     } counter_windows[5];
+    /* Nonzero selects T6031 G15C 26B123 single-ASC boot & runtime path
+     * (agxw_g15_boot.c / agxw_g15_job.c); zero keeps J813 G17 unchanged. */
+    uint32_t is_g15c;
+    uint32_t g15c_reserved;
+    struct agxw_g17_memory_region g15c_text;
+    struct agxw_g17_memory_region g15c_shared_ro;
 };
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
@@ -492,6 +517,9 @@ struct agxw_g17_boot {
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
+    /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
+     * agxw_g15_boot_run when config.is_g15c != 0; NULL on J813 G17). */
+    void *g15;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items

@@ -3,11 +3,43 @@
 
 #include <string.h>
 
-static const uint32_t stream_sid[ASI_J813_STREAM_COUNT] = {
-    ASI_J813_DCP_SID,
-    ASI_J813_PIODMA_SID,
-    ASI_J813_SCANOUT_SID,
-};
+static uint32_t board_stream_sid(const struct asi_dcp_board_config *board,
+                                 uint32_t stream)
+{
+    if (board == NULL)
+        board = &asi_dcp_board_j813;
+    switch (stream) {
+    case ASI_J813_STREAM_DCP:
+        return board->sid_dcp;
+    case ASI_J813_STREAM_PIODMA:
+        return board->sid_piodma;
+    case ASI_J813_STREAM_SCANOUT:
+        return board->sid_scanout;
+    default:
+        return 0;
+    }
+}
+
+static const char *session_swap_tag(const struct asi_j813_session *s,
+                                    enum asi_dcp_h17g_method m)
+{
+    if (s != NULL && s->board != NULL &&
+        s->board->proto == ASI_DCP_PROTO_V27_2) {
+        if (m == ASI_DCP_H17G_SWAP_START)
+            return asi_dcp_v27_2_method_tag(ASI_DCP_V27_SWAP_START);
+        if (m == ASI_DCP_H17G_SWAP_SUBMIT)
+            return asi_dcp_v27_2_method_tag(ASI_DCP_V27_SWAP_SUBMIT);
+    }
+    return asi_dcp_h17g_method_tag(m);
+}
+
+static const char *session_done_tag(const struct asi_j813_session *s)
+{
+    return (s != NULL && s->board != NULL &&
+            s->board->proto == ASI_DCP_PROTO_V27_2)
+               ? "D594"
+               : "D590";
+}
 
 static struct ntasi_rtkit_runtime *rtkit_of(struct asi_j813_session *s)
 {
@@ -193,11 +225,12 @@ static void dart_stop(struct asi_j813_session *s, uint8_t reason,
  * the owner maps, stays always compared: its meaning is not established.
  * Reads only; nothing is written or cleared, and the baseline is unchanged. */
 #define ASI_J813_DART_STATUS_BIT12 UINT32_C(0x1000)
-static int dart_moved(const struct asi_j813_dart_snapshot *b,
+static int dart_moved(const struct asi_dcp_board_config *board,
+                      const struct asi_j813_dart_snapshot *b,
                       const struct asi_j813_dart_snapshot *n)
 {
-    const uint32_t sid0 = UINT32_C(1) << ASI_J813_SCANOUT_SID;
-    const uint32_t sid23 = UINT32_C(1) << ASI_J813_DCP_SID;
+    const uint32_t sid0 = UINT32_C(1) << board->sid_scanout;
+    const uint32_t sid23 = UINT32_C(1) << board->sid_dcp;
     const int sid0_pending = ((b->disp0_bitmap | n->disp0_bitmap) & sid0) != 0;
     const int sid23_pending = ((b->dcp_bitmap | n->dcp_bitmap) & sid23) != 0;
 
@@ -219,34 +252,45 @@ static int scanout_invalidate(struct asi_j813_stream_context *c)
 {
     struct asi_j813_session *s = c->session;
     uint64_t first = c->range_first, last = c->range_last, slot, t0;
-    const uint32_t command = 0xe100u | c->sid; /* FLUSH_SID|V2|RANGE|STT */
+    uint32_t command;
     int status;
 
     if (s->dart_stopped != 0)
         return -1; /* E: nothing after a stop */
-    if (!c->range_pending || first > last || first < ASI_J813_ARENA_BASE ||
-        last >= ASI_J813_ARENA_BASE + ASI_J813_ARENA_LENGTH ||
-        ((first - ASI_J813_ARENA_BASE) >> ASI_J813_SLOT_SHIFT) !=
-            ((last - ASI_J813_ARENA_BASE) >> ASI_J813_SLOT_SHIFT)) {
+    if (!c->range_pending || first > last || first < s->board->arena_base ||
+        last >= s->board->arena_base + s->board->arena_length ||
+        ((first - s->board->arena_base) >> ASI_J813_SLOT_SHIFT) !=
+            ((last - s->board->arena_base) >> ASI_J813_SLOT_SHIFT)) {
         s->range_refused++;
         return -1;
     }
     c->range_pending = 0;
-    slot = (first - ASI_J813_ARENA_BASE) >> ASI_J813_SLOT_SHIFT;
+    slot = (first - s->board->arena_base) >> ASI_J813_SLOT_SHIFT;
     if ((s->live_slots & (UINT32_C(1) << slot)) != 0) {
         s->range_refused++;
         return -1; /* R4: the pipe may be scanning it */
     }
     t0 = s->ops.now_us(s->opaque);
-    status = s->ops.invalidate_range(s->opaque, c->sid, first, last);
-    s->range_invalidates++;
-    s->range_last_start = (uint32_t)((first >> 14) << 2);
-    s->range_last_end = (uint32_t)((last >> 14) << 2);
+    if (!s->board->require_range_inv) {
+        /* Older DART (< v2.2, e.g. T6031) has flush-by-dva = 0: issue whole-SID
+         * FLUSH_SID for the scanout stream while keeping the same live-slot
+         * and fault-baseline guards. */
+        command = 0x100u | c->sid;
+        s->whole_sid0++;
+        status = s->ops.invalidate(s->opaque, c->sid);
+    } else {
+        command = 0xe100u | c->sid; /* FLUSH_SID|V2|RANGE|STT */
+        status = s->ops.invalidate_range(s->opaque, c->sid, first, last);
+        s->range_invalidates++;
+        s->range_last_start = (uint32_t)((first >> 14) << 2);
+        s->range_last_end = (uint32_t)((last >> 14) << 2);
+    }
     if (status == ASI_J813_INVALIDATE_TIMEOUT) {
         /* E: stop: no retry, no whole-stream fallback, no unlock. */
         dart_stop(s, ASI_J813_STOP_TIMEOUT, c->sid, command,
                   (uint32_t)(s->ops.now_us(s->opaque) - t0),
-                  s->range_invalidates);
+                  s->board->require_range_inv ? s->range_invalidates
+                                              : s->whole_sid0);
         return -1;
     }
     if (status == 0 && s->dart_baseline.taken != 0) {
@@ -254,10 +298,13 @@ static int scanout_invalidate(struct asi_j813_stream_context *c)
         struct asi_j813_dart_snapshot now;
 
         memset(&now, 0, sizeof(now));
-        asi_j813_session_dart_snapshot(s, &now, 1u, s->range_invalidates);
-        if (dart_moved(&s->dart_baseline, &now)) {
+        asi_j813_session_dart_snapshot(
+            s, &now, 1u,
+            s->board->require_range_inv ? s->range_invalidates : s->whole_sid0);
+        if (dart_moved(s->board, &s->dart_baseline, &now)) {
             dart_stop(s, ASI_J813_STOP_MOVED, c->sid, command, 0,
-                      s->range_invalidates);
+                      s->board->require_range_inv ? s->range_invalidates
+                                                  : s->whole_sid0);
             return -1;
         }
     }
@@ -272,7 +319,7 @@ static int dart_invalidate(void *opaque)
     uint64_t t0;
     int status;
 
-    if (c->sid == ASI_J813_SCANOUT_SID)
+    if (c->sid == s->board->sid_scanout)
         return scanout_invalidate(c);
     if (s->dart_stopped != 0)
         return -1;
@@ -647,7 +694,7 @@ static int owed_reply(struct asi_j813_session *s, uint64_t payload)
     if (late > s->max_late_us)
         s->max_late_us = late;
     note_event(s, ASI_J813_EV_LATE,
-               asi_dcp_h17g_method_tag((enum asi_dcp_h17g_method)s->owed.method),
+               session_swap_tag(s, (enum asi_dcp_h17g_method)s->owed.method),
                (uint32_t)(late / 1000u));
     if (s->owed.draining) {
         s->owed.matched = 1; /* swap_call hands it to its caller */
@@ -659,17 +706,29 @@ static int owed_reply(struct asi_j813_session *s, uint64_t payload)
     if (s->owed.method == ASI_DCP_H17G_SWAP_START) {
         uint32_t id = 0, ret = 1;
 
-        if (asi_dcp_h17g_start_reply(s->owed.reply, s->owed.out_len, &id,
-                                     &ret) == ASI_DCP_H17G_OK &&
+        if ((s->board->proto == ASI_DCP_PROTO_V27_2
+                 ? asi_dcp_v27_start_reply(s->owed.reply, s->owed.out_len, &id,
+                                           &ret) == ASI_DCP_V27_OK
+                 : asi_dcp_h17g_start_reply(s->owed.reply, s->owed.out_len, &id,
+                                            &ret) == ASI_DCP_H17G_OK) &&
             ret == 0 && id != 0)
             s->open_swap_id = id;
     } else if (s->owed.method == ASI_DCP_H17G_SWAP_SUBMIT) {
-        struct asi_dcp_h17g_submit_reply reply;
+        if (s->board->proto == ASI_DCP_PROTO_V27_2) {
+            struct asi_dcp_v27_submit_reply v27_reply;
 
-        if (asi_dcp_h17g_submit_reply_parse(s->owed.reply, s->owed.out_len,
-                                            &reply) == ASI_DCP_H17G_OK &&
-            reply.firmware_status == 0)
-            s->late_submits_accepted++;
+            if (asi_dcp_v27_submit_reply_parse(s->owed.reply, s->owed.out_len,
+                                               &v27_reply) == ASI_DCP_V27_OK &&
+                v27_reply.firmware_status == 0)
+                s->late_submits_accepted++;
+        } else {
+            struct asi_dcp_h17g_submit_reply reply;
+
+            if (asi_dcp_h17g_submit_reply_parse(s->owed.reply, s->owed.out_len,
+                                                &reply) == ASI_DCP_H17G_OK &&
+                reply.firmware_status == 0)
+                s->late_submits_accepted++;
+        }
     }
     return 1;
 }
@@ -708,7 +767,7 @@ static int dcpep_callback(void *opaque, const char tag[4],
                s->window->d300_min, s->window->d300_last);
     note_event(s, ASI_J813_EV_CALLBACK, tag, s->client.last_swap_id);
     if (s->started && status == ASI_DCP_H17G_CLIENT_OK &&
-        memcmp(tag, "D590", 4) == 0) {
+        memcmp(tag, session_done_tag(s), 4) == 0) {
         struct asi_j813_frame_done *d =
             &s->frame_done[s->frame_done_count % ASI_J813_FRAME_DONE_RING];
         uint64_t t = (now_us(s) - s->start_us) / 10u;
@@ -775,7 +834,7 @@ static int client_alloc_buffer(void *opaque, uint64_t size, uint64_t *paddr,
     int status;
 
     if (b == NULL || size == 0 || size % ASI_J813_SESSION_PAGE_SIZE != 0 ||
-        size > ASI_J813_ARENA_LENGTH)
+        size > s->board->arena_length)
         return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
     memset(b, 0, sizeof(*b));
     if (take_pages(s, (size_t)size, &b->pages) != 0)
@@ -827,7 +886,7 @@ static int client_map_physical(void *opaque, uint64_t paddr, uint64_t size,
         return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
     base = paddr & ~mask;
     end = (paddr + size + mask) & ~mask;
-    if (end - base > ASI_J813_ARENA_LENGTH)
+    if (end - base > s->board->arena_length)
         return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
     pages = (size_t)((end - base) / ASI_J813_SESSION_PAGE_SIZE);
     status = ntasi_dart_handoff_find_common_range(
@@ -989,6 +1048,8 @@ int asi_j813_session_init(struct asi_j813_session *session,
                           const struct asi_j813_session_ops *ops, void *opaque,
                           const struct asi_j813_session_config *config)
 {
+    const struct asi_dcp_board_config *board;
+
     if (session == NULL || ops == NULL || config == NULL ||
         ops->cpu_read32 == NULL || ops->mailbox_read32 == NULL ||
         ops->mailbox_read64 == NULL || ops->mailbox_write64 == NULL ||
@@ -997,11 +1058,14 @@ int asi_j813_session_init(struct asi_j813_session *session,
         ops->allocate_table == NULL || ops->release_table == NULL ||
         ops->publish_barrier == NULL || ops->invalidate == NULL ||
         ops->pump == NULL || ops->now_us == NULL ||
-        ops->invalidate_range == NULL || ops->dart_errors == NULL ||
+        ops->dart_errors == NULL ||
         ops->wall_clock_ms == NULL || ops->prop_alloc == NULL ||
         ops->prop_free == NULL || config->poll_limit == 0 ||
         config->clock_hz == 0 ||
         (config->last_step != 0 && config->last_step != ASI_J813_STEP_POWER))
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    board = config->board != NULL ? config->board : &asi_dcp_board_j813;
+    if (board->require_range_inv && ops->invalidate_range == NULL)
         return ASI_J813_SESSION_ERR_ARGUMENT;
     for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
         if (config->roots[i] == NULL)
@@ -1011,9 +1075,10 @@ int asi_j813_session_init(struct asi_j813_session *session,
     session->ops = *ops;
     session->opaque = opaque;
     session->config = *config;
+    session->board = board;
     for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
         session->streams[i].session = session;
-        session->streams[i].sid = stream_sid[i];
+        session->streams[i].sid = board_stream_sid(board, i);
     }
     return ASI_J813_SESSION_OK;
 }
@@ -1061,7 +1126,8 @@ int asi_j813_session_start(struct asi_j813_session *session)
     for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
         uint32_t busy = 0;
 
-        if (asi_j813_arena_check(s->config.roots[i], &busy) != ASI_J813_OK) {
+        if (asi_j813_arena_check_ex(s->board, s->config.roots[i], &busy) !=
+            ASI_J813_OK) {
             s->first_busy_slot = (i << 16) | busy;
             fail(s, ASI_J813_SESSION_ERR_ARENA, (int)i);
             return s->status;
@@ -1074,8 +1140,8 @@ int asi_j813_session_start(struct asi_j813_session *session)
             s->config.roots[i]};
 
         status = ntasi_dart_handoff_init(&s->dart[i], roots,
-                                         ASI_J813_ARENA_BASE,
-                                         ASI_J813_ARENA_LENGTH, &dart_ops,
+                                         s->board->arena_base,
+                                         s->board->arena_length, &dart_ops,
                                          &s->streams[i]);
         if (status != NTASI_DART_HANDOFF_OK) {
             fail(s, ASI_J813_SESSION_ERR_DART, status);
@@ -1110,7 +1176,8 @@ int asi_j813_session_start(struct asi_j813_session *session)
 
     enter(s, ASI_J813_STEP_ENDPOINTS);
     if (!advertised(rt, ASI_J813_EP_SYSTEM) ||
-        !advertised(rt, ASI_J813_EP_REMOTE_ALLOC) ||
+        (s->board->proto != ASI_DCP_PROTO_V27_2 &&
+         !advertised(rt, ASI_J813_EP_REMOTE_ALLOC)) ||
         !advertised(rt, ASI_J813_EP_IOMFB)) {
         fail(s, ASI_J813_SESSION_ERR_ENDPOINT, 0);
         return s->status;
@@ -1153,12 +1220,15 @@ int asi_j813_session_start(struct asi_j813_session *session)
         return s->status;
     }
 
-    /* "Without this one the display DART faults" (iomfb.c:3455). */
+    /* "Without this one the display DART faults" (iomfb.c:3455; H17P/v27.0 only,
+     * not advertised on T6031 v27.2 DCP). */
     enter(s, ASI_J813_STEP_REMOTE_ALLOC);
-    status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_J813_EP_REMOTE_ALLOC);
-    if (status != NTASI_RTKIT_RUNTIME_OK) {
-        fail(s, ASI_J813_SESSION_ERR_RTKIT, status);
-        return s->status;
+    if (advertised(rt, ASI_J813_EP_REMOTE_ALLOC)) {
+        status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_J813_EP_REMOTE_ALLOC);
+        if (status != NTASI_RTKIT_RUNTIME_OK) {
+            fail(s, ASI_J813_SESSION_ERR_RTKIT, status);
+            return s->status;
+        }
     }
 
     enter(s, ASI_J813_STEP_IOMFB_EP);
@@ -1175,8 +1245,25 @@ int asi_j813_session_start(struct asi_j813_session *session)
         fail(s, ASI_J813_SESSION_ERR_SHMEM, status);
         return s->status;
     }
-    status = asi_dcp_h17g_client_init(&s->client, &client_ops, s,
-                                      s->config.regs, s->config.clock_hz);
+    if (s->board->proto == ASI_DCP_PROTO_V27_2) {
+        struct asi_dcp_h17g_window v27_regs[ASI_DCP_H17G_REGISTER_WINDOWS];
+        uint32_t rc = s->board->d411_reg_count;
+
+        if (rc > ASI_DCP_H17G_REGISTER_WINDOWS)
+            rc = ASI_DCP_H17G_REGISTER_WINDOWS;
+        for (uint32_t i = 0; i < rc; i++) {
+            v27_regs[i].base = s->board->d411_regs[i].start;
+            v27_regs[i].length = s->board->d411_regs[i].length;
+        }
+        status = asi_dcp_h17g_client_init_v27_2(
+            &s->client, &client_ops, s, v27_regs, rc,
+            s->board->bw_scratch_addr, s->board->bw_doorbell_addr,
+            s->board->clocks_hz, s->board->clock_count,
+            s->config.dfb_region_size);
+    } else {
+        status = asi_dcp_h17g_client_init(&s->client, &client_ops, s,
+                                          s->config.regs, s->config.clock_hz);
+    }
     if (status == ASI_DCP_H17G_CLIENT_OK)
         status = asi_dcp_dcpep_runtime_init(
             &s->dcpep, rt, s->shmem.cpu_address, s->shmem.size,
@@ -1199,6 +1286,8 @@ int asi_j813_session_start(struct asi_j813_session *session)
     /* A401 .. A412 under one absolute deadline (Linux start_done, 3 s). The
      * quiet-poll limit makes a callback storm progress, not a timeout. */
     enter(s, ASI_J813_STEP_CLIENT);
+    s->client.timing_match_width = s->board->panel_width;
+    s->client.timing_match_height = s->board->panel_height;
     s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
     s->dcpep.call_deadline_us = now_us(s) + ASI_J813_SESSION_START_US;
     status = asi_dcp_h17g_client_start(&s->client);
@@ -1208,6 +1297,30 @@ int asi_j813_session_start(struct asi_j813_session *session)
                            : ASI_J813_SESSION_ERR_CLIENT,
              s->client.start_status != 0 ? s->client.start_status : status);
         return s->status;
+    }
+
+    /* Firmware 27.2 multi-mode ProMotion panel (e.g. J516c 3456x2234 @ 120 Hz):
+     * switch to 120 Hz when TimingElements advertised multiple modes and a
+     * valid 120 Hz entry. Strictly skipped on single-mode panels (J813) and
+     * fail-safe (keeps 60 Hz inherited mode if the mode switch is rejected). */
+    s->active_refresh_hz = 60u;
+    if (s->board->proto == ASI_DCP_PROTO_V27_2 &&
+        s->board->preferred_refresh_hz == 120u &&
+        s->client.timings_parsed &&
+        s->client.timings.modes_seen > 1u &&
+        s->client.timings.hz120.valid) {
+        s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
+        s->dcpep.call_deadline_us = now_us(s) + UINT64_C(8500000);
+        if (asi_dcp_v27_set_refresh_mode(&s->client, 120u, 0u) ==
+                ASI_DCP_H17G_CLIENT_OK &&
+            !s->crashed) {
+            s->active_refresh_hz = 120u;
+        }
+        s->dcpep.call_deadline_us = 0;
+        if (s->crashed) {
+            fail(s, ASI_J813_SESSION_ERR_CRASHED, 0);
+            return s->status;
+        }
     }
 
     enter(s, ASI_J813_STEP_RUNNING);
@@ -1268,22 +1381,36 @@ static int swap_call(struct asi_j813_session *s, enum asi_dcp_h17g_method m,
                      uint32_t out_len)
 {
     uint32_t want_in = 0, want_out = 0, offset;
+    const char *tag = session_swap_tag(s, m);
     int status;
 
-    if (asi_dcp_h17g_method_sizes(m, &want_in, &want_out) != ASI_DCP_H17G_OK ||
-        want_in != in_len || want_out != out_len)
+    if (s->board->proto == ASI_DCP_PROTO_V27_2) {
+        if (m == ASI_DCP_H17G_SWAP_START) {
+            want_in = ASI_DCP_V27_START_SIZE;
+            want_out = ASI_DCP_H17G_START_REPLY_SIZE;
+        } else if (m == ASI_DCP_H17G_SWAP_SUBMIT) {
+            want_in = ASI_DCP_V27_SWAP_SIZE;
+            want_out = ASI_DCP_H17G_SUBMIT_REPLY_SIZE;
+        } else {
+            return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
+        }
+    } else if (asi_dcp_h17g_method_sizes(m, &want_in, &want_out) !=
+               ASI_DCP_H17G_OK) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
+    }
+    if (tag == NULL || want_in != in_len || want_out != out_len)
         return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
     s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
     s->dcpep.call_deadline_us = now_us(s) + ASI_J813_SWAP_CALL_US;
     offset = s->dcpep.command_offset;
-    note_event(s, ASI_J813_EV_SEND, asi_dcp_h17g_method_tag(m),
+    note_event(s, ASI_J813_EV_SEND, tag,
                m == ASI_DCP_H17G_SWAP_SUBMIT && in_len >= 0x9cu
                    ? (uint32_t)((const uint8_t *)in)[0x98] |
                          (uint32_t)((const uint8_t *)in)[0x99] << 8 |
                          (uint32_t)((const uint8_t *)in)[0x9a] << 16 |
                          (uint32_t)((const uint8_t *)in)[0x9b] << 24
                    : 0u);
-    status = asi_dcp_dcpep_runtime_call(&s->dcpep, asi_dcp_h17g_method_tag(m),
+    status = asi_dcp_dcpep_runtime_call(&s->dcpep, tag,
                                         in, in_len, out_len, out, out_len);
     s->dcpep.call_deadline_us = 0;
     /* Item 73: abandoned with its packet un-ACKed, at the deadline (the
@@ -1322,13 +1449,13 @@ static int swap_call(struct asi_j813_session *s, enum asi_dcp_h17g_method m,
         }
     }
     if (status == ASI_DCP_DCPEP_RUNTIME_OK)
-        note_event(s, ASI_J813_EV_REPLY, asi_dcp_h17g_method_tag(m),
+        note_event(s, ASI_J813_EV_REPLY, tag,
                    out_len >= 4u ? (uint32_t)out[0] | (uint32_t)out[1] << 8 |
                                        (uint32_t)out[2] << 16 |
                                        (uint32_t)out[3] << 24
                                  : 0u);
     else
-        note_event(s, ASI_J813_EV_FAIL, asi_dcp_h17g_method_tag(m),
+        note_event(s, ASI_J813_EV_FAIL, tag,
                    (uint32_t)status);
     return status;
 }
@@ -1340,14 +1467,16 @@ static int swap_fail(struct asi_j813_swap_result *r, int status, int call)
     return status;
 }
 
-/* A406, then pack (blank or present), then A408. */
+/* A406/A456, then pack (blank or present), then A408/A458. */
 static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
                     const struct asi_dcp_h17g_swap *present)
 {
     uint8_t start_in[ASI_DCP_H17G_START_SIZE];
     uint8_t start_out[ASI_DCP_H17G_START_REPLY_SIZE];
     uint8_t submit_out[ASI_DCP_H17G_SUBMIT_REPLY_SIZE];
-    struct asi_dcp_h17g_submit_reply reply;
+    const int is_v27 = s->board->proto == ASI_DCP_PROTO_V27_2;
+    const uint32_t submit_len = is_v27 ? ASI_DCP_V27_SWAP_SIZE
+                                       : ASI_DCP_H17G_SUBMIT_SIZE;
     int status;
 
     memset(r, 0, sizeof(*r));
@@ -1366,74 +1495,113 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
         for (uint32_t i = 0; i < ASI_DCP_H17G_SURFACES; i++) {
             uint64_t iova = present->planes[i].surface.iova;
 
-            if (present->planes[i].present && iova >= ASI_J813_ARENA_BASE &&
-                iova < ASI_J813_ARENA_BASE + ASI_J813_ARENA_LENGTH)
+            if (present->planes[i].present && iova >= s->board->arena_base &&
+                iova < s->board->arena_base + s->board->arena_length)
                 s->live_slots |= UINT32_C(1)
-                                 << ((iova - ASI_J813_ARENA_BASE) >>
+                                 << ((iova - s->board->arena_base) >>
                                      ASI_J813_SLOT_SHIFT);
         }
     }
     if (s->open_swap_id != 0) {
-        /* Item 73: a late A406 reply left this swap started; this present
-         * is its A408 (the firmware has one open swap at a time). */
+        /* Item 73: a late A406/A456 reply left this swap started; this present
+         * is its A408/A458 (the firmware has one open swap at a time). */
         r->swap_id = s->open_swap_id;
         r->start_ret = 0;
         s->open_swap_id = 0;
         s->late_swaps_reused++;
     } else {
-        (void)asi_dcp_h17g_start_pack(start_in, sizeof(start_in));
+        if (is_v27)
+            (void)asi_dcp_v27_start_pack(start_in, sizeof(start_in), 0, 0,
+                                         false);
+        else
+            (void)asi_dcp_h17g_start_pack(start_in, sizeof(start_in));
         status = swap_call(s, ASI_DCP_H17G_SWAP_START, start_in,
                            sizeof(start_in), start_out, sizeof(start_out));
         if (status != ASI_DCP_DCPEP_RUNTIME_OK)
             return swap_fail(r, crash_seen(s) ? ASI_J813_SESSION_ERR_CRASHED
                                               : ASI_J813_SESSION_ERR_SWAP,
                              status);
-        if (asi_dcp_h17g_start_reply(start_out, sizeof(start_out),
-                                     &r->swap_id, &r->start_ret) !=
-                ASI_DCP_H17G_OK ||
+        if ((is_v27 ? asi_dcp_v27_start_reply(start_out, sizeof(start_out),
+                                              &r->swap_id, &r->start_ret) !=
+                          ASI_DCP_V27_OK
+                    : asi_dcp_h17g_start_reply(start_out, sizeof(start_out),
+                                               &r->swap_id, &r->start_ret) !=
+                          ASI_DCP_H17G_OK) ||
             r->start_ret != 0)
             return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
     }
 
-    if (present == NULL) {
-        status = asi_dcp_h17g_blank_pack(s->swap_record,
-                                         sizeof(s->swap_record), r->swap_id,
-                                         ASI_J813_PANEL_MAX_NITS);
-        if (status == ASI_DCP_H17G_OK && s->cursor_slot_valid &&
-            s->cursor_slot < ASI_DCP_H17G_SURFACES &&
-            (s->cursor_hw_visible || s->cursor_clear_pending)) {
-            /* Ensure an active cursor slot (e.g. slot 3) is cleared during blank. */
-            uint8_t bit = (uint8_t)(1u << s->cursor_slot);
-            s->swap_record[0x14cu] |= bit;
-            s->swap_record[0x150u] |= bit;
+    if (is_v27) {
+        if (present == NULL) {
+            status = asi_dcp_v27_blank_pack(s->swap_record, submit_len,
+                                            r->swap_id,
+                                            s->board->panel_max_nits);
+        } else {
+            struct asi_dcp_h17g_swap swap = *present;
+
+            swap.swap_id = r->swap_id;
+            status = asi_dcp_v27_swap_pack_h17g(s->swap_record, submit_len,
+                                                &swap);
         }
+        if (status != ASI_DCP_V27_OK)
+            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, status);
     } else {
-        struct asi_dcp_h17g_swap swap = *present;
+        if (present == NULL) {
+            status = asi_dcp_h17g_blank_pack(s->swap_record, submit_len,
+                                             r->swap_id,
+                                             s->board->panel_max_nits);
+            if (status == ASI_DCP_H17G_OK && s->cursor_slot_valid &&
+                s->cursor_slot < ASI_DCP_H17G_SURFACES &&
+                (s->cursor_hw_visible || s->cursor_clear_pending)) {
+                /* Ensure an active cursor slot (e.g. slot 3) is cleared during blank. */
+                uint8_t bit = (uint8_t)(1u << s->cursor_slot);
+                s->swap_record[0x14cu] |= bit;
+                s->swap_record[0x150u] |= bit;
+            }
+        } else {
+            struct asi_dcp_h17g_swap swap = *present;
 
-        swap.swap_id = r->swap_id;
-        status = asi_dcp_h17g_swap_pack(s->swap_record,
-                                        sizeof(s->swap_record), &swap);
+            swap.swap_id = r->swap_id;
+            status = asi_dcp_h17g_swap_pack(s->swap_record, submit_len, &swap);
+        }
+        if (status != ASI_DCP_H17G_OK)
+            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, status);
     }
-    if (status != ASI_DCP_H17G_OK)
-        return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, status);
 
-    /* Publish/reserve before A408 can dispatch a reentrant D590. */
+    /* Publish/reserve before A408/A458 can dispatch a reentrant completion. */
     if (s->scanout_prepare != NULL &&
         s->scanout_prepare(s->scanout_opaque, r->swap_id) != 0)
         return swap_fail(r, ASI_J813_SESSION_ERR_STATE, 0);
     r->completions_before = s->client.swap_completions;
     status = swap_call(s, ASI_DCP_H17G_SWAP_SUBMIT, s->swap_record,
-                       sizeof(s->swap_record), submit_out, sizeof(submit_out));
+                       submit_len, submit_out, sizeof(submit_out));
     if (status != ASI_DCP_DCPEP_RUNTIME_OK)
         return swap_fail(r, crash_seen(s) ? ASI_J813_SESSION_ERR_CRASHED
                                           : ASI_J813_SESSION_ERR_SWAP,
                          status);
-    if (asi_dcp_h17g_submit_reply_parse(submit_out, sizeof(submit_out),
-                                        &reply) != ASI_DCP_H17G_OK)
+    if (is_v27) {
+        struct asi_dcp_v27_submit_reply v27_reply;
+
+        if (asi_dcp_v27_submit_reply_parse(submit_out, sizeof(submit_out),
+                                           &v27_reply) != ASI_DCP_V27_OK)
+            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+        r->submit_ret = v27_reply.firmware_status;
+    } else {
+        struct asi_dcp_h17g_submit_reply reply;
+
+        if (asi_dcp_h17g_submit_reply_parse(submit_out, sizeof(submit_out),
+                                            &reply) != ASI_DCP_H17G_OK)
+            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+        r->submit_ret = reply.firmware_status;
+    }
+    if (r->submit_ret != 0)
         return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
-    r->submit_ret = reply.firmware_status;
-    if (reply.firmware_status != 0)
-        return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+    if (present == NULL) {
+        s->last_swap_submit_ticks = 0;
+    } else if (is_v27 && s->active_refresh_hz == 120u &&
+               s->ops.now_ticks_24mhz != NULL) {
+        s->last_swap_submit_ticks = s->ops.now_ticks_24mhz(s->opaque);
+    }
     r->submitted = 1;
     if (present == NULL) {
         s->cursor_hw_visible = 0u;
@@ -1481,37 +1649,63 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
         fb->width != session->client.dfb_width ||
         fb->height != session->client.dfb_height ||
         fb->stride < fb->width * 4u || (fb->stride & 63u) != 0 ||
-        bytes > fb->length || fb->iova < ASI_J813_DVA_BASE ||
+        bytes > fb->length || fb->iova < session->board->dva_base ||
         (fb->iova & (ASI_J813_SESSION_PAGE_SIZE - 1u)) != 0 ||
-        fb->iova - ASI_J813_DVA_BASE >= (UINT64_C(1) << 36) ||
+        fb->iova - session->board->dva_base >= (UINT64_C(1) << 36) ||
         (fb->format != ASI_J813_SCANOUT_L10R &&
          fb->format != ASI_J813_SCANOUT_BGRA8) ||
-        nits == 0 || nits > ASI_J813_PANEL_MAX_NITS) {
+        nits == 0 || nits > session->board->panel_max_nits) {
         memset(result, 0, sizeof(*result));
         result->status = ASI_J813_SESSION_ERR_SCANOUT;
         return ASI_J813_SESSION_ERR_SCANOUT;
     }
     memset(&swap, 0, sizeof(swap));
+    /* Firmware 27.x ProMotion 120 Hz requires continuous-time swap timestamps
+     * in DCP's 24 MHz timebase (Linux iomfb_template.c dcp_swap_time() /
+     * dcp_swap_prev_time()). Left 0 on a 120 Hz panel, DCP completes swaps
+     * only every second vblank (60 Hz). */
+    if (session->board->proto == ASI_DCP_PROTO_V27_2 &&
+        session->active_refresh_hz == 120u &&
+        session->ops.now_ticks_24mhz != NULL) {
+        uint64_t now_ts = session->ops.now_ticks_24mhz(session->opaque);
+
+        if (now_ts != 0u) {
+            uint64_t prev_ts = session->last_swap_submit_ticks;
+
+            if (prev_ts == 0u || prev_ts > now_ts ||
+                now_ts - prev_ts > UINT64_C(24000000)) {
+                prev_ts = now_ts;
+            }
+            swap.timestamp = now_ts;
+            swap.previous_submit_timestamp = prev_ts;
+        }
+    }
     /* The flush plane loop's first swap after a clear (iomfb_template.c):
      * slots 0..2 and the background updated, black behind the plane. */
-    swap.enabled = (1u << ASI_J813_PRIMARY_SLOT) | ASI_DCP_H17G_BACKGROUND | 7u;
+    swap.enabled = (1u << session->board->primary_slot) |
+                   ASI_DCP_H17G_BACKGROUND | 7u;
     swap.background = ASI_DCP_H17G_BLACK;
-    plane = &swap.planes[ASI_J813_PRIMARY_SLOT];
+    plane = &swap.planes[session->board->primary_slot];
     plane->present = true;
     plane->surface.width = fb->width;
     plane->surface.height = fb->height;
     plane->surface.stride = fb->stride;
     plane->surface.mapped_size = fb->length;
     plane->surface.iova = fb->iova;
-    plane->surface.colorspace = ASI_DCP_H17G_COLORSPACE_P3_D65;
+    plane->surface.colorspace =
+        fb->colorspace != 0u
+            ? (enum asi_dcp_h17g_colorspace)fb->colorspace
+            : ASI_DCP_H17G_COLORSPACE_P3_D65;
     plane->surface.format = fb->format == ASI_J813_SCANOUT_BGRA8
                                 ? ASI_DCP_H17G_FORMAT_BGRA8
                                 : ASI_DCP_H17G_FORMAT_L10R;
+    plane->surface.xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
     plane->src = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
     plane->dst = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
-    if (session->cursor_slot_valid &&
+    if (session->board->proto != ASI_DCP_PROTO_V27_2 &&
+        session->cursor_slot_valid &&
         session->cursor_slot < ASI_DCP_H17G_SURFACES &&
-        session->cursor_slot != ASI_J813_PRIMARY_SLOT) {
+        session->cursor_slot != session->board->primary_slot) {
         if (session->cursor_plane.present) {
             swap.enabled |= UINT32_C(1) << session->cursor_slot;
             swap.planes[session->cursor_slot] = session->cursor_plane;
@@ -1522,7 +1716,16 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
     }
     swap.brightness_update = true;
     swap.brightness_nits = nits;
-    swap.brightness_max_nits = ASI_J813_PANEL_MAX_NITS;
+    swap.brightness_max_nits = session->board->panel_max_nits;
+    if (fb->edr_headroom_x1000 > 1000u &&
+        session->board->panel_peak_nits > session->board->panel_max_nits) {
+        uint32_t hm = fb->edr_headroom_x1000;
+        if (session->board->edr_ceiling_x1000 > 1000u &&
+            hm > session->board->edr_ceiling_x1000)
+            hm = session->board->edr_ceiling_x1000;
+        swap.edr_headroom_x1000 = hm;
+        swap.edr_peak_nits = session->board->panel_peak_nits;
+    }
     return swap_run(session, result, &swap);
 }
 
@@ -1569,7 +1772,7 @@ int asi_j813_session_map_cursor_pages(struct asi_j813_session *session,
         return ASI_J813_SESSION_ERR_ARGUMENT;
     dart = &s->dart[ASI_J813_STREAM_SCANOUT];
     sc = &s->streams[ASI_J813_STREAM_SCANOUT];
-    base = ASI_J813_ARENA_BASE + ASI_J813_CURSOR_ARENA_OFFSET;
+    base = s->board->arena_base + ASI_J813_CURSOR_ARENA_OFFSET;
     if ((s->live_slots & UINT32_C(1)) != 0 ||
         ntasi_dart_handoff_range_available(dart, base, pages) !=
             NTASI_DART_HANDOFF_OK)
@@ -1983,13 +2186,16 @@ size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
     return total;
 }
 
-int asi_j813_gate_check_probe(const struct asi_j813_probe_result *probe,
-                              uint64_t root_physical[ASI_J813_STREAM_COUNT])
+int asi_j813_gate_check_probe_ex(const struct asi_dcp_board_config *board,
+                                 const struct asi_j813_probe_result *probe,
+                                 uint64_t root_physical[ASI_J813_STREAM_COUNT])
 {
     const uint32_t empty = NTASI_ASC_MBOX_CONTROL_EMPTY;
     const uint32_t full = NTASI_ASC_MBOX_CONTROL_FULL;
     uint32_t seen = 0;
 
+    if (board == NULL)
+        board = &asi_dcp_board_j813;
     if (probe == NULL || root_physical == NULL || !probe->armed ||
         probe->status != ASI_J813_OK || !probe->registers_read ||
         (probe->asc_cpu_control & ASI_J813_ASC_CPU_CONTROL_RUN) == 0 ||
@@ -2000,11 +2206,11 @@ int asi_j813_gate_check_probe(const struct asi_j813_probe_result *probe,
         const struct asi_j813_probe_stream *ps = &probe->streams[i];
         unsigned stream;
 
-        if (ps->sid == stream_sid[ASI_J813_STREAM_DCP])
+        if (ps->sid == board->sid_dcp)
             stream = ASI_J813_STREAM_DCP;
-        else if (ps->sid == stream_sid[ASI_J813_STREAM_PIODMA])
+        else if (ps->sid == board->sid_piodma)
             stream = ASI_J813_STREAM_PIODMA;
-        else if (ps->sid == stream_sid[ASI_J813_STREAM_SCANOUT])
+        else if (ps->sid == board->sid_scanout)
             stream = ASI_J813_STREAM_SCANOUT;
         else
             return ASI_J813_GATE_ERR_PROBE;
@@ -2016,6 +2222,13 @@ int asi_j813_gate_check_probe(const struct asi_j813_probe_result *probe,
         root_physical[stream] = ps->root_physical;
     }
     return seen == 7u ? ASI_J813_GATE_OK : ASI_J813_GATE_ERR_PROBE;
+}
+
+int asi_j813_gate_check_probe(const struct asi_j813_probe_result *probe,
+                              uint64_t root_physical[ASI_J813_STREAM_COUNT])
+{
+    return asi_j813_gate_check_probe_ex(&asi_dcp_board_j813, probe,
+                                        root_physical);
 }
 
 int asi_j813_gate_observe(struct asi_j813_session *session,
@@ -2098,8 +2311,8 @@ int asi_j813_gate_screen_sleep(struct asi_j813_session *session,
         nits = gate->sleep.millinits_before / 1000u;
     if (nits == 0)
         nits = ASI_J813_RESTORE_DEFAULT_NITS;
-    if (nits > ASI_J813_PANEL_MAX_NITS)
-        nits = ASI_J813_PANEL_MAX_NITS;
+    if (nits > s->board->panel_max_nits)
+        nits = s->board->panel_max_nits;
     gate->sleep.restore_nits = nits;
 
     /* Blank window: from the blank's A406 to the end of the hold. */
@@ -2145,7 +2358,7 @@ static uint32_t current_level(const struct asi_j813_session *s)
         nits = s->last_millinits / 1000u;
     if (nits == 0)
         nits = ASI_J813_RESTORE_DEFAULT_NITS;
-    return nits > ASI_J813_PANEL_MAX_NITS ? ASI_J813_PANEL_MAX_NITS : nits;
+    return nits > s->board->panel_max_nits ? s->board->panel_max_nits : nits;
 }
 
 int asi_j813_owner_init(struct asi_j813_owner *o, struct asi_j813_session *s,
@@ -2296,7 +2509,11 @@ int asi_j813_owner_attach_surfaces(struct asi_j813_owner *o,
         return o->attach_status;
     }
     memset(&surface, 0, sizeof(surface));
-    length = (uint64_t)stride * height;
+    {
+        uint64_t bytes = (uint64_t)stride * height;
+        length = (bytes + ASI_J813_SESSION_PAGE_SIZE - 1u) &
+                 ~(uint64_t)(ASI_J813_SESSION_PAGE_SIZE - 1u);
+    }
     /* Item 37: the DCP's own DFB size, 4-byte pixels, 64-byte stride. */
     if (width == 0 || height == 0 || width != s->client.dfb_width ||
         height != s->client.dfb_height || stride < width * 4u ||
@@ -2321,7 +2538,7 @@ int asi_j813_owner_attach_surfaces(struct asi_j813_owner *o,
         struct asi_j813_flip *f = &o->flip;
 
         f->buffer[1] = surface;
-        if (back_length != length) {
+        if (back_length != length && back_length != (uint64_t)stride * height) {
             f->enable_status = ASI_J813_SESSION_ERR_SCANOUT;
         } else {
             f->enable_status = asi_j813_session_map_scanout(
@@ -2378,8 +2595,8 @@ int asi_j813_owner_set_brightness(struct asi_j813_owner *o,
     /* Item 39: never 0 on a present, never past the panel. */
     if (nits == 0)
         nits = 1;
-    if (nits > ASI_J813_PANEL_MAX_NITS)
-        nits = ASI_J813_PANEL_MAX_NITS;
+    if (nits > s->board->panel_max_nits)
+        nits = s->board->panel_max_nits;
     o->last_brightness_nits = nits;
     if (!o->panel_on) {
         o->saved_nits = nits;
@@ -2490,7 +2707,7 @@ static int flip_wait(struct asi_j813_owner *o, struct asi_j813_session *s)
         return ASI_J813_SESSION_OK;
     f->waits++;
     t0 = now_us(s);
-    note_event(s, ASI_J813_EV_WAIT, "D590", f->pending.swap_id);
+    note_event(s, ASI_J813_EV_WAIT, session_done_tag(s), f->pending.swap_id);
     previous_source = s->dispatch_source;
     s->dispatch_source = ASI_J813_DISPATCH_FLIP_WAIT;
     status = asi_j813_session_wait_swap(s, &f->pending, ASI_J813_FLIP_WAIT_US);
@@ -2935,7 +3152,7 @@ static int burst_exchange(struct asi_j813_owner *o, struct asi_j813_session *s,
 
     status = asi_j813_session_present_scanout(
         s, shown, o->last_brightness_nits != 0 ? o->last_brightness_nits
-                                                : ASI_J813_PANEL_MAX_NITS,
+                                                : s->board->panel_max_nits,
         r);
     if (status != ASI_J813_SESSION_OK || !r->submitted)
         return status != ASI_J813_SESSION_OK ? status : ASI_J813_SESSION_ERR_SWAP;
@@ -3046,11 +3263,11 @@ int asi_j813_owner_burst(struct asi_j813_owner *o, struct asi_j813_session *s,
             int st;
 
             s->whole_sid0++;
-            st = s->ops.invalidate(s->opaque, ASI_J813_SCANOUT_SID);
+            st = s->ops.invalidate(s->opaque, s->board->sid_scanout);
             if (st == ASI_J813_INVALIDATE_TIMEOUT) {
                 /* E: the burst ends here; a finding of its own. */
-                dart_stop(s, ASI_J813_STOP_TIMEOUT, ASI_J813_SCANOUT_SID,
-                          0x100u | ASI_J813_SCANOUT_SID,
+                dart_stop(s, ASI_J813_STOP_TIMEOUT, s->board->sid_scanout,
+                          0x100u | s->board->sid_scanout,
                           (uint32_t)(s->ops.now_us(s->opaque) - t0),
                           number << 8 | (flushes + 1u));
                 flushes++;
@@ -3094,13 +3311,16 @@ out:
 
 /* ---- DCP crashlog capture (items 74-76) ---- */
 
-int asi_j813_crashlog_locate(const struct asi_j813_probe_result *probe,
-                             uint64_t iova, uint64_t size,
-                             struct asi_j813_crashlog_where *where)
+int asi_j813_crashlog_locate_ex(const struct asi_dcp_board_config *board,
+                                const struct asi_j813_probe_result *probe,
+                                uint64_t iova, uint64_t size,
+                                struct asi_j813_crashlog_where *where)
 {
     const struct asi_j813_probe_stream *dcp = NULL;
     uint32_t index = 0;
 
+    if (board == NULL)
+        board = &asi_dcp_board_j813;
     if (probe == NULL || where == NULL)
         return ASI_J813_ERR_ARGUMENT;
     memset(where, 0, sizeof(*where));
@@ -3110,7 +3330,7 @@ int asi_j813_crashlog_locate(const struct asi_j813_probe_result *probe,
         iova > UINT64_MAX - size || ((iova | size) & 0xfffu) != 0)
         return ASI_J813_ERR_ARGUMENT;
     for (uint32_t i = 0; i < ASI_J813_PROBE_STREAMS; i++) {
-        if (probe->streams[i].sid == ASI_J813_DCP_SID &&
+        if (probe->streams[i].sid == board->sid_dcp &&
             probe->streams[i].dart_role == ASI_J813_DCP_DART) {
             dcp = &probe->streams[i];
             index = i;
@@ -3138,6 +3358,14 @@ int asi_j813_crashlog_locate(const struct asi_j813_probe_result *probe,
         return ASI_J813_OK;
     }
     return ASI_J813_ERR_NOT_FOUND;
+}
+
+int asi_j813_crashlog_locate(const struct asi_j813_probe_result *probe,
+                             uint64_t iova, uint64_t size,
+                             struct asi_j813_crashlog_where *where)
+{
+    return asi_j813_crashlog_locate_ex(&asi_dcp_board_j813, probe, iova, size,
+                                       where);
 }
 
 static uint32_t get32le(const uint8_t *p)

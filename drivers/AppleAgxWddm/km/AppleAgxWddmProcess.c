@@ -36,13 +36,14 @@
 static VOID AgxwG17ReserveDriverRange(PAGXW_ADAPTER Adapter, PAGXW_PROCESS Process)
 {
     DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE args;
+    const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
+    const uint64_t leaf_coverage = (UINT64_C(1) << 13) * AGXW_WDDM_PAGE_SIZE;
     uint64_t base = 0, size = 0;
+    uint64_t base2 = 0, size2 = 0;
     NTSTATUS status;
 
     /* VidMm's leaf covers 2^13 logical 4 KiB entries (AgxwProfileLevelDesc). */
-    if (agxw_profile_driver_reservation(AgxwHardwareProfile(Adapter),
-                                        (UINT64_C(1) << 13) * AGXW_WDDM_PAGE_SIZE,
-                                        &base, &size) != 0 ||
+    if (agxw_profile_driver_reservation(profile, leaf_coverage, &base, &size) != 0 ||
         Adapter->DxgkInterfaceSize <
             RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE,
                                      DxgkCbReserveGpuVirtualAddressRange) ||
@@ -59,7 +60,7 @@ static VOID AgxwG17ReserveDriverRange(PAGXW_ADAPTER Adapter, PAGXW_PROCESS Proce
     RtlZeroMemory(&args, sizeof(args));
     args.hDxgkProcess = Process->DxgkProcess;
     args.SizeInBytes = size;
-    args.Alignment = (UINT)((UINT64_C(1) << 13) * AGXW_WDDM_PAGE_SIZE);
+    args.Alignment = (UINT)leaf_coverage;
     args.BaseAddress = base;
     args.Flags = 0u; /* AllowUserModeMapping = 0 */
     status = Adapter->DxgkInterface.DxgkCbReserveGpuVirtualAddressRange(
@@ -70,6 +71,28 @@ static VOID AgxwG17ReserveDriverRange(PAGXW_ADAPTER Adapter, PAGXW_PROCESS Proce
         NT_SUCCESS(status) && args.StartVirtualAddress == base
             ? AGXW_G17_RESERVATION_OK
             : AGXW_G17_RESERVATION_FAILED;
+    if (Process->G17Reservation == AGXW_G17_RESERVATION_OK &&
+        agxw_profile_driver_reservation_secondary(profile, leaf_coverage,
+                                                  &base2, &size2) == 0) {
+        DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE args2;
+        NTSTATUS status2;
+
+        RtlZeroMemory(&args2, sizeof(args2));
+        args2.hDxgkProcess = Process->DxgkProcess;
+        args2.SizeInBytes = size2;
+        args2.Alignment = (UINT)leaf_coverage;
+        args2.BaseAddress = base2;
+        args2.Flags = 0u; /* AllowUserModeMapping = 0 */
+        status2 = Adapter->DxgkInterface.DxgkCbReserveGpuVirtualAddressRange(
+            Adapter->DxgkInterface.DeviceHandle, &args2);
+        if (!NT_SUCCESS(status2) || args2.StartVirtualAddress != base2) {
+            Process->G17ReservationStatus = status2;
+            Process->G17ReservedBase = args2.StartVirtualAddress;
+            Process->G17Reservation = AGXW_G17_RESERVATION_FAILED;
+            status = status2;
+            args.StartVirtualAddress = args2.StartVirtualAddress;
+        }
+    }
     AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_CREATE_PROCESS,
                          Process->G17Reservation == AGXW_G17_RESERVATION_OK
                              ? AGXW_G17_REASON_OK

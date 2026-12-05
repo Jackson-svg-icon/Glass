@@ -120,7 +120,7 @@ static void completion(void *opaque, uint32_t id, int completed)
         /* Only external allocations get this exact-retirement exemption.
          * The inherited DOD slots remain permanently protected. */
         b->session->live_slots &= ~(UINT32_C(1) <<
-            ((old->fb.iova - ASI_J813_ARENA_BASE) / WINDOW));
+            ((old->fb.iova - b->session->board->arena_base) / WINDOW));
     }
     b->current = b->target;
     b->generation++;
@@ -174,7 +174,8 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     bytes = (uint64_t)stride * height;
     if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_J813_SESSION_ERR_STATE;
-    if (format != APPLE_DISPLAY_FMT_BGRA8888 ||
+    if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
+         format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
         width != b->inherited.width || height != b->inherited.height ||
         stride != b->inherited.stride || width == 0 || height == 0 ||
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
@@ -208,23 +209,31 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     f->fb = b->inherited;
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
-    f->fb.format = ASI_J813_SCANOUT_BGRA8;
+    f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
+                       ? ASI_J813_SCANOUT_L10R
+                       : ASI_J813_SCANOUT_BGRA8;
+    f->fb.colorspace = 0u;
+    f->fb.xfer_func = 0u;
+    f->fb.edr_headroom_x1000 = 0u;
     f->retired = 1; /* never submitted */
-    while (done < count) {
-        uint32_t n = count - done > 64u ? 64u : count - done;
-        sc->range_first = base + (uint64_t)done * PAGE;
-        sc->range_last = sc->range_first + (uint64_t)n * PAGE - 1u;
-        sc->range_pending = 1;
-        status = ntasi_dart_handoff_map_pages_at(dart, sc->range_first,
-                                                pages + done, n);
-        sc->range_pending = 0;
-        if (status == 0 || status == NTASI_DART_HANDOFF_ERR_INVALIDATE ||
-            dart->faulted) {
-            done += n;
-            f->mapped = (uint64_t)done * PAGE;
+    {
+        uint32_t max_chunk = b->session->board->require_range_inv ? 64u : count;
+        while (done < count) {
+            uint32_t n = count - done > max_chunk ? max_chunk : count - done;
+            sc->range_first = base + (uint64_t)done * PAGE;
+            sc->range_last = sc->range_first + (uint64_t)n * PAGE - 1u;
+            sc->range_pending = 1;
+            status = ntasi_dart_handoff_map_pages_at(dart, sc->range_first,
+                                                    pages + done, n);
+            sc->range_pending = 0;
+            if (status == 0 || status == NTASI_DART_HANDOFF_ERR_INVALIDATE ||
+                dart->faulted) {
+                done += n;
+                f->mapped = (uint64_t)done * PAGE;
+            }
+            if (status != 0)
+                break;
         }
-        if (status != 0)
-            break;
     }
     if (status != 0 && f->mapped == 0) {
         memset(f, 0, sizeof(*f));
@@ -273,6 +282,23 @@ int asi_j813_external_settle_cursor(struct asi_j813_external *b)
         return ASI_J813_SESSION_ERR_ARGUMENT;
     return settle_cursor(b);
 }
+int asi_j813_external_set_surface_color(struct asi_j813_external *b,
+    uint64_t token, uint8_t colorspace, uint8_t xfer_func,
+    uint32_t edr_headroom_x1000)
+{
+    struct asi_j813_external_surface *f;
+    if (b == NULL || token == 0)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || !healthy(b))
+        return ASI_J813_SESSION_ERR_STATE;
+    f = find(b, token);
+    if (f == NULL || !f->ready)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    f->fb.colorspace = colorspace;
+    f->fb.xfer_func = xfer_func;
+    f->fb.edr_headroom_x1000 = edr_headroom_x1000;
+    return 0;
+}
 int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
     uint32_t nits, uint32_t *swap_id)
 {
@@ -312,7 +338,7 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
         if (f != NULL && token != b->current) {
             f->retired = 1;
             b->session->live_slots &= ~(UINT32_C(1) <<
-                ((f->fb.iova - ASI_J813_ARENA_BASE) / WINDOW));
+                ((f->fb.iova - b->session->board->arena_base) / WINDOW));
         }
         if (!healthy(b)) b->closed = 1;
         return status;
@@ -322,7 +348,7 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
             if (f != NULL && token != b->current) {
                 f->retired = 1;
                 b->session->live_slots &= ~(UINT32_C(1) <<
-                    ((f->fb.iova - ASI_J813_ARENA_BASE) / WINDOW));
+                    ((f->fb.iova - b->session->board->arena_base) / WINDOW));
             }
             event(b, APPLE_DISPLAY_PRESENT_ABANDONED);
         } else {
@@ -431,8 +457,8 @@ int asi_j813_external_set_brightness(struct asi_j813_external *b,
         return ASI_J813_SESSION_ERR_STATE;
     if (nits == 0)
         nits = 1;
-    if (nits > ASI_J813_PANEL_MAX_NITS)
-        nits = ASI_J813_PANEL_MAX_NITS;
+    if (nits > b->session->board->panel_max_nits)
+        nits = b->session->board->panel_max_nits;
     o->last_brightness_nits = nits;
     if (!o->panel_on) {
         o->saved_nits = nits;
@@ -511,8 +537,8 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         }
         if (level == 0)
             level = ASI_J813_RESTORE_DEFAULT_NITS;
-        if (level > ASI_J813_PANEL_MAX_NITS)
-            level = ASI_J813_PANEL_MAX_NITS;
+        if (level > s->board->panel_max_nits)
+            level = s->board->panel_max_nits;
 
         g->sleep.nits_before = s->client.nits_valid ? s->client.reported_nits : 0;
         g->sleep.millinits_before = s->mnits_reports ? s->last_millinits : 0;
@@ -551,8 +577,8 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         uint32_t level = o->saved_nits;
         if (level == 0)
             level = ASI_J813_RESTORE_DEFAULT_NITS;
-        if (level > ASI_J813_PANEL_MAX_NITS)
-            level = ASI_J813_PANEL_MAX_NITS;
+        if (level > s->board->panel_max_nits)
+            level = s->board->panel_max_nits;
 
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
@@ -606,8 +632,8 @@ int asi_j813_external_cursor_present(struct asi_j813_external *b,
         return ASI_J813_SESSION_ERR_BUSY;
     fb = active_surface(b, o);
     level = o->saved_nits != 0u ? o->saved_nits : ASI_J813_RESTORE_DEFAULT_NITS;
-    if (level > ASI_J813_PANEL_MAX_NITS)
-        level = ASI_J813_PANEL_MAX_NITS;
+    if (level > b->session->board->panel_max_nits)
+        level = b->session->board->panel_max_nits;
     b->cursor_pending = 1;
     b->cursor_id = 0;
     status = asi_j813_session_present_scanout(b->session, fb, level, &r);
@@ -656,8 +682,8 @@ int asi_j813_external_quiesce(struct asi_j813_external *b,
     if (!b->restore_issued) {
         uint32_t level = o->saved_nits != 0 ? o->saved_nits
                                             : ASI_J813_RESTORE_DEFAULT_NITS;
-        if (level > ASI_J813_PANEL_MAX_NITS)
-            level = ASI_J813_PANEL_MAX_NITS;
+        if (level > b->session->board->panel_max_nits)
+            level = b->session->board->panel_max_nits;
         b->restore_generation = b->generation;
         b->restore_issued = 1;
         /* Publish once before A408. Failure never authorizes a blind retry;

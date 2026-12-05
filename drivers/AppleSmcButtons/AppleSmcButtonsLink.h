@@ -56,15 +56,16 @@ typedef struct _APPLE_SMC_BUTTONS_LINK {
     UINT32 ConsecutiveFailures;
     UINT32 OpenCount;
 
-    /* Firmware width of "bHLD", learned once via GET_KEY_INFO and reused so
-     * every poll's READ_KEY matches the SMC's own width (a mismatched width is
-     * refused as a different value, not truncated).  0 = not yet learned. */
+    /* Firmware width of "bHLD" and "MSLD", learned once via GET_KEY_INFO. */
     UCHAR PowerKeyWidth;
+    UCHAR LidKeyWidth;
+    BOOLEAN LidKeyMissing;
 
     /* Real statuses, recorded where produced (the poll loop swallows them). */
     NTSTATUS LastOpenStatus;
     NTSTATUS LastStatusStatus;
     NTSTATUS LastReadKeyStatus;
+    NTSTATUS LastLidKeyStatus;
 } APPLE_SMC_BUTTONS_LINK, *PAPPLE_SMC_BUTTONS_LINK;
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -107,4 +108,15 @@ NTSTATUS
 AppleSmcButtonsLinkReadPowerHeld(
     _Inout_ PAPPLE_SMC_BUTTONS_LINK Link,
     _Out_ PBOOLEAN DownOut
+    );
+
+/*
+ * Read the "MSLD" lid-closed key (u8; non-zero == closed, 0 == open, per
+ * Asahi Linux macsmc-input.c).
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AppleSmcButtonsLinkReadLidClosed(
+    _Inout_ PAPPLE_SMC_BUTTONS_LINK Link,
+    _Out_ PBOOLEAN ClosedOut
     );

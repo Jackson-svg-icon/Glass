@@ -467,8 +467,12 @@ typedef struct _AGXW_G17R_STATE {
     HANDLE SmcHandle;            /* cached AppleSmcGpio handle (worker-owned) */
     PFILE_OBJECT SmcFileObj;
     PDEVICE_OBJECT SmcDevObj;
-    volatile LONG GpuTempDeciC;  /* tenths of a degree C from SMC Tg04 */
-    volatile LONG DieTempDeciC;  /* tenths of a degree C from SMC TVD0 */
+    volatile LONG GpuTempDeciC;  /* tenths of a degree C from SMC GPU/die keys */
+    volatile LONG DieTempDeciC;  /* tenths of a degree C from SMC die hotspot */
+    volatile LONG SmcFanRpm;     /* max actual RPM across F0Ac/F1Ac */
+    volatile LONG SmcMaxFanRpm;  /* max rated RPM across F0Mx/F1Mx */
+    volatile LONG SmcPowerDeciW; /* tenths of a Watt from SMC PSTR */
+    volatile LONG LostJournalCount; /* cap post-loss DdiJournal spam to preserve pre-TDR ring */
     volatile LONG ThermalLevel;  /* 0=Normal, 1=Warm, 2=Hot, 3=Critical */
     volatile LONG ThermalEffortCap;
     /* 0.51.0.0: monotonic valid-PTE change sequence (DeviceLock). */
@@ -651,6 +655,14 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
      * not urgent). The journalled entry carries the kind's running total in
      * where bits 16-31 (saturating), the cid field these DDIs always pass as
      * 0; nothing a caller wrote is lost. */
+    /* Preserve pre-loss/pre-TDR ring entries: once the adapter is lost,
+     * cap repetitive REASON_LOST entries to the first 4 so DWM submit retries
+     * never overwrite the 64-entry ring or hammer ZwFlushKey. */
+    if (Reason == AGXW_G17_REASON_LOST)
+    {
+        if (InterlockedIncrement(&St->LostJournalCount) > 4)
+            return;
+    }
     churn = AgxwG17rChurnCount(St, Ddi, Reason, Status);
     if (churn != NULL)
     {
@@ -1292,9 +1304,46 @@ static BOOLEAN AgxwG17rSmcFloatToDeciC(ULONG Bits, LONG *OutDeciC)
     return TRUE;
 }
 
-static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
-                                     const char Key[4], LONG *OutDeciC,
-                                     BOOLEAN *OutIoctlFailed)
+static BOOLEAN AgxwG17rSmcFloatToScaled(ULONG Bits, ULONG Scale, ULONG MaxOut, ULONG *OutVal)
+{
+    ULONG sign = (Bits >> 31) & 1u;
+    LONG expRaw = (LONG)((Bits >> 23) & 0xFFu);
+    ULONG frac = Bits & 0x7FFFFFu;
+    LONG shift;
+    ULONGLONG num;
+
+    if (OutVal == NULL || sign != 0u || expRaw == 0xFF)
+        return FALSE;
+    if (expRaw == 0)
+    {
+        *OutVal = 0u;
+        return TRUE;
+    }
+    shift = expRaw - 127 - 23;
+    num = ((1ULL << 23) | (ULONGLONG)frac) * (ULONGLONG)Scale;
+    if (shift >= 0)
+    {
+        if (shift > 30)
+            return FALSE;
+        num <<= (ULONG)shift;
+    }
+    else
+    {
+        ULONG rshift = (ULONG)(-shift);
+        if (rshift >= 63u)
+            num = 0u;
+        else
+            num = (num + (1ULL << (rshift - 1u))) >> rshift;
+    }
+    if (num > (ULONGLONG)MaxOut)
+        return FALSE;
+    *OutVal = (ULONG)num;
+    return TRUE;
+}
+
+static BOOLEAN AgxwG17rReadSmcFloatBits(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
+                                        const char Key[4], ULONG *OutBits,
+                                        BOOLEAN *OutIoctlFailed)
 {
     AGXW_G17R_SMC_IN inBuf;
     AGXW_G17R_SMC_OUT outBuf;
@@ -1302,7 +1351,6 @@ static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevOb
     KEVENT evt;
     PIRP irp;
     NTSTATUS status;
-    ULONG bits;
 
     if (OutIoctlFailed != NULL)
         *OutIoctlFailed = FALSE;
@@ -1334,14 +1382,24 @@ static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevOb
     }
     if (!NT_SUCCESS(status))
     {
-        if (OutIoctlFailed != NULL)
+        if (OutIoctlFailed != NULL && status != STATUS_UNSUCCESSFUL)
             *OutIoctlFailed = TRUE;
         return FALSE;
     }
     if (outBuf.Size < 4u)
         return FALSE;
-    bits = (ULONG)outBuf.Data[0] | ((ULONG)outBuf.Data[1] << 8) |
-           ((ULONG)outBuf.Data[2] << 16) | ((ULONG)outBuf.Data[3] << 24);
+    *OutBits = (ULONG)outBuf.Data[0] | ((ULONG)outBuf.Data[1] << 8) |
+               ((ULONG)outBuf.Data[2] << 16) | ((ULONG)outBuf.Data[3] << 24);
+    return TRUE;
+}
+
+static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
+                                     const char Key[4], LONG *OutDeciC,
+                                     BOOLEAN *OutIoctlFailed)
+{
+    ULONG bits = 0u;
+    if (!AgxwG17rReadSmcFloatBits(FileObj, DevObj, Key, &bits, OutIoctlFailed))
+        return FALSE;
     return AgxwG17rSmcFloatToDeciC(bits, OutDeciC);
 }
 
@@ -1369,7 +1427,8 @@ static VOID AgxwG17rCloseSmcHandle(AGXW_G17R_STATE *St)
  * NULL or after an IOCTL failure so neither completion nor submit threads stall. */
 static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
 {
-    static const ULONG kCaps[4] = { AGXW_G17_EFFORT_MAX, 0xB000u, 0x5000u, 0x0000u };
+    static const ULONG kCapsFanless[4] = { AGXW_G17_EFFORT_MAX, 0xB000u, 0x5000u, 0x0000u };
+    static const ULONG kCapsActive[4]  = { AGXW_G17_EFFORT_MAX, 0xD000u, 0x7000u, 0x0000u };
     ULONGLONG now;
     LONG gpuDc = 0, dieDc = 0, hotDc = 0, lvl;
     BOOLEAN gotGpu = FALSE, gotDie = FALSE;
@@ -1419,10 +1478,70 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
 
     if (St->SmcFileObj != NULL && St->SmcDevObj != NULL)
     {
-        gotGpu = AgxwG17rReadSmcKeyTemp(St->SmcFileObj, St->SmcDevObj, "Tg04", &gpuDc,
-                                        &gpuIoctlFail);
-        gotDie = AgxwG17rReadSmcKeyTemp(St->SmcFileObj, St->SmcDevObj, "TVD0", &dieDc,
-                                        &dieIoctlFail);
+        static const char *const kGpuKeys[] = { "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33" };
+        static const char *const kDieKeys[] = { "TVD0", "Tp3P", "Tf06", "Tf16", "Tf26", "Tf36", "Tf46" };
+        ULONG i, bits = 0u, val = 0u;
+        ULONG maxFan = 0u, maxFanCap = 0u;
+        BOOLEAN anyIoctlFail = FALSE;
+
+        for (i = 0u; i < RTL_NUMBER_OF(kGpuKeys); i++)
+        {
+            LONG dc = 0;
+            BOOLEAN fail = FALSE;
+            if (AgxwG17rReadSmcKeyTemp(St->SmcFileObj, St->SmcDevObj, kGpuKeys[i], &dc, &fail))
+            {
+                if (!gotGpu || dc > gpuDc)
+                    gpuDc = dc;
+                gotGpu = TRUE;
+            }
+            if (fail)
+                anyIoctlFail = TRUE;
+        }
+        for (i = 0u; i < RTL_NUMBER_OF(kDieKeys); i++)
+        {
+            LONG dc = 0;
+            BOOLEAN fail = FALSE;
+            if (AgxwG17rReadSmcKeyTemp(St->SmcFileObj, St->SmcDevObj, kDieKeys[i], &dc, &fail))
+            {
+                if (!gotDie || dc > dieDc)
+                    dieDc = dc;
+                gotDie = TRUE;
+            }
+            if (fail)
+                anyIoctlFail = TRUE;
+        }
+        /* When GPU thermal diodes are unpowered (0/-2.75 C on G15C idle), mirror
+         * the live SoC die hotspot so GpuTempDeciC never drops to 0. */
+        if (!gotGpu && gotDie)
+        {
+            gpuDc = dieDc;
+            gotGpu = TRUE;
+        }
+        /* Read live fan RPMs (F0Ac/F1Ac) and max rated RPM (F0Mx/F1Mx) + PSTR power. */
+        if (AgxwG17rReadSmcFloatBits(St->SmcFileObj, St->SmcDevObj, "F0Ac", &bits, NULL) &&
+            AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFan)
+            maxFan = val;
+        if (AgxwG17rReadSmcFloatBits(St->SmcFileObj, St->SmcDevObj, "F1Ac", &bits, NULL) &&
+            AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFan)
+            maxFan = val;
+        (VOID)InterlockedExchange(&St->SmcFanRpm, (LONG)maxFan);
+        if (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) == 0)
+        {
+            if (AgxwG17rReadSmcFloatBits(St->SmcFileObj, St->SmcDevObj, "F0Mx", &bits, NULL) &&
+                AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFanCap)
+                maxFanCap = val;
+            if (AgxwG17rReadSmcFloatBits(St->SmcFileObj, St->SmcDevObj, "F1Mx", &bits, NULL) &&
+                AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFanCap)
+                maxFanCap = val;
+            if (maxFanCap != 0u)
+                (VOID)InterlockedExchange(&St->SmcMaxFanRpm, (LONG)maxFanCap);
+        }
+        if (AgxwG17rReadSmcFloatBits(St->SmcFileObj, St->SmcDevObj, "PSTR", &bits, NULL) &&
+            AgxwG17rSmcFloatToScaled(bits, 10u, 5000u, &val))
+            (VOID)InterlockedExchange(&St->SmcPowerDeciW, (LONG)val);
+
+        gpuIoctlFail = anyIoctlFail;
+        dieIoctlFail = FALSE;
         if (gpuIoctlFail || dieIoctlFail || (!gotGpu && !gotDie))
             AgxwG17rCloseSmcHandle(St);
     }
@@ -1433,22 +1552,31 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         (VOID)InterlockedExchange(&St->DieTempDeciC, dieDc);
     if (gotGpu || gotDie)
     {
+        BOOLEAN activeFans = (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) > 0);
+        LONG tWarm = activeFans ? 920 : 860;
+        LONG tHot  = activeFans ? 960 : 910;
+        LONG tCrit = activeFans ? 1000 : 950;
+        LONG hWarm = activeFans ? 880 : 820;
+        LONG hHot  = activeFans ? 920 : 870;
+        LONG hCrit = activeFans ? 960 : 910;
+        const ULONG *caps = activeFans ? kCapsActive : kCapsFanless;
+
         hotDc = gpuDc > dieDc ? gpuDc : dieDc;
         lvl = InterlockedCompareExchange(&St->ThermalLevel, 0, 0);
-        if (hotDc >= 950)
+        if (hotDc >= tCrit)
             lvl = 3;
-        else if (hotDc >= 910 && lvl < 2)
+        else if (hotDc >= tHot && lvl < 2)
             lvl = 2;
-        else if (hotDc >= 860 && lvl < 1)
+        else if (hotDc >= tWarm && lvl < 1)
             lvl = 1;
-        if (lvl == 3 && hotDc <= 910)
+        if (lvl == 3 && hotDc <= hCrit)
             lvl = 2;
-        if (lvl == 2 && hotDc <= 870)
+        if (lvl == 2 && hotDc <= hHot)
             lvl = 1;
-        if (lvl == 1 && hotDc <= 820)
+        if (lvl == 1 && hotDc <= hWarm)
             lvl = 0;
         (VOID)InterlockedExchange(&St->ThermalLevel, lvl);
-        (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)kCaps[lvl]);
+        (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)caps[lvl]);
     }
 }
 
@@ -1519,7 +1647,7 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[72] = {
+    static const PCWSTR names[74] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1544,9 +1672,9 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17PrepTargetAvgUs", L"AgxwG17HwTaToFragGapAvgTicks",
         L"AgxwG17HwSpanAvgTicks",  L"AgxwG17TargetCacheHits", L"AgxwG17TargetCacheMisses",
         L"AgxwG17HwComputeAvgTicks", L"AgxwG17LimiterLimit",  L"AgxwG17FreqF32",
-        L"AgxwG17FaultPid"};
+        L"AgxwG17FaultPid",         L"AgxwG17HwComputeCount", L"AgxwG17HwComputeTotalMs"};
     UNICODE_STRING name;
-    ULONG values[72];
+    ULONG values[74];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, prepTgtCnt, prepTgtUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
@@ -1654,6 +1782,15 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[69] = perf.limiter_limit;
     values[70] = perf.freq_f32_bits;
     values[71] = (ULONG)InterlockedCompareExchange(&St->FaultPid, 0, 0);
+    values[72] = hwCompCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwCompCnt;
+    {
+        const LONG64 ticksPerMs = (St->Boot != NULL && St->Boot->config.is_g15c != 0u)
+                                      ? 24000ll
+                                      : ((St->Boot != NULL && St->Boot->ticks_per_us != 0u)
+                                             ? ((LONG64)St->Boot->ticks_per_us * 1000ll)
+                                             : 0ll);
+        values[73] = (ticksPerMs > 0) ? (ULONG)(hwCompTicks / ticksPerMs) : 0u;
+    }
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -1916,6 +2053,8 @@ static int32_t AgxwG17rUatAllocate(void *Context, uint32_t Level, struct agxw_ke
             cpu = st->Tables[i].Cpu;
             pa = st->Tables[i].Physical;
             RtlZeroMemory(cpu, AGXW_G17R_PAGE);
+            if (AgxwNeedsUatTableClean(st->Adapter))
+                AgxwCleanDcachePoc((const VOID *)cpu, AGXW_G17R_PAGE);
             KeMemoryBarrier();
             st->Tables[i].Free = FALSE;
             st->Tables[i].OwnerProcess = wrapper->Process;
@@ -2024,11 +2163,16 @@ static int32_t AgxwG17rUatRead(void *Context, const struct agxw_kernel_uat_page 
 static int32_t AgxwG17rUatWrite(void *Context, const struct agxw_kernel_uat_page *Page,
                                 uint32_t Offset, uint64_t Value)
 {
-    AGXW_UNUSED(Context);
+    AGXW_G17R_MAPPER *wrapper = (AGXW_G17R_MAPPER *)Context;
+    AGXW_G17R_STATE *st = wrapper != NULL ? wrapper->State : NULL;
+    volatile uint64_t *dst;
     if (Page == NULL || Page->cpu_cookie == 0u || Offset > AGXW_G17R_PAGE - 8u ||
         (Offset & 7u) != 0u)
         return -1;
-    *(volatile uint64_t *)((PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset) = Value;
+    dst = (volatile uint64_t *)((PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset);
+    *dst = Value;
+    if (st != NULL && AgxwNeedsUatTableClean(st->Adapter))
+        AgxwCleanDcachePoc((const VOID *)dst, sizeof(uint64_t));
     return 0;
 }
 
@@ -2689,7 +2833,8 @@ static NTSTATUS AgxwG17rStartReserveVa(AGXW_G17R_STATE *St, DEVICE_OBJECT *Drive
     St->RequireReservation = TRUE;
     if (!AgxwReadDriverKeyDword(DriverKeyDevice, L"AgxwG17ReserveVa", &value) || value != 0u)
         return STATUS_SUCCESS;
-    if (AgxwUsesG17Backend(St->Adapter) && AgxwHardwareProfile(St->Adapter)->id == AGXW_PROFILE_J813)
+    if (AgxwUsesG17Backend(St->Adapter) &&
+        agxw_profile_is_42bit(AgxwHardwareProfile(St->Adapter)))
     {
         AgxwG17rRecord(St, AGXW_G17_DDI_START, AGXW_G17_REASON_RESERVATION,
                        AGXW_G17_RESERVE_VA_OFF_REFUSED, 0, 0);
@@ -4104,8 +4249,7 @@ static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_jo
     {
         const struct agxw_g17_job_object *o = list[i];
         if (o->bytes / AGXW_G17R_PAGE > AGXW_G17R_OBJECT_PAGES ||
-            o->va < profile->private_start || o->va > profile->private_end ||
-            o->bytes > profile->private_end - o->va)
+            !agxw_profile_in_driver_range(profile, o->va, o->bytes))
             return 0;
     }
     for (uint32_t i = 0; i < count; i++)
@@ -4860,11 +5004,52 @@ BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LONG gpuDc, dieDc;
 
     if (st == NULL)
         return 0;
     AgxwG17rQueueSmcThermal(st);
-    return InterlockedCompareExchange(&st->GpuTempDeciC, 0, 0);
+    gpuDc = InterlockedCompareExchange(&st->GpuTempDeciC, 0, 0);
+    if (gpuDc > 0)
+        return gpuDc;
+    /* Some SoCs (e.g. T6031 / Mac15,9) do not populate SMC Tg04 while TVD0
+     * carries the live SoC/GPU virtual die temperature. */
+    dieDc = InterlockedCompareExchange(&st->DieTempDeciC, 0, 0);
+    return dieDc > 0 ? dieDc : 0;
+}
+
+ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LONG rpm;
+
+    if (st == NULL)
+        return 0u;
+    AgxwG17rQueueSmcThermal(st);
+    rpm = InterlockedCompareExchange(&st->SmcFanRpm, 0, 0);
+    return rpm > 0 ? (ULONG)rpm : 0u;
+}
+
+ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LONG rpm;
+
+    if (st == NULL)
+        return 0u;
+    rpm = InterlockedCompareExchange(&st->SmcMaxFanRpm, 0, 0);
+    return rpm > 0 ? (ULONG)rpm : 0u;
+}
+
+ULONG AgxwG17RenderSmcPowerDeciW(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LONG dw;
+
+    if (st == NULL)
+        return 0u;
+    dw = InterlockedCompareExchange(&st->SmcPowerDeciW, 0, 0);
+    return dw > 0 ? (ULONG)dw : 0u;
 }
 
 /* Boot 2, M3's call (a) (FAILURE-MODES-boot2-fence.md W1-W5): an accepted
@@ -6393,13 +6578,26 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
  * reset and the loss. TRUE when it consumed a pending TDR. */
 static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
 {
+    struct agxw_g17_job *jobSnap;
+    ULONG whereSnap;
+    ULONGLONG detailSnap;
+
     if (InterlockedCompareExchange(&St->TimeoutPending, 0, 0) == 0)
         return FALSE;
     (VOID)InterlockedExchange(&St->TimeoutPending, 0);
+    jobSnap = St->SharedJob;
+    if (jobSnap == NULL && St->InflightSlot > 0u && St->InflightSlot < AGXW_G17R_SLOTS)
+        jobSnap = St->Vm[St->InflightSlot].Job;
+    whereSnap = (St->InflightSlot & 0xffu) | ((St->PendingCount & 0xffu) << 8) |
+                ((St->Stall.armed ? 1u : 0u) << 16) | ((St->ActiveSlot & 0xffu) << 24);
+    detailSnap = (ULONGLONG)(ULONG)InterlockedCompareExchange(&St->Outstanding, 0, 0) |
+                 ((ULONGLONG)St->Stall.fence << 32);
+    AgxwG17rRecord(St, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, STATUS_IO_TIMEOUT,
+                   whereSnap, detailSnap);
     if (St->Boot->running && !St->Boot->faulted)
         agxw_g17_boot_fault(St->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x544452u /* 'TDR' */);
     AgxwG17rDropOutstanding(St);
-    AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_TIMEOUT);
+    AgxwG17rLose(St, jobSnap, AGXW_G17_JOB_ERR_TIMEOUT);
     return TRUE;
 }
 

@@ -316,6 +316,24 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_re
         memset(out, 0, sizeof(*out));
 }
 
+int agxw_g17_boot_read_context(const struct agxw_g17_boot *b, uint32_t ctx, uint64_t out[2])
+{
+    (void)b;
+    (void)ctx;
+    if (out != NULL)
+    {
+        out[0] = 0u;
+        out[1] = 0u;
+    }
+    return 0;
+}
+
+void agxw_g17_boot_invalidate_asid(struct agxw_g17_boot *b, uint32_t asid)
+{
+    (void)b;
+    (void)asid;
+}
+
 /* ---- Build a valid drm_asahi_cmd_render payload ---- */
 
 static void build_render_cmd(uint8_t out[AGXW_G17_UAPI_RENDER_SIZE], uint16_t width,

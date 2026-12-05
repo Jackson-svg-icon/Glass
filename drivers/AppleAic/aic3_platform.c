@@ -147,3 +147,68 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8142_aliases(size_t *count)
     *count = sizeof(t8142_aliases) / sizeof(t8142_aliases[0]);
     return t8142_aliases;
 }
+
+/*
+ * T6031 / J516c (MacBook Pro 16-inch, M3 Max, 16 CPU cores).
+ * Live Aura boot summary:
+ *   "AIC3 with 1/2 dies, 2528/4096 IRQs, reg_size:40004, config:10000,
+ *    extintrcfg_stride:04a00, intmaskset_stride:04a00, intmaskclear_stride:04a00"
+ * ADT /arm-io/aic reg[0] (parent offset 0x200000000): 0x292400000 size 0x1cc000.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6031_fixture(void)
+{
+    return (struct ntasi_aic3_csrt_v1){
+        .signature = NTASI_AIC3_CSRT_SIGNATURE,
+        .length = sizeof(struct ntasi_aic3_csrt_v1),
+        .abi_major = NTASI_AIC3_CSRT_ABI_MAJOR,
+        .abi_minor = NTASI_AIC3_CSRT_ABI_MINOR,
+        .aic_version = 3,
+        .flags = NTASI_AIC3_CSRT_FLAG_VALUES_RESOLVED,
+        .chip_id = UINT32_C(0x6031),
+        .board_id = UINT32_C(0x46), /* J516c */
+        .controller_base = UINT64_C(0x292400000),
+        .controller_size = UINT64_C(0x1cc000),
+        .event_base = UINT64_C(0x292440000),
+        .event_size = UINT64_C(0x4000),
+        .event_offset = 0,
+        .cap0_offset = 4,
+        .maxnumirq_offset = 12,
+        .config_offset = UINT32_C(0x10000),
+        .nr_irq = 2528,
+        .max_irq = 4096,
+        .nr_die = 1,
+        .max_die = 2,
+        .extintrcfg_stride = UINT32_C(0x4a00),
+        .intmaskset_stride = UINT32_C(0x4a00),
+        .intmaskclear_stride = UINT32_C(0x4a00),
+        .hwstate_stride = UINT32_C(0x4a00),
+        .aic_die_offset_stride = 0,
+        .aic_soc_offset_stride = 0,
+        .reserved = {16, 0, 0, 0},
+    };
+}
+
+/*
+ * T6031 / J516c published-GSIV <-> physical-AIC-line aliases, bit-identical to
+ * hv_aic_aliases_t6031[] in aura src/hv/windows/hv_aic_alias.c for every line
+ * >= 1024. (dockchannel-mtp uses physical line 676 < 1024: identity mapped.)
+ */
+static const struct ntasi_csrt_alias_entry_v1 t6031_aliases[] = {
+    {996, 2366}, /* ans: internal NVMe storage (below m1n1 SWIRQ base 2400) */
+    {997, 1362}, /* usb-drd0: Type-C port 0 xHCI host */
+    {995, 1390}, /* usb-drd1: Type-C port 1 xHCI host */
+    {994, 1418}, /* usb-drd2: Type-C port 2 xHCI host */
+    {993, 1032}, /* dcp: display coprocessor ASC recv-not-empty */
+    {992, 1246}, /* gfx-asc: G15C GPU ASC recv-not-empty */
+    {991, 1303}, /* uart0: serial console (COM0) */
+};
+
+_Static_assert(sizeof(t6031_aliases) / sizeof(t6031_aliases[0]) ==
+                   NTASI_AIC3_T6031_ALIAS_COUNT,
+               "T6031 alias count must match the declared constant");
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6031_aliases(size_t *count)
+{
+    *count = sizeof(t6031_aliases) / sizeof(t6031_aliases[0]);
+    return t6031_aliases;
+}

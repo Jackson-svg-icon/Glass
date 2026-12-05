@@ -1545,7 +1545,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         /* Pre-arm J813 DCP mailbox DIRQL SPSC ring when ACPI exposes GSIV 779
          * (3rd interrupt) so level-high dcp-mbox recv-not-empty can never storm
          * during GPU/DCP StartDevice bring-up. */
-        if (adapter->J813InterruptCount >= 3u) {
+        if (!AgxwIsJ516cUnifiedOwner(adapter) && adapter->J813InterruptCount >= 3u) {
             status = AppleDisplayJ813IrqPrepare(AgxwJ813DcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {
                 adapter->G17PrimaryWriteContract = FALSE;
@@ -2966,6 +2966,7 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
             (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
         AgxwCompletionStopThread(Adapter, FALSE);
         AgxwDisplayStopThread(Adapter, FALSE);
+        AgxwG17StopPrimaryPoolHelpers(Adapter);
     }
 }
 
@@ -3450,7 +3451,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
             (void)AgxwCompletionWakeFromG17Irq(adapter);
         }
 #if APPLE_DISPLAY_J813_SESSION
-        if (adapter->J813InterruptCount >= 3u) {
+        if (!AgxwIsJ516cUnifiedOwner(adapter) && adapter->J813InterruptCount >= 3u) {
             AppleDisplayJ813DpcRoutine();
         }
 #endif

@@ -147,32 +147,50 @@ void agxw_va_layout_g14(struct agxw_va_layout *out)
     out->internal_start = AGXW_VM_KERNEL_CARVEOUT_BASE;
     out->internal_end =
         AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE;
+    out->internal2_start = 0u;
+    out->internal2_end = 0u;
 }
 
 int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
                                uint64_t vm_end, uint64_t vm_kernel_min_size,
                                struct agxw_va_layout *out)
 {
+    uint64_t drv_start, drv_end, drv2_start = 0u, drv2_end = 0u;
+
     if (out == NULL)
         return -1;
-    if (gpu_generation < 17u) {
+    if (gpu_generation < 15u) {
         agxw_va_layout_g14(out);
         return 0;
     }
 
+    if (gpu_generation == 15u) {
+        drv_start = AGXW_J516C_DRIVER_START;
+        drv_end = AGXW_J516C_DRIVER_END;
+        drv2_start = AGXW_J516C_DRIVER2_START;
+        drv2_end = AGXW_J516C_DRIVER2_END;
+    } else {
+        drv_start = AGXW_J813_DRIVER_START;
+        drv_end = AGXW_J813_DRIVER_END;
+    }
+
     out->user_start = out->user_end = 0u;
     out->internal_start = out->internal_end = 0u;
+    out->internal2_start = out->internal2_end = 0u;
     if ((vm_start & AGXW_PAGE_MASK) != 0u || (vm_end & AGXW_PAGE_MASK) != 0u ||
         (vm_kernel_min_size & AGXW_PAGE_MASK) != 0u || vm_start == 0u ||
-        vm_start > AGXW_J813_DRIVER_START || AGXW_J813_DRIVER_END > vm_end ||
+        vm_start > drv_start || drv_end > vm_end ||
+        (drv2_end > drv2_start && (vm_start > drv2_start || drv2_end > vm_end)) ||
         vm_end > AGXW_J813_VA_LIMIT || vm_kernel_min_size == 0u ||
-        vm_kernel_min_size > AGXW_J813_DRIVER_END - AGXW_J813_DRIVER_START)
+        vm_kernel_min_size > drv_end - drv_start)
         return -1;
 
     out->user_start = vm_start;
     out->user_end = vm_end;
-    out->internal_start = AGXW_J813_DRIVER_START;
-    out->internal_end = AGXW_J813_DRIVER_END;
+    out->internal_start = drv_start;
+    out->internal_end = drv_end;
+    out->internal2_start = drv2_start;
+    out->internal2_end = drv2_end;
     return 0;
 }
 
@@ -189,6 +207,9 @@ int agxw_va_layout_range_is_user(const struct agxw_va_layout *layout,
     /* Half-open intervals overlap iff each start is below the other's end. */
     if (base < layout->internal_end && layout->internal_start < end)
         return 0;
+    if (layout->internal2_end > layout->internal2_start &&
+        base < layout->internal2_end && layout->internal2_start < end)
+        return 0;
     return 1;
 }
 
@@ -204,6 +225,9 @@ static int agxw_va_layout_u64_is_user(const struct agxw_va_layout *layout,
     if (address < layout->user_start || end > layout->user_end)
         return 0;
     if (address < layout->internal_end && layout->internal_start < end)
+        return 0;
+    if (layout->internal2_end > layout->internal2_start &&
+        address < layout->internal2_end && layout->internal2_start < end)
         return 0;
     return 1;
 }

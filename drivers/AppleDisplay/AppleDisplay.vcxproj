@@ -91,6 +91,7 @@
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbV27Core.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbH17gCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIomfbV27Core.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbH17gClientCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpH17gSystemCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkCore.c" />

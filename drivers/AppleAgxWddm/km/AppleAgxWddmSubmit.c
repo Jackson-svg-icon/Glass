@@ -1036,7 +1036,7 @@ static NTSTATUS AgxwSubmitArgumentsValidate(
         const struct agxw_submit_private *p = Submit->pDmaBufferPrivateData;
         if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
             (!Adapter->G17PrimaryWriteContract ||
-             AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813))
+             !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter))))
             return STATUS_NOT_SUPPORTED;
         if (Adapter->G17PrimaryWriteContract &&
             p->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) {

@@ -47,6 +47,8 @@ enum asi_dcp_v27_method {
 /* Returns NULL for an unknown method. Tags are display-order ASCII;
  * the dcpep framing codec performs their wire byte reversal. */
 const char *asi_dcp_v27_method_tag(enum asi_dcp_v27_method method);
+/* Firmware 27.2 renumbered IOMobileFramebufferAP (+50: A451, A456, A458, ...). */
+const char *asi_dcp_v27_2_method_tag(enum asi_dcp_v27_method method);
 
 struct asi_dcp_v27_rect { uint32_t x, y, width, height; };
 
@@ -110,5 +112,14 @@ int asi_dcp_v27_submit_reply_parse(const void *data, size_t size,
                                  struct asi_dcp_v27_submit_reply *reply);
 int asi_dcp_v27_completion_parse(unsigned int tag, const void *data, size_t size,
                                struct asi_dcp_v27_completion *completion);
+
+/* Pack a unified session's asi_dcp_h17g_swap (BGRA8 or L10R, P3_D65 or
+ * native colorspace, full brightness ceiling/activation/unity block) into the
+ * 0xff4-byte firmware 27.x unshifted swap submit wire record. */
+struct asi_dcp_h17g_swap;
+int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
+                               const struct asi_dcp_h17g_swap *swap);
+int asi_dcp_v27_blank_pack(void *out, size_t size, uint32_t swap_id,
+                           uint32_t max_nits);
 
 #endif

@@ -96,6 +96,9 @@ extern const char agxw_package_version_marker[];
 #define AGXW_AGREE_J813_CHIP_ID 0x8142u
 #define AGXW_AGREE_J813_GPU_GENERATION 17u
 #define AGXW_AGREE_J813_GPU_VARIANT 'G'
+#define AGXW_AGREE_J516C_CHIP_ID 0x6031u
+#define AGXW_AGREE_J516C_GPU_GENERATION 15u
+#define AGXW_AGREE_J516C_GPU_VARIANT 'C'
 
 _Static_assert(AGXW_AGREE_SUBMIT_VERSION == 6u, "agreement: J813 submits are v6");
 _Static_assert(AGXW_AGREE_V6_FLAGS == 0x12u, "agreement: v6 flags are 0x2|0x10");

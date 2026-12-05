@@ -823,7 +823,8 @@ enum agxw_display_mpo_kind {
 typedef struct _AGXW_DISPLAY_MPO_STATE {
     ULONG Kind;
     BOOLEAN Enabled;
-    UCHAR Reserved[3];
+    UCHAR ColorSpaceTag; /* 0=sRGB/P3, 1=PQ/BT2020, 2=Linear/BT709, 3=sRGB/BT2020 */
+    UCHAR Reserved[2];
     ULONG64 PresentId;
     DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes;
 } AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
@@ -3983,7 +3984,8 @@ typedef struct _AGXW_ADAPTER {
      * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
-    UCHAR J813NoProducerReserved[3];
+    BOOLEAN IsJ516cUnified;
+    UCHAR J813NoProducerReserved[2];
     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
      * primary named by a live write set, or both snapshot slots unretired).
      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
@@ -4326,6 +4328,7 @@ FORCEINLINE VOID AgxwKmdWaitDone(PAGXW_ADAPTER Adapter, const struct agxw_kmd_wa
 
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter);
+VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     const struct agxw_submit_private *Private, uint32_t Bytes,
     AGXW_PRIMARY_WRITE_SET **Set);
@@ -5102,11 +5105,46 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter);
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
 /* Backend identity is separate from presentation mode: FULL retains its
  * display DDIs while using the admitted J813 G17 session for GPU operations. */
+static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
+           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
+           Adapter->HardwareProfile != NULL &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+}
+/* T6031 G15C's GPU UAT table walker does not snoop CPU data caches (Linux
+ * asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
+static __forceinline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->HardwareProfile != NULL &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+}
+static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (Ptr != NULL && Len != 0u) {
+        uintptr_t addr = (uintptr_t)Ptr & ~(uintptr_t)63u;
+        uintptr_t end = (uintptr_t)Ptr + Len;
+        __dsb(_ARM64_BARRIER_ISHST);
+        while (addr < end) {
+            __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+            addr += 64u;
+        }
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
+    UNREFERENCED_PARAMETER(Ptr);
+    UNREFERENCED_PARAMETER(Len);
+#endif
+}
 static __forceinline BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
            Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J813;
+           ((!Adapter->IsJ516cUnified &&
+             Adapter->HardwareProfile->id == AGXW_PROFILE_J813) ||
+            (Adapter->IsJ516cUnified &&
+             Adapter->HardwareProfile->id == AGXW_PROFILE_J516C));
 }
 static __forceinline BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter)
 {
@@ -5164,6 +5202,9 @@ VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Statu
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderSmcPowerDeciW(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */

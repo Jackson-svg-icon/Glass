@@ -13,6 +13,8 @@ static const struct agxw_hardware_profile profiles[] = {
      AGXW_VM_ADDRESS_END,
      0,
      0,
+     0,
+     0,
      AGXW_VM_USER_START},
     /* The client's window is Linux's (m5/drm.rs user_range: UAT_PGSZ to
      * 2^42 - 2 pages). Driver objects (agxw_g17_job.h) live in
@@ -26,6 +28,25 @@ static const struct agxw_hardware_profile profiles[] = {
      (UINT64_C(1) << 42) - UINT64_C(0x8000),
      AGXW_J813_DRIVER_START,
      AGXW_J813_DRIVER_END,
+     0,
+     0,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    /* J516c (T6031, G15C, 26B123): 42/42 UAT with dual 32 MiB-aligned KMD
+     * driver ranges:
+     *   1. [0x10_0200_0000, 0x10_8000_0000) compact pass slots & PB_PAGE_LIST
+     *   2. [0x70_0000_0000, 0x71_0000_0000) CLIENT_APERTURE (UMA/TPC/CT/PB)
+     * Leaves Mesa's g17p_vdm_alias_heap ([0x10_0080_0000, 0x10_0200_0000) and
+     * [0x10_8000_0000, 0x11_0000_0000)) and main/shader heaps uncontested. */
+    {AGXW_PROFILE_J516C,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
      UINT64_C(0x1100000000),
      UINT64_C(0x4000000000),
      UINT64_C(0x1000000000)},
@@ -40,7 +61,28 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
 {
     /* Only immutable source-defined profiles; never dereference a foreign
      * pointer to decide whether that pointer was valid. */
-    return profile == &profiles[0] || profile == &profiles[1];
+    return profile == &profiles[0] || profile == &profiles[1] || profile == &profiles[2];
+}
+
+int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
+{
+    return agxw_profile_valid(profile) &&
+           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C);
+}
+
+int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
+                                 uint64_t address, uint64_t size)
+{
+    if (!agxw_profile_valid(profile) || size == 0u || size > UINT64_MAX - address)
+        return 0;
+    if (address >= profile->private_start && address <= profile->private_end &&
+        size <= profile->private_end - address)
+        return 1;
+    if (profile->private2_end > profile->private2_start &&
+        address >= profile->private2_start && address <= profile->private2_end &&
+        size <= profile->private2_end - address)
+        return 1;
+    return 0;
 }
 
 int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
@@ -59,7 +101,12 @@ int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
                      AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE &&
                  AGXW_VM_KERNEL_CARVEOUT_BASE < end);
     }
-    return end <= profile->private_start || address >= profile->private_end;
+    if (address < profile->private_end && profile->private_start < end)
+        return 0;
+    if (profile->private2_end > profile->private2_start &&
+        address < profile->private2_end && profile->private2_start < end)
+        return 0;
+    return 1;
 }
 
 uint32_t agxw_profile_root_index_bits(const struct agxw_hardware_profile *profile)
@@ -89,7 +136,7 @@ int agxw_profile_context_private_validate(const struct agxw_hardware_profile *pr
         (ctx->flags & ~AGXW_CONTEXT_PRIVATE_FLAGS_KNOWN) != 0u ||
         (ctx->usc_exec_base & AGXW_PAGE_MASK) != 0u ||
         ctx->usc_exec_base < profile->driver_base ||
-        (profile->id == AGXW_PROFILE_J813 && (ctx->usc_exec_base & (usc_window - 1u)) != 0u))
+        (agxw_profile_is_42bit(profile) && (ctx->usc_exec_base & (usc_window - 1u)) != 0u))
         return -1;
     return agxw_profile_user_range(profile, ctx->usc_exec_base, usc_window) ? 0 : -1;
 }
@@ -121,10 +168,11 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
     if (agxw_profile_valid(profile) && submit != NULL &&
         blob_size >= sizeof(*submit) &&
         submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) {
-        if (profile->id != AGXW_PROFILE_J813) return -1;
+        if (!agxw_profile_is_42bit(profile)) return -1;
         const struct agxw_va_layout layout = {
             profile->user_start, profile->user_end,
-            profile->private_start, profile->private_end
+            profile->private_start, profile->private_end,
+            profile->private2_start, profile->private2_end
         };
         return agxw_submit_private_validate_layout(submit, blob_size, &layout);
     }
@@ -181,9 +229,9 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
     return 0;
 }
 
-int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
-                                    uint64_t leaf_coverage, uint64_t *base,
-                                    uint64_t *size)
+static int agxw_profile_align_reservation(uint64_t range_start, uint64_t range_end,
+                                          uint64_t leaf_coverage, uint64_t *base,
+                                          uint64_t *size)
 {
     uint64_t first, end;
 
@@ -191,17 +239,46 @@ int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
         *base = 0;
     if (size != NULL)
         *size = 0;
-    if (!agxw_profile_valid(profile) || profile->id != AGXW_PROFILE_J813 || base == NULL ||
-        size == NULL || leaf_coverage == 0u || (leaf_coverage & (leaf_coverage - 1u)) != 0u ||
-        profile->private_start > UINT64_MAX - (leaf_coverage - 1u))
+    if (base == NULL || size == NULL || leaf_coverage == 0u ||
+        (leaf_coverage & (leaf_coverage - 1u)) != 0u ||
+        range_end <= range_start ||
+        range_start > UINT64_MAX - (leaf_coverage - 1u))
         return -1;
-    first = (profile->private_start + leaf_coverage - 1u) & ~(leaf_coverage - 1u);
-    end = profile->private_end & ~(leaf_coverage - 1u);
+    first = (range_start + leaf_coverage - 1u) & ~(leaf_coverage - 1u);
+    end = range_end & ~(leaf_coverage - 1u);
     if (first >= end)
         return -1;
     *base = first;
     *size = end - first;
     return 0;
+}
+
+int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
+                                    uint64_t leaf_coverage, uint64_t *base,
+                                    uint64_t *size)
+{
+    if (!agxw_profile_is_42bit(profile))
+    {
+        if (base != NULL) *base = 0;
+        if (size != NULL) *size = 0;
+        return -1;
+    }
+    return agxw_profile_align_reservation(profile->private_start, profile->private_end,
+                                          leaf_coverage, base, size);
+}
+
+int agxw_profile_driver_reservation_secondary(
+    const struct agxw_hardware_profile *profile, uint64_t leaf_coverage,
+    uint64_t *base, uint64_t *size)
+{
+    if (!agxw_profile_is_42bit(profile) || profile->private2_end <= profile->private2_start)
+    {
+        if (base != NULL) *base = 0;
+        if (size != NULL) *size = 0;
+        return -1;
+    }
+    return agxw_profile_align_reservation(profile->private2_start, profile->private2_end,
+                                          leaf_coverage, base, size);
 }
 
 uint64_t agxw_profile_context_private_detail(const struct agxw_context_private *ctx,

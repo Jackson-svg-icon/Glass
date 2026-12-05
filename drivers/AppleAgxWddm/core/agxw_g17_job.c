@@ -21,6 +21,7 @@
  * The SHA-256 below is an original implementation of FIPS 180-4.
  */
 #include "agxw_g17_job.h"
+#include "agxw_g15_job.h"
 #include "agxw_g17_sksm.h"
 #include "agxw_g17_uapi.h"
 #include "agxw_g17_translate.h"
@@ -1059,6 +1060,9 @@ int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, si
                                void *vm_context, struct agxw_g17_job_refusal *refusal)
 {
     int status;
+    if (job != NULL && job->boot != NULL && job->boot->config.is_g15c != 0u)
+        return agxw_g15_job_check_command(job, command, command_bytes, compare, vm_covers,
+                                          vm_context, refusal);
     if (job == NULL || refusal == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     clear_prepared_command(job);
@@ -2885,6 +2889,8 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
     uint64_t samples_log2;
     uint64_t utile_config;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_can_pipeline(j, command, bytes);
     if (j == NULL || j->boot == NULL || !j->published || !j->common_ready || !j->graphics_ready ||
         j->faulted || !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
         j->boot->roles[1].crashed || j->desc_ring.cpu == NULL ||
@@ -2923,6 +2929,8 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
 
 int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *j)
 {
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_can_pipeline_compute(j);
     if (j == NULL || j->boot == NULL || !j->published || !j->common_ready || j->faulted ||
         !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
         j->boot->roles[1].crashed || !j->compute_owner || !j->compute_installed ||
@@ -2942,6 +2950,8 @@ int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *j)
 int agxw_g17_job_needs_settle(const struct agxw_g17_job *j)
 {
     uint32_t gen, slot, want;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_needs_settle(j);
     if (j == NULL || j->boot == NULL || j->faulted || j->inflight_count == 0u)
         return 0;
     gen = j->inflight_generation;
@@ -2978,6 +2988,8 @@ int agxw_g17_job_read_timestamps(const struct agxw_g17_job *j, uint32_t generati
                                  uint64_t *frag_start, uint64_t *frag_end)
 {
     size_t off;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_read_timestamps(j, generation, ta_start, ta_end, frag_start, frag_end);
     if (j == NULL || j->graph.cpu == NULL || generation == 0u)
         return 0;
     off = slot_timestamps_off(pipeline_slot(j, generation));
@@ -2998,6 +3010,8 @@ int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *j, uint32_t 
                                          uint64_t *start_out, uint64_t *end_out)
 {
     struct agxw_g17_compute_objects o;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_read_compute_timestamps(j, generation, start_out, end_out);
     if (j == NULL || j->compute_signals.cpu == NULL || generation == 0u)
         return 0;
     memset(&o, 0, sizeof(o));
@@ -3018,6 +3032,8 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
     int reused_prepared;
     int pipe_target_slot = -1;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_submit(j, command, command_bytes, tag, expect);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (render_plan != NULL && render_plan->valid &&
@@ -3635,6 +3651,8 @@ int agxw_g17_job_check_compute_vm(struct agxw_g17_job *j, struct agxw_kernel_uat
     struct agxw_g17_translated_compute t;
     struct agxw_kernel_uat_mapper *saved;
     int status;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_check_compute_vm(j, mapper, payload, bytes);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     clear_prepared_command(j);
@@ -3666,6 +3684,8 @@ int agxw_g17_job_check_render_vm(struct agxw_g17_job *j, struct agxw_kernel_uat_
     int32_t saved_status;
     uint64_t saved_detail;
     int status;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_check_render_vm(j, mapper, payload, bytes);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     clear_prepared_command(j);
@@ -3886,6 +3906,8 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *j, const void *payload, 
     uint64_t dispatch_since = 0u;
     int status, e, pipelined;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_submit_compute(j, payload, bytes, tag);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     pipelined = j->inflight_count > 0u;
@@ -4140,6 +4162,8 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
     uint32_t generation;
     int status;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_service(j, tag);
     if (j == NULL || tag == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (j->faulted)
@@ -4265,6 +4289,8 @@ int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *j, uint32_t expect
     uint64_t end;
     size_t ts_off;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_ta_split_ready_at(j, expected_outer_head);
     if (j == NULL || j->boot == NULL || j->graph.cpu == NULL || !j->published)
         return 0;
     read_outer((struct agxw_g17_job *)j, outer);
@@ -4288,6 +4314,11 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
     uint32_t progress[5];
     uint32_t generation, slot;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+    {
+        agxw_g15_job_stall_progress(j, snapshot_trace, out);
+        return;
+    }
     if (out == NULL)
         return;
     memset(out, 0, sizeof(*out));
@@ -4730,6 +4761,8 @@ static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object 
 
 int agxw_g17_job_retirement_proven(struct agxw_g17_job *j)
 {
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_retirement_proven(j);
     return j != NULL && j->boot != NULL && j->published && j->common_ready &&
            !j->faulted && !j->boot->faulted && j->boot->running &&
            !j->boot->roles[0].crashed && !j->boot->roles[1].crashed &&
@@ -4739,6 +4772,8 @@ int agxw_g17_job_retirement_proven(struct agxw_g17_job *j)
 int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *j, uint32_t generation)
 {
     struct agxw_g17_graphics_completion c;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_generation_retired_proven(j, generation);
     if (j == NULL || j->boot == NULL || !j->published || !j->common_ready || !j->graphics_ready ||
         j->faulted || j->boot->faulted || !j->boot->running ||
         j->boot->roles[0].crashed || j->boot->roles[1].crashed ||
@@ -4757,6 +4792,8 @@ int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *j, uint3
     uint32_t slot;
     int done = 0;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_compute_generation_retired_proven(j, generation);
     if (j == NULL || j->boot == NULL || !j->published || !j->common_ready || !j->compute_owner ||
         !j->compute_installed || j->faulted || j->boot->faulted || !j->boot->running ||
         j->boot->roles[0].crashed || j->boot->roles[1].crashed || generation == 0u ||
@@ -4775,6 +4812,8 @@ int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *j, uint3
 
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
 {
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_handoff_ready(j);
     if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->common_ready ||
         (j->graphics_ready && !j->succeeded) || (!j->graphics_ready && j->compute_generation == 0u) ||
         j->faulted || j->inflight_count != 0u || j->inflight_generation != 0u ||
@@ -4801,6 +4840,8 @@ uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *j,
 {
     struct agxw_g17_job_object **list;
     uint32_t n;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_collect_objects(j, out, capacity);
     if (j == NULL || out == NULL || !j->common_ready || j->faulted)
         return 0;
     list = j->scratch_objects;
@@ -4882,6 +4923,8 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
     uint8_t *g;
     int status;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_scrub(j);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     clear_prepared_command(j);
@@ -4993,6 +5036,8 @@ int agxw_g17_job_rebind_ex(struct agxw_g17_job *j, const struct agxw_g17_job_vm 
     const int no_scrub = (flags & AGXW_G17_JOB_REBIND_NO_SCRUB) != 0u;
     uint32_t count;
 
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_rebind_ex(j, vm, flags);
     if (j == NULL || vm == NULL ||
         (flags & ~(AGXW_G17_JOB_REBIND_NO_SCRUB | AGXW_G17_JOB_REBIND_ALLOW_ALIASED)) != 0u)
         return AGXW_G17_JOB_ERR_ARGUMENT;
@@ -5146,6 +5191,8 @@ int agxw_g17_job_handoff(struct agxw_g17_job *j, const struct agxw_g17_job_vm *v
 
 int agxw_g17_job_handoff_fast(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
 {
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_handoff_fast(j, vm);
     if (j == NULL || vm == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     clear_prepared_command(j);
@@ -5237,6 +5284,8 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
     int status;
     int pipelined;
     int reused_checked;
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_prepare_graphics(j, command, bytes);
     if (j == NULL || !j->common_ready || !j->published || j->faulted ||
         j->boot == NULL || !j->boot->running || j->boot->faulted ||
         !ttbat_names_vm(j))
@@ -5404,6 +5453,8 @@ int agxw_g17_job_open_ex(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                          const struct agxw_g17_job_vm *vm, const void *first, size_t bytes,
                          const struct agxw_g17_render_resource_plan *render_plan)
 {
+    if (boot != NULL && boot->config.is_g15c != 0u)
+        return agxw_g15_job_open(j, boot, ops, gfx, vm, first, bytes);
     return job_open(j, boot, ops, gfx, vm, first, bytes, render_plan, 0);
 }
 
@@ -5411,6 +5462,8 @@ int agxw_g17_job_open(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                        const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                        const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
+    if (boot != NULL && boot->config.is_g15c != 0u)
+        return agxw_g15_job_open(j, boot, ops, gfx, vm, first, bytes);
     return job_open(j, boot, ops, gfx, vm, first, bytes, NULL, 0);
 }
 
@@ -5418,6 +5471,8 @@ int agxw_g17_job_open_compute(struct agxw_g17_job *j, struct agxw_g17_boot *boot
                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                                const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
+    if (boot != NULL && boot->config.is_g15c != 0u)
+        return agxw_g15_job_open_compute(j, boot, ops, gfx, vm, first, bytes);
     return job_open(j, boot, ops, gfx, vm, first, bytes, NULL, 1);
 }
 

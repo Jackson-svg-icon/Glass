@@ -94,6 +94,30 @@ static PAPPLE_SMCGPIO_CONTEXT AppleSmcGpioDiagContext;
  */
 static WDFWAITLOCK AppleSmcGpioHwLock;
 
+typedef enum _APPLE_SMC_SHUTDOWN_ACTION {
+    AppleSmcShutdownNoReboot = 0,
+    AppleSmcShutdownReboot = 1,
+    AppleSmcShutdownPowerOff = 2
+} APPLE_SMC_SHUTDOWN_ACTION;
+
+NTSYSAPI NTSTATUS NTAPI NtShutdownSystem(_In_ APPLE_SMC_SHUTDOWN_ACTION Action);
+
+#define APPLE_SMC_FAN_MODE_AUTO   0u
+#define APPLE_SMC_FAN_MODE_MANUAL 1u
+#define APPLE_SMC_FAN_MODE_SYSTEM 3u
+
+#define APPLE_SMC_THERMAL_START_DECIC     650   /* 65.0 C: start active fan ramp (20%) */
+#define APPLE_SMC_THERMAL_FULL_DECIC      920   /* 92.0 C: 100% fan speed */
+#define APPLE_SMC_THERMAL_OVERRIDE_DECIC  950   /* 95.0 C: override user manual cap */
+#define APPLE_SMC_THERMAL_RELEASE_DECIC   580   /* 58.0 C: release to SMC auto after hold */
+#define APPLE_SMC_THERMAL_SHUTDOWN_DECIC 1100   /* 110.0 C x3: emergency overheat shutdown */
+#define APPLE_SMC_THERMAL_HOLD_100NS     (15ULL * 10000000ULL)
+#define APPLE_SMC_FAN_DEADBAND_RPM        200u
+
+static VOID AppleSmcGpioStartThermalWatchdog(PAPPLE_SMCGPIO_CONTEXT Context);
+static VOID AppleSmcGpioStopThermalWatchdog(PAPPLE_SMCGPIO_CONTEXT Context);
+static VOID AppleSmcGpioFansReleaseAllLocked(PAPPLE_SMCGPIO_CONTEXT Context);
+
 /*
  * The preprocess decision and the wire ABI are pinned in the host-tested
  * policy core as plain numbers; these ties make drift a build break.
@@ -488,11 +512,18 @@ AppleSmcGpioReleaseController(
     UNREFERENCED_PARAMETER(Device);
 
     /*
+     * Stop the thermal watchdog and return any kernel/manual fans back to SMC
+     * autonomous system mode BEFORE unpublishing or unmapping hardware.
+     */
+    AppleSmcGpioStopThermalWatchdog(context);
+
+    /*
      * Unpublish first, under the lock: an in-flight preprocess diag call
      * holds the lock until it completes, so after this acquire none can be
      * running and none can start -- the context may then be torn down.
      */
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioFansReleaseAllLocked(context);
     AppleSmcGpioDiagContext = NULL;
     context->ConnectedMask = 0;
     AppleSmcHwRelease(&context->Hw);
@@ -542,6 +573,9 @@ AppleSmcGpioStartController(
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioPublishTelemetry(context, TRUE);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
+
+    if (NT_SUCCESS(status))
+        AppleSmcGpioStartThermalWatchdog(context);
     return STATUS_SUCCESS;
 }
 
@@ -557,8 +591,11 @@ AppleSmcGpioStopController(
     UNREFERENCED_PARAMETER(SaveContext);
     UNREFERENCED_PARAMETER(TargetState);
 
-    /* Detach only; the SMC keeps running (system PMU). */
+    AppleSmcGpioStopThermalWatchdog(context);
+
+    /* Return fans to SMC auto and detach; the SMC keeps running (system PMU). */
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioFansReleaseAllLocked(context);
     AppleSmcHwStop(&context->Hw);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
@@ -944,6 +981,581 @@ AppleSmcGpioFanKey(
     return STATUS_SUCCESS;
 }
 
+/* Pure-integer IEEE-754 binary32 decoders/encoders (/kernel build has no FP). */
+static BOOLEAN
+AppleSmcGpioFloatToScaledInt(
+    UINT32 Bits,
+    UINT32 Scale,
+    LONG *OutScaled
+    )
+{
+    UINT32 exp = (Bits >> 23) & 0xFFu;
+    UINT32 frac = Bits & 0x7FFFFFu;
+    BOOLEAN neg = (Bits & 0x80000000u) != 0u;
+    INT32 shift;
+    ULONGLONG num;
+
+    if (exp == 0xFFu)
+        return FALSE; /* NaN / Inf */
+    if (exp == 0u) {
+        *OutScaled = 0;
+        return TRUE;
+    }
+    shift = (INT32)exp - 127 - 23;
+    num = (ULONGLONG)(0x800000u | frac) * (ULONGLONG)Scale;
+    if (shift >= 0) {
+        if (shift > 30)
+            return FALSE;
+        num <<= (UINT32)shift;
+    } else {
+        UINT32 rshift = (UINT32)(-shift);
+        if (rshift >= 63u)
+            num = 0u;
+        else
+            num = (num + (1ULL << (rshift - 1u))) >> rshift;
+    }
+    if (num > 0x7FFFFFFFULL)
+        return FALSE;
+    *OutScaled = neg ? -(LONG)num : (LONG)num;
+    return TRUE;
+}
+
+static UINT32
+AppleSmcGpioUintToFloatBits(
+    UINT32 Value
+    )
+{
+    UINT32 msb = 0u;
+    UINT32 tmp;
+    UINT32 exp;
+    UINT32 mant;
+
+    if (Value == 0u)
+        return 0u;
+    tmp = Value;
+    while (tmp > 1u) {
+        tmp >>= 1;
+        msb++;
+    }
+    exp = msb + 127u;
+    if (msb <= 23u) {
+        mant = (Value << (23u - msb)) & 0x7FFFFFu;
+    } else {
+        UINT32 shift = msb - 23u;
+        mant = ((Value + (1u << (shift - 1u))) >> shift);
+        if (mant >= 0x1000000u) {
+            mant >>= 1;
+            exp++;
+        }
+        mant &= 0x7FFFFFu;
+    }
+    return (exp << 23) | mant;
+}
+
+static BOOLEAN
+AppleSmcGpioProbeFtstLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    struct ntasi_smc_key_info info;
+
+    if (Context->FtstProbed)
+        return Context->FtstSupported;
+    Context->FtstProbed = TRUE;
+    Context->FtstSupported = FALSE;
+    if (NT_SUCCESS(AppleSmcHwGetKeyInfo(&Context->Hw, ntasi_smc_key_encode("Ftst"), &info)) &&
+        info.size == 1u) {
+        Context->FtstSupported = TRUE;
+    }
+    return Context->FtstSupported;
+}
+
+static VOID
+AppleSmcGpioMaybeRelockFtstLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    UCHAR zero = 0u;
+
+    if (!Context->FtstUnlocked)
+        return;
+    if ((Context->FanUserManualMask | Context->FanKernelManualMask) != 0u)
+        return;
+    if (AppleSmcGpioProbeFtstLocked(Context))
+        (VOID)AppleSmcHwWriteSmall(&Context->Hw, ntasi_smc_key_encode("Ftst"), &zero, 1u);
+    Context->FtstUnlocked = FALSE;
+}
+
+/*
+ * Transition fan FanIndex into MANUAL mode (1). On modern Apple Silicon SMC
+ * firmware (e.g., M3 Max J516c), fans boot in SYSTEM mode (3) and refuse
+ * F<n>Md = 1 until Ftst = 1 is written and firmware leaves mode 3 (matching
+ * Linux macsmc-hwmon.c:475-549). Releases AppleSmcGpioHwLock across 50 ms
+ * waits so battery and GPIO I/O never stall.
+ */
+static NTSTATUS
+AppleSmcGpioFanEnterManualLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG FanIndex,
+    uint32_t MdKey
+    )
+{
+    UCHAR mode = 0u;
+    UCHAR one = 1u;
+    NTSTATUS status;
+
+    status = AppleSmcHwRead(&Context->Hw, MdKey, 1u, &mode);
+    if (NT_SUCCESS(status) && mode == APPLE_SMC_FAN_MODE_MANUAL)
+        return STATUS_SUCCESS;
+
+    if (NT_SUCCESS(status) && mode == APPLE_SMC_FAN_MODE_SYSTEM) {
+        ULONG attempt;
+        LARGE_INTEGER delay;
+
+        if (!AppleSmcGpioProbeFtstLocked(Context))
+            return STATUS_NOT_SUPPORTED;
+        if (!Context->FtstUnlocked) {
+            status = AppleSmcHwWriteSmall(&Context->Hw, ntasi_smc_key_encode("Ftst"), &one, 1u);
+            if (!NT_SUCCESS(status)) {
+                UCHAR zero = 0u;
+                (VOID)AppleSmcHwWriteSmall(&Context->Hw, ntasi_smc_key_encode("Ftst"), &zero, 1u);
+                return status;
+            }
+            Context->FtstUnlocked = TRUE;
+        }
+        /* Linux macsmc-hwmon.c:110: firmware gets up to 10 s (100 x 100 ms)
+         * to exit SYSTEM mode (3) and become ready to accept MANUAL (1). */
+        delay.QuadPart = -1000000LL; /* 100 ms */
+        for (attempt = 0u; attempt < 100u; attempt++) {
+            status = AppleSmcHwRead(&Context->Hw, MdKey, 1u, &mode);
+            if (!NT_SUCCESS(status))
+                break;
+            if (mode != APPLE_SMC_FAN_MODE_SYSTEM) {
+                mode = APPLE_SMC_FAN_MODE_MANUAL;
+                status = AppleSmcHwWriteSmall(&Context->Hw, MdKey, &mode, 1u);
+                if (NT_SUCCESS(status))
+                    return STATUS_SUCCESS;
+            }
+            WdfWaitLockRelease(AppleSmcGpioHwLock);
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+            if (AppleSmcGpioDiagContext != Context || !Context->Hw.SessionUp) {
+                status = STATUS_DEVICE_NOT_READY;
+                break;
+            }
+        }
+        AppleSmcGpioMaybeRelockFtstLocked(Context);
+        return NT_SUCCESS(status) ? STATUS_IO_TIMEOUT : status;
+    }
+
+    mode = APPLE_SMC_FAN_MODE_MANUAL;
+    status = AppleSmcHwWriteSmall(&Context->Hw, MdKey, &mode, 1u);
+    if (!NT_SUCCESS(status))
+        AppleSmcGpioMaybeRelockFtstLocked(Context);
+    UNREFERENCED_PARAMETER(FanIndex);
+    return status;
+}
+
+static NTSTATUS
+AppleSmcGpioFanSetAutoLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG FanIndex,
+    BOOLEAN FromUser
+    )
+{
+    uint32_t mdKey;
+    UCHAR mode = APPLE_SMC_FAN_MODE_AUTO;
+    NTSTATUS status;
+
+    status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
+    if (FanIndex < 32u) {
+        if (FromUser)
+            Context->FanUserManualMask &= ~(1u << FanIndex);
+        Context->FanKernelManualMask &= ~(1u << FanIndex);
+    }
+    if (FanIndex < 4u)
+        Context->FanLastTargetRpm[FanIndex] = 0u;
+    AppleSmcGpioMaybeRelockFtstLocked(Context);
+    return status;
+}
+
+static NTSTATUS
+AppleSmcGpioFanSetTargetBitsLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG FanIndex,
+    UINT32 TargetRpmBits,
+    BOOLEAN FromUser,
+    UINT32 *AppliedBitsOut
+    )
+{
+    uint32_t mdKey, tgKey, mnKey, mxKey;
+    UCHAR bytes[4];
+    UINT32 mnBits, mxBits, clamped;
+    LONG appliedRpm = 0;
+    NTSTATUS status;
+
+    if ((TargetRpmBits & 0x80000000u) != 0u)
+        return STATUS_INVALID_PARAMETER;
+
+    status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleSmcGpioFanKey(Context, FanIndex, "Tg", 4u, &tgKey);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleSmcGpioFanKey(Context, FanIndex, "Mn", 4u, &mnKey);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleSmcGpioFanKey(Context, FanIndex, "Mx", 4u, &mxKey);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleSmcHwRead(&Context->Hw, mnKey, 4u, bytes);
+    if (!NT_SUCCESS(status))
+        return status;
+    mnBits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
+             ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
+    status = AppleSmcHwRead(&Context->Hw, mxKey, 4u, bytes);
+    if (!NT_SUCCESS(status))
+        return status;
+    mxBits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
+             ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
+
+    clamped = TargetRpmBits;
+    if (clamped < mnBits)
+        clamped = mnBits;
+    if (clamped > mxBits)
+        clamped = mxBits;
+
+    status = AppleSmcGpioFanEnterManualLocked(Context, FanIndex, mdKey);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    bytes[0] = (UCHAR)(clamped & 0xFFu);
+    bytes[1] = (UCHAR)((clamped >> 8) & 0xFFu);
+    bytes[2] = (UCHAR)((clamped >> 16) & 0xFFu);
+    bytes[3] = (UCHAR)((clamped >> 24) & 0xFFu);
+    status = AppleSmcHwWriteSmall(&Context->Hw, tgKey, bytes, 4u);
+    if (!NT_SUCCESS(status)) {
+        (VOID)AppleSmcGpioFanSetAutoLocked(Context, FanIndex, FromUser);
+        return status;
+    }
+
+    if (FanIndex < 32u) {
+        if (FromUser) {
+            Context->FanUserManualMask |= (1u << FanIndex);
+            Context->FanKernelManualMask &= ~(1u << FanIndex);
+        } else {
+            Context->FanKernelManualMask |= (1u << FanIndex);
+        }
+    }
+    if (FanIndex < 4u && AppleSmcGpioFloatToScaledInt(clamped, 1u, &appliedRpm) && appliedRpm >= 0)
+        Context->FanLastTargetRpm[FanIndex] = (UINT32)appliedRpm;
+    if (AppliedBitsOut != NULL)
+        *AppliedBitsOut = clamped;
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AppleSmcGpioFansReleaseAllLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    ULONG i;
+
+    if (Context == NULL || !Context->Hw.SessionUp)
+        return;
+    for (i = 0u; i < Context->FanCount && i < 4u; i++) {
+        if (((Context->FanUserManualMask | Context->FanKernelManualMask) & (1u << i)) != 0u)
+            (VOID)AppleSmcGpioFanSetAutoLocked(Context, i, TRUE);
+    }
+    Context->FanUserManualMask = 0u;
+    Context->FanKernelManualMask = 0u;
+    Context->ThermalCurveActive = FALSE;
+    AppleSmcGpioMaybeRelockFtstLocked(Context);
+}
+
+static VOID
+AppleSmcGpioPublishThermalRegistryLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    BOOLEAN Force
+    )
+{
+    ULONGLONG now = KeQueryInterruptTime();
+    WDFKEY key;
+    NTSTATUS status;
+    ULONG val;
+
+    if (Context->Device == NULL)
+        return;
+    if (!Force && Context->LastThermalRegWrite100ns != 0u &&
+        now >= Context->LastThermalRegWrite100ns &&
+        now - Context->LastThermalRegWrite100ns < 50000000ULL)
+        return;
+
+    status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
+                                      KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return;
+
+    Context->LastThermalRegWrite100ns = now;
+#define WRITE_REG_DWORD(_name, _val) do { \
+        UNICODE_STRING _un; \
+        RtlInitUnicodeString(&_un, (_name)); \
+        val = (ULONG)(_val); \
+        (VOID)WdfRegistryAssignULong(key, &_un, val); \
+    } while (0)
+
+    WRITE_REG_DWORD(L"ThermalHotspotDeciC", Context->ThermalHotspotDeciC);
+    WRITE_REG_DWORD(L"ThermalPressure", Context->ThermalPressure);
+    WRITE_REG_DWORD(L"FanCount", Context->FanCount);
+    WRITE_REG_DWORD(L"Fan0Rpm", Context->FanLastActualRpm[0]);
+    WRITE_REG_DWORD(L"Fan1Rpm", Context->FanLastActualRpm[1]);
+    WRITE_REG_DWORD(L"Fan0TargetRpm", Context->FanLastTargetRpm[0]);
+    WRITE_REG_DWORD(L"Fan1TargetRpm", Context->FanLastTargetRpm[1]);
+    WRITE_REG_DWORD(L"FanCurveActive", Context->ThermalCurveActive ? 1u : 0u);
+    WRITE_REG_DWORD(L"FanFtstUnlocked", Context->FtstUnlocked ? 1u : 0u);
+    WRITE_REG_DWORD(L"OverheatThresholdDeciC", APPLE_SMC_THERMAL_SHUTDOWN_DECIC);
+    WRITE_REG_DWORD(L"OverheatTrips", Context->ThermalOverheatTrips);
+#undef WRITE_REG_DWORD
+    WdfRegistryClose(key);
+}
+
+static BOOLEAN
+AppleSmcGpioReadFloatKeyLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    const char *Name,
+    UINT32 Scale,
+    LONG *OutScaled
+    )
+{
+    UCHAR bytes[4];
+    UINT32 bits;
+
+    if (!NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode(Name), 4u, bytes)))
+        return FALSE;
+    bits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
+           ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
+    return AppleSmcGpioFloatToScaledInt(bits, Scale, OutScaled);
+}
+
+static VOID
+AppleSmcGpioThermalPollOnce(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    BOOLEAN *HotOut,
+    BOOLEAN *EmergencyShutdownOut
+    )
+{
+    static const char *const kSensorKeys[] = {
+        "TVD0", "Tp3P", "Tp06", "Tp0c",
+        "Tf06", "Tf16", "Tf26", "Tf36", "Tf46",
+        "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33"
+    };
+    LONG hotspot = 0;
+    BOOLEAN gotTemp = FALSE;
+    BOOLEAN stateChanged = FALSE;
+    UCHAR fanCount = 0;
+    UCHAR pressureBytes[4];
+    ULONG i;
+
+    *HotOut = FALSE;
+    *EmergencyShutdownOut = FALSE;
+
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    if (AppleSmcGpioDiagContext != Context || !Context->Hw.SessionUp) {
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        return;
+    }
+
+    if (Context->FanCount == 0u &&
+        NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("FNum"), 1u, &fanCount))) {
+        Context->FanCount = fanCount > 4u ? 4u : fanCount;
+        stateChanged = TRUE;
+    }
+
+    for (i = 0u; i < RTL_NUMBER_OF(kSensorKeys); i++) {
+        LONG dc = 0;
+        if (AppleSmcGpioReadFloatKeyLocked(Context, kSensorKeys[i], 10u, &dc) &&
+            dc >= 150 && dc <= 1450) {
+            if (!gotTemp || dc > hotspot) {
+                hotspot = dc;
+                gotTemp = TRUE;
+            }
+        }
+    }
+
+    if (NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("mTPL"), 4u, pressureBytes))) {
+        Context->ThermalPressure = (LONG)(((ULONG)pressureBytes[0] << 24) |
+                                          ((ULONG)pressureBytes[1] << 16) |
+                                          ((ULONG)pressureBytes[2] << 8) |
+                                          (ULONG)pressureBytes[3]);
+    }
+
+    for (i = 0u; i < Context->FanCount && i < 4u; i++) {
+        char acKey[5] = { 'F', (char)('0' + i), 'A', 'c', '\0' };
+        LONG rpm = 0;
+        if (AppleSmcGpioReadFloatKeyLocked(Context, acKey, 1u, &rpm) && rpm >= 0)
+            Context->FanLastActualRpm[i] = (UINT32)rpm;
+    }
+
+    if (gotTemp) {
+        ULONGLONG now = KeQueryInterruptTime();
+        Context->ThermalHotspotDeciC = hotspot;
+        if (hotspot >= 800)
+            *HotOut = TRUE;
+
+        if (hotspot >= APPLE_SMC_THERMAL_SHUTDOWN_DECIC) {
+            Context->ThermalCriticalStreak++;
+            SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
+                        "CRITICAL overheat reading %ld.%ld C (streak %u/3)\n",
+                        hotspot / 10, hotspot % 10, Context->ThermalCriticalStreak);
+            if (Context->ThermalCriticalStreak >= 3u) {
+                Context->ThermalOverheatTrips++;
+                *EmergencyShutdownOut = TRUE;
+                stateChanged = TRUE;
+            }
+        } else {
+            Context->ThermalCriticalStreak = 0u;
+        }
+
+        if (Context->FanCount > 0u) {
+            UINT32 permille = 0u;
+            BOOLEAN overrideUser = (hotspot >= APPLE_SMC_THERMAL_OVERRIDE_DECIC);
+
+            if (hotspot >= APPLE_SMC_THERMAL_FULL_DECIC) {
+                permille = 1000u;
+                Context->ThermalCoolSince100ns = 0u;
+            } else if (hotspot >= APPLE_SMC_THERMAL_START_DECIC) {
+                permille = 200u + (UINT32)(((hotspot - APPLE_SMC_THERMAL_START_DECIC) * 800) /
+                                           (APPLE_SMC_THERMAL_FULL_DECIC - APPLE_SMC_THERMAL_START_DECIC));
+                Context->ThermalCoolSince100ns = 0u;
+            } else if (Context->ThermalCurveActive && hotspot > APPLE_SMC_THERMAL_RELEASE_DECIC) {
+                permille = 200u;
+                Context->ThermalCoolSince100ns = 0u;
+            } else if (Context->ThermalCurveActive) {
+                if (Context->ThermalCoolSince100ns == 0u)
+                    Context->ThermalCoolSince100ns = now;
+                if (now - Context->ThermalCoolSince100ns < APPLE_SMC_THERMAL_HOLD_100NS)
+                    permille = 200u;
+            }
+
+            if (permille > 0u) {
+                for (i = 0u; i < Context->FanCount && i < 4u; i++) {
+                    char mnName[5] = { 'F', (char)('0' + i), 'M', 'n', '\0' };
+                    char mxName[5] = { 'F', (char)('0' + i), 'M', 'x', '\0' };
+                    LONG mnRpm = 0, mxRpm = 0;
+                    UINT32 wantRpm, prevRpm, diff;
+
+                    if (!overrideUser && (Context->FanUserManualMask & (1u << i)) != 0u)
+                        continue;
+                    if (!AppleSmcGpioReadFloatKeyLocked(Context, mnName, 1u, &mnRpm) ||
+                        !AppleSmcGpioReadFloatKeyLocked(Context, mxName, 1u, &mxRpm) ||
+                        mnRpm <= 0 || mxRpm < mnRpm)
+                        continue;
+                    wantRpm = (UINT32)mnRpm +
+                              (UINT32)(((ULONGLONG)(mxRpm - mnRpm) * permille) / 1000ULL);
+                    prevRpm = Context->FanLastTargetRpm[i];
+                    diff = wantRpm > prevRpm ? (wantRpm - prevRpm) : (prevRpm - wantRpm);
+                    if ((Context->FanKernelManualMask & (1u << i)) == 0u ||
+                        diff >= APPLE_SMC_FAN_DEADBAND_RPM || permille == 1000u) {
+                        UINT32 targetBits = AppleSmcGpioUintToFloatBits(wantRpm);
+                        if (NT_SUCCESS(AppleSmcGpioFanSetTargetBitsLocked(
+                                Context, i, targetBits, FALSE, NULL))) {
+                            Context->ThermalCurveActive = TRUE;
+                            stateChanged = TRUE;
+                        }
+                    }
+                }
+            } else if (Context->ThermalCurveActive) {
+                for (i = 0u; i < Context->FanCount && i < 4u; i++) {
+                    if ((Context->FanKernelManualMask & (1u << i)) != 0u &&
+                        (Context->FanUserManualMask & (1u << i)) == 0u) {
+                        (VOID)AppleSmcGpioFanSetAutoLocked(Context, i, FALSE);
+                    }
+                }
+                Context->ThermalCurveActive = FALSE;
+                Context->ThermalCoolSince100ns = 0u;
+                stateChanged = TRUE;
+            }
+        }
+    }
+
+    AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
+}
+
+static VOID
+AppleSmcGpioThermalThreadRoutine(
+    PVOID StartContext
+    )
+{
+    PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)StartContext;
+
+    for (;;) {
+        BOOLEAN hot = FALSE;
+        BOOLEAN emergencyShutdown = FALSE;
+        LARGE_INTEGER timeout;
+        NTSTATUS waitStatus;
+
+        AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown);
+        if (emergencyShutdown) {
+            SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
+                        "CRITICAL OVERHEAT (>= 110 C x3): initiating immediate power-off\n");
+            (VOID)NtShutdownSystem(AppleSmcShutdownPowerOff);
+        }
+        timeout.QuadPart = hot ? -10000000LL : -20000000LL; /* 1 s when >= 80 C, else 2 s */
+        waitStatus = KeWaitForSingleObject(&context->ThermalStopEvent, Executive, KernelMode,
+                                           FALSE, &timeout);
+        if (waitStatus == STATUS_SUCCESS)
+            break;
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID
+AppleSmcGpioStartThermalWatchdog(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    HANDLE threadHandle = NULL;
+    NTSTATUS status;
+
+    if (Context == NULL || Context->ThermalThreadStarted)
+        return;
+    KeInitializeEvent(&Context->ThermalStopEvent, NotificationEvent, FALSE);
+    status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                  AppleSmcGpioThermalThreadRoutine, Context);
+    if (!NT_SUCCESS(status)) {
+        SMCGPIO_LOG(DPFLTR_ERROR_LEVEL, "thermal watchdog thread create failed (%08lX)\n",
+                    (ULONG)status);
+        return;
+    }
+    status = ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, *PsThreadType,
+                                       KernelMode, (PVOID *)&Context->ThermalThread, NULL);
+    ZwClose(threadHandle);
+    if (NT_SUCCESS(status))
+        Context->ThermalThreadStarted = TRUE;
+}
+
+static VOID
+AppleSmcGpioStopThermalWatchdog(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    if (Context == NULL || !Context->ThermalThreadStarted)
+        return;
+    (VOID)KeSetEvent(&Context->ThermalStopEvent, IO_NO_INCREMENT, FALSE);
+    if (Context->ThermalThread != NULL) {
+        (VOID)KeWaitForSingleObject(Context->ThermalThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Context->ThermalThread);
+        Context->ThermalThread = NULL;
+    }
+    Context->ThermalThreadStarted = FALSE;
+}
+
 /*
  * The one diagnostic engine, shared verbatim by both delivery paths: the
  * DEVICE_CONTROL preprocess (interface handles -- AppleSmcBattery's only
@@ -1066,16 +1678,9 @@ AppleSmcGpioDiagIo(
 
     case APPLE_SMCGPIO_DIAG_SET_FAN_TARGET:
     case APPLE_SMCGPIO_DIAG_SET_FAN_AUTO: {
-        uint32_t mdKey;
-        uint32_t tgKey;
-        uint32_t mnKey;
-        uint32_t mxKey;
         UCHAR fanCount = 0;
-        UCHAR mode;
         UCHAR bytes[4];
-        UINT32 mnBits;
-        UINT32 mxBits;
-        UINT32 clamped;
+        UINT32 clamped = 0u;
 
         /* Fan functions are version-3 shapes; a v2-sized request cannot
          * carry FanIndex/TargetRpmBits. */
@@ -1091,69 +1696,27 @@ AppleSmcGpioDiagIo(
                                 1u, &fanCount);
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, FALSE);
+        Context->FanCount = fanCount > 4u ? 4u : fanCount;
         if (in.FanIndex >= fanCount)
             return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
                                           FALSE);
 
-        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Md", 1u, &mdKey);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-
         if (in.Function == APPLE_SMCGPIO_DIAG_SET_FAN_AUTO) {
-            mode = 0u;
-            status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
+            status = AppleSmcGpioFanSetAutoLocked(Context, in.FanIndex, TRUE);
             if (!NT_SUCCESS(status))
                 return AppleSmcGpioDiagResult(Context, status, FALSE);
             break;
         }
 
-        /* Negative RPM is meaningless; refusing it also makes the positive
-         * IEEE-754 bit patterns below totally ordered as plain integers,
-         * which is what lets a /kernel build clamp without float math. */
-        if ((in.TargetRpmBits & 0x80000000u) != 0u)
-            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
-                                          FALSE);
-
-        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Tg", 4u, &tgKey);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Mn", 4u, &mnKey);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Mx", 4u, &mxKey);
+        status = AppleSmcGpioFanSetTargetBitsLocked(
+            Context, in.FanIndex, in.TargetRpmBits, TRUE, &clamped);
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, FALSE);
 
-        /* Clamp into the firmware's own envelope, read live per call. */
-        status = AppleSmcHwRead(&Context->Hw, mnKey, 4u, bytes);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-        mnBits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
-                 ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
-        status = AppleSmcHwRead(&Context->Hw, mxKey, 4u, bytes);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-        mxBits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
-                 ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
-
-        clamped = in.TargetRpmBits;
-        if (clamped < mnBits)
-            clamped = mnBits;
-        if (clamped > mxBits)
-            clamped = mxBits;
-
-        mode = 1u;
-        status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
         bytes[0] = (UCHAR)(clamped & 0xFFu);
         bytes[1] = (UCHAR)((clamped >> 8) & 0xFFu);
         bytes[2] = (UCHAR)((clamped >> 16) & 0xFFu);
         bytes[3] = (UCHAR)((clamped >> 24) & 0xFFu);
-        status = AppleSmcHwWriteSmall(&Context->Hw, tgKey, bytes, 4u);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-
         /* Echo the applied (possibly clamped) target back to the caller. */
         out.Size = 4u;
         RtlCopyMemory(out.Data, bytes, 4u);

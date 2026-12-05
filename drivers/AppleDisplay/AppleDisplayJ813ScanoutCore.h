@@ -39,6 +39,9 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     uint32_t format, uint64_t *token, uint64_t *dva);
 int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
     uint32_t nits, uint32_t *swap_id);
+int asi_j813_external_set_surface_color(struct asi_j813_external *b,
+    uint64_t token, uint8_t colorspace, uint8_t xfer_func,
+    uint32_t edr_headroom_x1000);
 int asi_j813_external_retired(struct asi_j813_external *b, uint64_t token,
     uint32_t *retired);
 int asi_j813_external_unmap(struct asi_j813_external *b, uint64_t token);

@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "AppleDcpIomfbCore.h"
+
 /*
  * H17G (J813 internal panel) IOMFB client: the start-up and client-open
  * sequence and the answers to the DCP's callbacks, as Linux runs them for
@@ -141,7 +143,18 @@ struct asi_dcp_h17g_client {
     struct asi_dcp_h17g_client_ops ops;
     void *opaque;
     struct asi_dcp_h17g_window regs[ASI_DCP_H17G_REGISTER_WINDOWS];
+    uint32_t reg_count; /* ASI_DCP_H17G_REGISTER_WINDOWS on H17G, 5 on J516c v27.2 */
+    uint64_t bw_scratch;
+    uint64_t bw_doorbell;
     uint64_t clock_hz;
+    uint64_t clocks_hz[2];
+    uint32_t clock_count;
+    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2 (27.2) */
+    uint8_t dfb_compression_valid;
+    uint8_t dfb_format_valid;
+    uint32_t dfb_compression;
+    uint32_t dfb_format;
+    uint64_t dfb_region_size;
     struct asi_dcp_h17g_memdesc memdesc[ASI_DCP_H17G_MAX_MEMDESC];
     uint8_t *prop;
     uint32_t prop_length;
@@ -184,6 +197,19 @@ struct asi_dcp_h17g_client {
     uint32_t prop_rejects;
     uint32_t memdesc_active;
     uint32_t piodma_rejects;
+
+    /* Firmware 27.2 multi-mode ProMotion timing catalog & active mode state
+     * (strictly unused on single-mode H17G panels such as J813). */
+    uint32_t timing_match_width;
+    uint32_t timing_match_height;
+    struct asi_dcp_iomfb_timing_catalog timings;
+    uint8_t timings_parsed;
+    uint32_t active_refresh_hz;
+    uint32_t active_timing_fps_16_16;
+    uint32_t active_timing_mode_id;
+    uint32_t active_color_mode_id;
+    int32_t mode_switch_status;
+    uint32_t mode_switch_ret;
 };
 
 /* regs[] are by D411/D452 index: disp-0..disp-4, then the bandwidth scratch
@@ -194,6 +220,20 @@ int asi_dcp_h17g_client_init(
     void *opaque,
     const struct asi_dcp_h17g_window regs[ASI_DCP_H17G_REGISTER_WINDOWS],
     uint64_t clock_hz);
+
+/* Firmware 27.2 (e.g. T6031 J516c) initialization: uses dcp_methods_27_2
+ * tags, v27 callback numbering (D120/D586/D594/D451 0x14/D452-453 lifecycle),
+ * indexed provider clocks, explicit D411 reg_count and D003 bw_scratch. */
+int asi_dcp_h17g_client_init_v27_2(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size);
+
+/* Callback numbers (0..999) handled on firmware 27.2. */
+bool asi_dcp_v27_callback_handled(unsigned int number);
 
 /* One DCP->AP callback. `tag` is display order ("D121"). `output` is the
  * zero-filled reply area (NULL when output_len is 0). Returns OK (answered)
@@ -206,5 +246,11 @@ int asi_dcp_h17g_client_callback(struct asi_dcp_h17g_client *client,
 /* After dcpep InitComplete: A401 (the DCP runs D121 and its storm inside it),
  * A427, the 21-step client open, A412. OK only if every call succeeded. */
 int asi_dcp_h17g_client_start(struct asi_dcp_h17g_client *client);
+
+/* Firmware 27.2 multi-mode refresh switch (A500 adaptive-sync parameter + A463
+ * set_digital_out_mode). Strictly refused on single-mode panels or non-v27.2
+ * clients so H17G J813 boot-mode inheritance is never disturbed. */
+int asi_dcp_v27_set_refresh_mode(struct asi_dcp_h17g_client *client,
+                                 uint32_t target_hz, uint32_t min_vrr_16_16);
 
 #endif

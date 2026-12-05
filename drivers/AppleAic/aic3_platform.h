@@ -35,4 +35,37 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t8142_fixture(void);
 
 const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8142_aliases(size_t *count);
 
+/*
+ * T6031 / J516c (MacBook Pro 16" M3 Max, 16 cores). Provenance from live Aura
+ * boot ("AIC3 with 1/2 dies, 2528/4096 IRQs, reg_size:40004, config:10000,
+ * extintrcfg_stride:04a00, intmaskset_stride:04a00, intmaskclear_stride:04a00")
+ * and live 27.2 J516c ADT (adt-collection live/27.2/t6031-j516c.txt).
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6031_fixture(void);
+
+#define NTASI_AIC3_T6031_ALIAS_COUNT 7u
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6031_aliases(size_t *count);
+
+/*
+ * T6031 / J516c /arm-io/apcie0 MSI bank from live 27.2 ADT:
+ *   msi-vector-offset = 1854, #msi-vectors = 32 -> AIC3 lines [1854, 1886)
+ *   msi-address = 0xfffff000, msi-data base = 0
+ *   AIC3 total lines nr_irq = 2528.
+ */
+#define NTASI_AIC3_T6031_MSI_FIRST   UINT32_C(1854)
+#define NTASI_AIC3_T6031_MSI_LAST    UINT32_C(1886)
+#define NTASI_AIC3_T6031_MSI_COUNT                                       \
+    (NTASI_AIC3_T6031_MSI_LAST - NTASI_AIC3_T6031_MSI_FIRST)
+#define NTASI_AIC3_T6031_MSI_ADDRESS UINT64_C(0xfffff000)
+#define NTASI_AIC3_T6031_MSI_DATA    UINT32_C(0)
+#define NTASI_AIC3_T6031_NR_IRQ      UINT32_C(2528)
+
+static inline int ntasi_aic3_is_t6031_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x6031) &&
+           nr_irq == NTASI_AIC3_T6031_NR_IRQ;
+}
+
 #endif

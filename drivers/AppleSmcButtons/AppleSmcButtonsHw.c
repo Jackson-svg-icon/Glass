@@ -286,17 +286,61 @@ AppleSmcButtonsDeleteVhf(
 /* --------------------------------------------------------- poll thread --- */
 
 static VOID
+AppleSmcButtonsPublishTelemetry(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    WDFKEY key;
+    UNICODE_STRING name;
+    NTSTATUS status;
+
+    if (!Context->TelemetryDirty)
+        return;
+
+    status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
+                                      &key);
+    if (!NT_SUCCESS(status))
+        return;
+
+    RtlInitUnicodeString(&name, L"SmcConnected");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->Link.Open ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"PowerPressCount");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->PressCount);
+    RtlInitUnicodeString(&name, L"LidKnown");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidStateKnown ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"LidClosed");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidClosed ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"LidOpen");
+    (VOID)WdfRegistryAssignULong(
+        key, &name, (Context->LidStateKnown && !Context->LidClosed) ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"LidTransitions");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidTransitions);
+    RtlInitUnicodeString(&name, L"LidPollCount");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidPollCount);
+    RtlInitUnicodeString(&name, L"LastNotification");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LastNotificationSeen);
+    RtlInitUnicodeString(&name, L"NotificationCount");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->NotificationCountSeen);
+
+    WdfRegistryClose(key);
+    Context->TelemetryDirty = FALSE;
+}
+
+static VOID
 AppleSmcButtonsPollOnce(
     PAPPLE_SMC_BUTTONS_CONTEXT Context
     )
 {
     NTSTATUS status;
     BOOLEAN down = FALSE;
+    UINT32 prevPresses = Context->PressCount;
 
     if (!Context->Link.Open) {
         status = AppleSmcButtonsLinkOpen(&Context->Link);
         if (!NT_SUCCESS(status))
             return; /* transport not up yet; retry next tick */
+        Context->TelemetryDirty = TRUE;
     }
 
     /*
@@ -309,14 +353,50 @@ AppleSmcButtonsPollOnce(
     if (!NT_SUCCESS(status)) {
         /* Interface likely vanished (owner stopped): drop it and re-find. */
         AppleSmcButtonsLinkClose(&Context->Link);
+        Context->TelemetryDirty = TRUE;
+        AppleSmcButtonsPublishTelemetry(Context);
         return;
     }
 
     (VOID)AppleSmcButtonsLinkQueryStatus(&Context->Link);
+    if (Context->NotificationCountSeen != Context->Link.NotificationCount)
+        Context->TelemetryDirty = TRUE;
     Context->NotificationCountSeen = Context->Link.NotificationCount;
     Context->LastNotificationSeen = Context->Link.LastNotification;
 
     AppleSmcButtonsProcessButton(Context, down);
+    if (Context->PressCount != prevPresses)
+        Context->TelemetryDirty = TRUE;
+
+    /* Poll MSLD (lid switch) immediately on first tick and every ~480 ms. */
+    if (!Context->LidStateKnown || (Context->LidPollTick % 8u) == 0u) {
+        BOOLEAN closed = FALSE;
+        if (NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed))) {
+            Context->LidPollCount++;
+            if (!Context->LidStateKnown) {
+                Context->LidStateKnown = TRUE;
+                Context->LidClosed = closed;
+                Context->TelemetryDirty = TRUE;
+                BTN_LOG(DPFLTR_INFO_LEVEL, "initial lid state: %s\n",
+                        closed ? "closed" : "open");
+            } else if (closed != Context->LidClosed) {
+                Context->LidClosed = closed;
+                Context->LidTransitions++;
+                Context->TelemetryDirty = TRUE;
+                BTN_LOG(DPFLTR_INFO_LEVEL, "lid transition: %s (count=%u)\n",
+                        closed ? "closed" : "open",
+                        (unsigned)Context->LidTransitions);
+                if (closed && Context->LockOnLidClose) {
+                    AppleSmcButtonsBeginTap(Context,
+                                            (UCHAR)NTASI_SMCBTN_HID_MOD_LGUI,
+                                            (UCHAR)NTASI_SMCBTN_HID_KEY_L);
+                }
+            }
+        }
+    }
+    Context->LidPollTick++;
+
+    AppleSmcButtonsPublishTelemetry(Context);
 }
 
 static KSTART_ROUTINE AppleSmcButtonsPollRoutine;

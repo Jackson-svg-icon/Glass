@@ -56,6 +56,29 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
      */
     struct apple_smc_gpio_start_telemetry_v1 StartTelemetry;
     struct apple_smc_gpio_start_telemetry_v1 PublishedTelemetry;
+
+    /*
+     * 0.7.0.0: Ftst system-mode fan unlock tracking and autonomous kernel
+     * thermal/fan watchdog with overheat shutdown protection.
+     */
+    BOOLEAN FtstProbed;
+    BOOLEAN FtstSupported;
+    BOOLEAN FtstUnlocked;
+    UINT32 FanUserManualMask;
+    UINT32 FanKernelManualMask;
+    UINT32 FanCount;
+    UINT32 FanLastTargetRpm[4];
+    UINT32 FanLastActualRpm[4];
+    LONG ThermalHotspotDeciC;
+    LONG ThermalPressure;
+    UINT32 ThermalCriticalStreak;
+    UINT32 ThermalOverheatTrips;
+    ULONGLONG ThermalCoolSince100ns;
+    BOOLEAN ThermalCurveActive;
+    BOOLEAN ThermalThreadStarted;
+    KEVENT ThermalStopEvent;
+    PKTHREAD ThermalThread;
+    ULONGLONG LastThermalRegWrite100ns;
 } APPLE_SMCGPIO_CONTEXT, *PAPPLE_SMCGPIO_CONTEXT;
 
 DRIVER_INITIALIZE DriverEntry;

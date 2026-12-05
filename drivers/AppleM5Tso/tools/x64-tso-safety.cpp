@@ -30,7 +30,20 @@ static void pin_cpu(int cpu) {
 
 static inline void cpu_pause(void) { __asm__ __volatile__("pause" ::: "memory"); }
 
-static const int PCORES[4] = {0, 7, 8, 9};
+static int PCORES[4] = {0, 7, 8, 9};
+
+static void select_pcores(DWORD_PTR mask) {
+    int avail[64], n = 0;
+    for (int c = 0; c < 64; c++) {
+        if ((mask >> c) & 1ULL) avail[n++] = c;
+    }
+    if (n >= 4) {
+        /* Top 4 CPUs are P-cores on both M3 Max (4E+12P: 12..15) and M5 (6E+4P: 6..9). */
+        for (int i = 0; i < 4; i++) PCORES[i] = avail[n - 4 + i];
+    } else if (n > 0) {
+        for (int i = 0; i < 4; i++) PCORES[i] = avail[i % n];
+    }
+}
 
 /* 1. LOCK ADD */
 struct LockAddCtx { alignas(128) volatile uint64_t val; uint64_t iters; };
@@ -152,7 +165,7 @@ struct SbCtx {
 };
 static DWORD WINAPI sb_A(LPVOID p) {
     SbCtx *c = (SbCtx *)p;
-    pin_cpu(7);
+    pin_cpu(PCORES[1]);
     uint32_t last = 0;
     while (!c->stop) {
         uint32_t g = c->go.load(std::memory_order_acquire);
@@ -170,7 +183,7 @@ static DWORD WINAPI sb_A(LPVOID p) {
 }
 static DWORD WINAPI sb_B(LPVOID p) {
     SbCtx *c = (SbCtx *)p;
-    pin_cpu(8);
+    pin_cpu(PCORES[2]);
     uint32_t last = 0;
     while (!c->stop) {
         uint32_t g = c->go.load(std::memory_order_acquire);
@@ -219,7 +232,7 @@ static const uint64_t PAT_A = 0x1111111122222222ULL;
 static const uint64_t PAT_B = 0x3333333344444444ULL;
 static DWORD WINAPI tear_writer(LPVOID p) {
     TearCtx *c = (TearCtx *)p;
-    pin_cpu(7);
+    pin_cpu(PCORES[1]);
     uint64_t i = 0;
     while (!c->stop) {
         c->word = (i++ & 1) ? PAT_A : PAT_B;
@@ -228,7 +241,7 @@ static DWORD WINAPI tear_writer(LPVOID p) {
 }
 static DWORD WINAPI tear_reader(LPVOID p) {
     TearCtx *c = (TearCtx *)p;
-    pin_cpu(8);
+    pin_cpu(PCORES[2]);
     uint64_t torn = 0;
     for (uint64_t i = 0; i < 10000000ULL; i++) {
         uint64_t v = c->word;
@@ -242,9 +255,18 @@ static DWORD WINAPI tear_reader(LPVOID p) {
 int main(void) {
     DWORD_PTR pm = 0, sm = 0;
     GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm);
-    printf("=== x64 TSO & LOCK ATOMICITY SAFETY SUITE (aff=0x%llx/0x%llx) ===\n",
-           (unsigned long long)pm, (unsigned long long)sm);
-    SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << 1);
+    select_pcores(pm ? pm : sm);
+    printf("=== x64 TSO & LOCK ATOMICITY SAFETY SUITE (aff=0x%llx/0x%llx pcores=%d,%d,%d,%d) ===\n",
+           (unsigned long long)pm, (unsigned long long)sm,
+           PCORES[0], PCORES[1], PCORES[2], PCORES[3]);
+    int coord = 0;
+    for (int c = 0; c < 64; c++) {
+        if (((pm >> c) & 1ULL) && c != PCORES[0] && c != PCORES[1] && c != PCORES[2] && c != PCORES[3]) {
+            coord = c;
+            break;
+        }
+    }
+    SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << coord);
     int fails = 0;
 
     /* 1. LOCK ADD */

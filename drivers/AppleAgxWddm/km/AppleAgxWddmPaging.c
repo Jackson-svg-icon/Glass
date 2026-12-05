@@ -20,6 +20,27 @@
 #include "agxw_g17_boot.h"
 #include "agxw_g17_compute.h"
 
+/* Guard both the primary and optional secondary KMD driver ranges (J516c G15C
+ * CLIENT_APERTURE [0x70_0000_0000, 0x71_0000_0000)); a 32 MiB leaf table can
+ * overlap at most one of the two ranges. */
+static int AgxwLeafUpdateProfileDriverSpan(
+    const struct agxw_hardware_profile *Profile, uint64_t FirstPteVa,
+    uint32_t StartIndex, uint32_t LogicalPageSize, uint32_t DestinationIndex,
+    uint32_t OutputCount, uint32_t *SkipFirst, uint32_t *SkipCount)
+{
+    int rc = agxw_leaf_update_driver_span(
+        FirstPteVa, StartIndex, LogicalPageSize, DestinationIndex, OutputCount,
+        Profile->private_start, Profile->private_end, SkipFirst, SkipCount);
+    if (rc == 0 && *SkipCount == 0u &&
+        Profile->private2_end > Profile->private2_start) {
+        rc = agxw_leaf_update_driver_span(
+            FirstPteVa, StartIndex, LogicalPageSize, DestinationIndex,
+            OutputCount, Profile->private2_start, Profile->private2_end,
+            SkipFirst, SkipCount);
+    }
+    return rc;
+}
+
 /* Dynamic UMA aperture can exceed AGXW_APERTURE_SEGMENT_SIZE (up to 12 GiB).
  * AGXW_APERTURE_MAPPING_CAPACITY bounds concurrent disjoint MAP intervals
  * (262,144 allocations), while AperturePagePfns / ApertureRevokeFrames scale
@@ -245,6 +266,7 @@ static NTSTATUS AgxwAllocatePageTableTwinSlab(
         return STATUS_DATATYPE_MISALIGNMENT;
     }
     RtlZeroMemory(aligned, twin_bytes);
+    AgxwCleanDcachePoc(aligned, twin_bytes);
     KeMemoryBarrier();
     Slab->AllocationCpuAddress = raw;
     Slab->AllocationSize = allocation_size;
@@ -377,8 +399,11 @@ static VOID AgxwPageTableShadowDiscardBacking(
         return;
     twin = (PAGXW_PAGE_TABLE_TWIN_RECORD)Shadow->TwinRecord;
     if (twin != NULL) {
-        if (twin->CpuAddress != NULL)
+        if (twin->CpuAddress != NULL) {
             RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+            if (AgxwNeedsUatTableClean(Adapter))
+                AgxwCleanDcachePoc(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+        }
         if (twin->State != AGXW_PAGE_TABLE_TWIN_FREE && Adapter != NULL)
             (VOID)InterlockedDecrement(
                 &Adapter->PageTableTwinReserveInUse);
@@ -1956,6 +1981,8 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
             Adapter, (volatile LONG64 *)twin->CpuAddress, Source, OwnerProcess);
     else
         RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    if (AgxwNeedsUatTableClean(Adapter))
+        AgxwCleanDcachePoc(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
     /* Rule A: the twin's frame summary starts from what it now holds. */
     shadow->LeafFrameBloom =
         Source != NULL && Source->Entries != NULL
@@ -2016,6 +2043,8 @@ static ULONG AgxwTwinZeroForNewUseLocked(
             valid++;
     }
     RtlZeroMemory(Twin->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    if (AgxwNeedsUatTableClean(Adapter))
+        AgxwCleanDcachePoc(Twin->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
     KeMemoryBarrier();
     Twin->LeafFrameBloom = 0u;
     Twin->LeafSummaryValid = TRUE;
@@ -2202,6 +2231,8 @@ static ULONG AgxwTwinFramesUnnameLocked(
         }
         if (named == 0u)
             continue;
+        if (AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc(shadow->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
         KeMemoryBarrier();
         total += named;
         if (Event == AGXW_UNNAME_RECLAIM)
@@ -3527,6 +3558,9 @@ BOOLEAN AgxwRootTwinInvalidateFromLocked(
         hardware[index] = 0;
         AgxwCopyMarkClearLocked(Adapter, twin, index);
     }
+    if (FirstEntry < entries && AgxwNeedsUatTableClean(Adapter))
+        AgxwCleanDcachePoc((const VOID *)&hardware[FirstEntry],
+                           (SIZE_T)(entries - FirstEntry) * sizeof(uint64_t));
     KeMemoryBarrier();
     return TRUE;
 }
@@ -4172,6 +4206,8 @@ static ULONG AgxwRevokeFramesLocked(
         }
         if (hit == 0u)
             continue;
+        if (AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc(shadow->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
         revoked += hit;
         for (seen = 0u; seen < marked_count; seen++) {
             if (marked[seen] == shadow->OwnerProcess)
@@ -6818,6 +6854,8 @@ static VOID AgxwCopyMarksApplyToRebuildLocked(
             }
         }
         /* C72: spent only when the transaction commits. */
+        if (invalidated != 0u && AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc(Shadow->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
         if (exact && Transaction->CopySpentCount < RTL_NUMBER_OF(Transaction->CopySpent))
             Transaction->CopySpent[Transaction->CopySpentCount++] = marked;
     }
@@ -7359,11 +7397,10 @@ static NTSTATUS AgxwUpdatePageTable(
         const struct agxw_hardware_profile *profile =
             AgxwHardwareProfile(Adapter);
 
-        if (agxw_leaf_update_driver_span(
-                (uint64_t)Update->FirstPteVirtualAddress, Update->StartIndex,
-                logical_page_size, destination_index, output_count,
-                profile->private_start, profile->private_end,
-                &g17_skip_first, &g17_skip_count) != 0) {
+        if (AgxwLeafUpdateProfileDriverSpan(
+                profile, (uint64_t)Update->FirstPteVirtualAddress,
+                Update->StartIndex, logical_page_size, destination_index,
+                output_count, &g17_skip_first, &g17_skip_count) != 0) {
             /* Unplaceable leaf in a guarded process: write nothing to the
              * hardware twin rather than risk the driver range. */
             g17_skip_first = 0u;
@@ -7545,6 +7582,9 @@ static NTSTATUS AgxwUpdatePageTable(
             table_shadow->LeafFrameBloom |=
                 AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
     }
+    if (output_count != 0u && AgxwNeedsUatTableClean(Adapter))
+        AgxwCleanDcachePoc((const VOID *)hardware_destination,
+                           (SIZE_T)output_count * sizeof(uint64_t));
     KeMemoryBarrier();
     if (base_known)
         AgxwG17TraceLeafEdit(Adapter, table_shadow,
@@ -7803,10 +7843,9 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
      * the whole hardware twin unwritten; the submit refusal then carries
      * the safety (D2). */
     if (level == 0u &&
-        agxw_leaf_update_driver_span(
-            va, Update->StartIndex, logical_page_size, destination, count,
-            profile->private_start, profile->private_end, &skip_first,
-            &skip_count) != 0) {
+        AgxwLeafUpdateProfileDriverSpan(
+            profile, va, Update->StartIndex, logical_page_size, destination,
+            count, &skip_first, &skip_count) != 0) {
         skip_first = 0u;
         skip_count = count;
         *HardwareSkipped = TRUE;
@@ -7846,6 +7885,9 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
             changed_valid++;
         hardware[index] = 0;
     }
+    if (count != 0u && AgxwNeedsUatTableClean(Adapter))
+        AgxwCleanDcachePoc((const VOID *)hardware,
+                           (SIZE_T)count * sizeof(uint64_t));
     KeMemoryBarrier();
     if (base_known)
         AgxwG17TraceLeafEdit(Adapter, table_shadow, base_va + destination * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
@@ -9031,10 +9073,10 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             if (AgxwUsesG17Backend(Adapter) && AgxwG17RenderGuardedProcessLocked(Adapter, owner)) {
                 const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
 
-                if (agxw_leaf_update_driver_span(
-                        base_va, 0u, AGXW_WDDM_PAGE_SIZE, (uint32_t)first_destination,
-                        (uint32_t)count, profile->private_start, profile->private_end, &skip_first,
-                        &skip_count) != 0) {
+                if (AgxwLeafUpdateProfileDriverSpan(
+                        profile, base_va, 0u, AGXW_WDDM_PAGE_SIZE,
+                        (uint32_t)first_destination, (uint32_t)count,
+                        &skip_first, &skip_count) != 0) {
                     skip_first = 0u;
                     skip_count = (uint32_t)count;
                 }
@@ -9074,6 +9116,9 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
         destination->LeafInitialUnit = 0u;
+        if (count != 0u && AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc((const VOID *)to,
+                               (SIZE_T)count * sizeof(uint64_t));
         KeMemoryBarrier();
         if (source->TableLevel == 0u)
             AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,

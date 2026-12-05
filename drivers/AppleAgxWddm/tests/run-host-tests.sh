@@ -764,6 +764,8 @@ build_and_run agxw-g17-pipeline \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
     "$root/core/agxw_g17_job.c" \
+    "$root/core/agxw_g15_job.c" \
+    "$root/core/agxw_g15_boot.c" \
     "$root/core/agxw_g17_bundle.c" \
     "$root/core/agxw_g17_sksm.c" \
     "$root/core/agxw_g17_render.c" \
@@ -1037,6 +1039,8 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
         "$root/core/agxw_g17_job.c" \
+        "$root/core/agxw_g15_job.c" \
+        "$root/core/agxw_g15_boot.c" \
         "$root/core/agxw_g17_bundle.c" \
         "$root/core/agxw_g17_sksm.c" \
         "$root/core/agxw_g17_render.c" \

@@ -1,0 +1,83 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAgxWddm, J516c (Mac15,9, M3 Max, T6031 / G15C) combined display+GPU
+; adapter: native Mesa Gallium D3D11 UMD (AuroraD3D11.dll) + Honeykrisp
+; Vulkan ICD (vulkan_asahi.dll) + embedded AppleDisplay DCP 27.2 direct scanout
+; + T6031 G15C 26B123 single-ASC GPU runtime.
+;
+; Binds only ACPI\AURA6031. AgxwStartMode 2 routes StartDevice to the unified
+; display+GPU path; AgxwDiagnosticHardwareProfile 2 selects J516c (T6031).
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/02/2026,0.52.17.0
+CatalogFile = AppleAgxWddmJ516cUnified.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+AuroraD3D11.dll = 1,,
+vulkan_asahi.dll = 1,,
+j516c-icd.json = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NTarm64.10.0...26100
+
+[Standard.NTarm64.10.0...26100]
+%AppleAgxWddmJ516cUnified.DeviceDesc% = AppleAgxWddmJ516cUnified_Device, ACPI\AURA6031
+
+[AppleAgxWddmJ516cUnified_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddmJ516cUnified_Driver
+AddReg       = AppleAgxWddmJ516cUnified_Mode
+
+[AppleAgxWddmJ516cUnified_Driver]
+AppleAgxWddm.sys
+AuroraD3D11.dll
+vulkan_asahi.dll
+j516c-icd.json
+
+[AppleAgxWddmJ516cUnified_Mode]
+HKR,,AgxwStartMode,%REG_DWORD%,2
+HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,2
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwG17NoUmd,AuroraD3D11,AuroraD3D11
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwG17NoUmd.dll,"%13%\AuroraD3D11.dll","%13%\AuroraD3D11.dll"
+HKR,,VulkanDriverName,%REG_SZ%,"%13%\j516c-icd.json"
+; Disabled in production installs to avoid synchronous NTFS logging from dwm.exe
+; HKR,,AgxwFirstDrawLog,%REG_SZ%,"C:\ProgramData\AuroraFirstDraw\j516c-umd.log"
+HKR,,AgxwJ813SnapshotSlotCache,%REG_DWORD%,1
+
+[AppleAgxWddmJ516cUnified_Device.NT.Services]
+AddService = AppleAgxUnifiedJ516c, 0x00000002, AppleAgxWddmJ516cUnified_Service_Inst
+
+[AppleAgxWddmJ516cUnified_Service_Inst]
+DisplayName   = %AppleAgxWddmJ516cUnified.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[AppleAgxWddmJ516cUnified_Device.NT.HW]
+AddReg = AppleAgxWddmJ516cUnified_Security
+
+[AppleAgxWddmJ516cUnified_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Strings]
+ProviderString                        = "Aurora Silicon"
+StdMfg                                = "Aurora Silicon"
+DiskName                              = "Aurora Silicon AGX WDDM J516c Unified Disk"
+AppleAgxWddmJ516cUnified.DeviceDesc   = "Apple M3 Max display and GPU (J516c unified native D3D11, 0.52.17.0)"
+AppleAgxWddmJ516cUnified.SVCDESC      = "Apple AGX WDDM Miniport (J516c unified display+GPU)"
+REG_DWORD                             = 0x00010001
+REG_MULTI_SZ                          = 0x00010000
+REG_SZ                                = 0x00000000
