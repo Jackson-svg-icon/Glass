@@ -55,6 +55,10 @@ HKR,,VulkanDriverName,%REG_SZ%,"%13%\j516c-icd.json"
 ; Disabled in production installs to avoid synchronous NTFS logging from dwm.exe
 ; HKR,,AgxwFirstDrawLog,%REG_SZ%,"C:\ProgramData\AuroraFirstDraw\j516c-umd.log"
 HKR,,AgxwJ813SnapshotSlotCache,%REG_DWORD%,1
+HKR,,HardwareInformation.AdapterString,%REG_SZ%,"Apple M3 Max GPU"
+HKR,,HardwareInformation.ChipType,%REG_SZ%,"Apple M3 Max (G15C)"
+HKR,,HardwareInformation.DacType,%REG_SZ%,"Integrated RAMDAC"
+HKR,,HardwareInformation.BiosString,%REG_SZ%,"Aurora Mu UEFI"
 
 [AppleAgxWddmJ516cUnified_Device.NT.Services]
 AddService = AppleAgxUnifiedJ516c, 0x00000002, AppleAgxWddmJ516cUnified_Service_Inst

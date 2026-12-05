@@ -447,6 +447,21 @@ typedef struct _APPLE_NVME_ADAPTER {
     volatile LONG AsyncCompHead;
     volatile LONG AsyncCompTail;
     volatile LONG AsyncCompDraining;
+
+    /*
+     * Cached NVMe Identify / SMART payloads and dedicated 4 KiB Admin DMA
+     * scratch page for IOCTL_STORAGE_QUERY_PROPERTY (ProtocolTypeNvme).
+     * Populated non-fatally during normal StartHardware; unused in CrashDumpMode.
+     */
+    PVOID AdminScratchBuffer;
+    ULONGLONG AdminScratchDma;
+    volatile LONG AdminCommandBusy;
+    UCHAR IdentifyController[NTASI_ANS_IDENTIFY_DATA_SIZE];
+    UCHAR IdentifyNamespace[NTASI_ANS_IDENTIFY_DATA_SIZE];
+    UCHAR SmartLog[NTASI_ANS_SMART_LOG_SIZE];
+    BOOLEAN HasIdentifyController;
+    BOOLEAN HasIdentifyNamespace;
+    BOOLEAN HasSmartLog;
 } APPLE_NVME_ADAPTER, *PAPPLE_NVME_ADAPTER;
 
 DRIVER_INITIALIZE DriverEntry;

@@ -4275,6 +4275,8 @@ typedef struct _AGXW_ADAPTER {
     PVOID G17PrimaryWriteCache;
     /* Wave 4: dedicated LOW_REALTIME_PRIORITY display flip/vsync thread. */
     PVOID DisplayFlipThread;
+    /* Pure UMA reporting-only dedicated VRAM size (default 512 MiB, zero RAM). */
+    SIZE_T UmaDedicatedVramSize;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4688,8 +4690,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bea0 for 0.47.11.0 J813 multi-line IRQ IRQL/vector/sync state (32 B) appended at 0x5be80;
  * -> 0x5bea8 for 0.51.0.0 DisplaySnapshotTelemetry (8 B) appended at 0x5bea0;
  * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8;
- * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bec0u,
+ * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8;
+ * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bec8u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&

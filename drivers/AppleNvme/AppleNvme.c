@@ -17,6 +17,8 @@
 #include "AppleNvme.h"
 #include "AppleNvmeTelemetry.h"
 
+#include <ntddstor.h>
+#include <ntddscsi.h>
 #include <limits.h>
 #include <string.h>
 
@@ -2056,6 +2058,11 @@ AllocateControllerMemory(
                 Adapter->AsyncPrpLists[slot][page].dma_address = physical;
             }
         }
+        physical = 0;
+        Adapter->AdminScratchBuffer = PoolAllocate(
+            Adapter, NTASI_ANS_IDENTIFY_DATA_SIZE, NTASI_ANS_DATA_ALIGN,
+            &physical);
+        Adapter->AdminScratchDma = physical;
     }
     Adapter->BlockDevice.dma_buffer = PoolAllocate(
         Adapter, NTASI_ANS_IDENTIFY_DATA_SIZE, NTASI_ANS_DATA_ALIGN,
@@ -2078,6 +2085,8 @@ AllocateControllerMemory(
     if (!Adapter->CrashDumpMode) {
         ULONG asyncSlots = slots < APPLE_NVME_ASYNC_MAX_SLOTS ?
                            slots : APPLE_NVME_ASYNC_MAX_SLOTS;
+        if (Adapter->AdminScratchBuffer == NULL)
+            return FALSE;
         for (ULONG slot = 0; slot < asyncSlots; ++slot) {
             for (ULONG page = 0; page < APPLE_NVME_PRP_LIST_PAGES; ++page) {
                 if (Adapter->AsyncPrpLists[slot][page].entries == NULL)
@@ -2165,6 +2174,12 @@ StartCrashDumpHardware(
     Adapter->AsyncSlotCount = 0;
     Adapter->AsyncFreeMask = 0;
     Adapter->AsyncSubmitCount = 0;
+    Adapter->AdminScratchBuffer = NULL;
+    Adapter->AdminScratchDma = 0;
+    InterlockedExchange(&Adapter->AdminCommandBusy, 0);
+    Adapter->HasIdentifyController = FALSE;
+    Adapter->HasIdentifyNamespace = FALSE;
+    Adapter->HasSmartLog = FALSE;
     RtlZeroMemory(&Adapter->BlockDevice, sizeof(Adapter->BlockDevice));
     RtlZeroMemory(&Adapter->Controller, sizeof(Adapter->Controller));
     if (!AllocateControllerMemory(Adapter)) {
@@ -2246,6 +2261,136 @@ StartCrashDumpHardware(
             (ULONGLONG)(Adapter->Pool.PhysicalBase & 0xffffffffu),
             Adapter->Pool.Size);
     return TRUE;
+}
+
+static int
+ExecuteAdminGetSmartLog(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ ULONG PollLimit
+    )
+{
+    struct ntasi_ans_sqe command;
+    uint32_t savedPollLimit;
+    int status;
+
+    if (Adapter->CrashDumpMode || Adapter->Fatal || Adapter->Stopping ||
+        Adapter->AdminScratchBuffer == NULL || Adapter->AdminScratchDma == 0 ||
+        PollLimit == 0)
+        return NTASI_ANS_CONTROLLER_ERR_ARGUMENT;
+
+    RtlZeroMemory(Adapter->AdminScratchBuffer, NTASI_ANS_SMART_LOG_SIZE);
+    RtlZeroMemory(&command, sizeof(command));
+    command.opcode = NTASI_ANS_ADMIN_CMD_GET_LOG_PAGE;
+    command.nsid = 0xFFFFFFFFu;
+    command.prp1 = Adapter->AdminScratchDma;
+    /* NVMe GET LOG PAGE: CDW10[27:16] = NUMDL (0-based dwords), CDW10[7:0] = LID. */
+    command.cdw10 = (((NTASI_ANS_SMART_LOG_SIZE / 4u) - 1u) << 16) |
+                    NTASI_ANS_LOG_PAGE_HEALTH_INFO;
+
+    savedPollLimit = Adapter->Controller.poll_limit;
+    Adapter->Controller.poll_limit = PollLimit;
+    status = ntasi_ans_controller_execute(
+        &Adapter->Controller, &Adapter->Controller.admin, &command,
+        NTASI_ANS_DMA_FROM_DEVICE, NULL);
+    if (status == NTASI_ANS_CONTROLLER_ERR_COMPLETION_STATUS) {
+        /* Fallback for controllers requiring namespace-scoped SMART query. */
+        RtlZeroMemory(Adapter->AdminScratchBuffer, NTASI_ANS_SMART_LOG_SIZE);
+        command.nsid = APPLE_NVME_NAMESPACE_ID;
+        status = ntasi_ans_controller_execute(
+            &Adapter->Controller, &Adapter->Controller.admin, &command,
+            NTASI_ANS_DMA_FROM_DEVICE, NULL);
+    }
+    Adapter->Controller.poll_limit = savedPollLimit;
+
+    if (status == NTASI_ANS_CONTROLLER_OK) {
+        DmaBarrier(Adapter);
+        RtlCopyMemory(Adapter->SmartLog, Adapter->AdminScratchBuffer,
+                      NTASI_ANS_SMART_LOG_SIZE);
+        Adapter->HasSmartLog = TRUE;
+    }
+    return status;
+}
+
+static void
+CopyTrimmedNvmeAscii(
+    _Out_writes_z_(DstSize) PCHAR Dst,
+    _In_ ULONG DstSize,
+    _In_reads_(SrcLen) const UCHAR *Src,
+    _In_ ULONG SrcLen
+    )
+{
+    ULONG len = SrcLen < (DstSize - 1u) ? SrcLen : (DstSize - 1u);
+
+    for (ULONG i = 0; i < len; ++i) {
+        UCHAR ch = Src[i];
+        Dst[i] = (ch >= 0x20u && ch <= 0x7Eu) ? (CHAR)ch : ' ';
+    }
+    while (len > 0 && Dst[len - 1u] == ' ')
+        len--;
+    Dst[len] = '\0';
+}
+
+static void
+CaptureStartupNvmeMetadata(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    struct ntasi_ans_sqe command;
+    int status;
+
+    if (Adapter->CrashDumpMode)
+        return;
+
+    if (Adapter->BlockDevice.dma_buffer != NULL) {
+        RtlCopyMemory(Adapter->IdentifyNamespace,
+                      Adapter->BlockDevice.dma_buffer,
+                      NTASI_ANS_IDENTIFY_DATA_SIZE);
+        Adapter->HasIdentifyNamespace = TRUE;
+    }
+
+    if (Adapter->AdminScratchBuffer == NULL || Adapter->AdminScratchDma == 0)
+        return;
+
+    RtlZeroMemory(Adapter->AdminScratchBuffer, NTASI_ANS_IDENTIFY_DATA_SIZE);
+    RtlZeroMemory(&command, sizeof(command));
+    command.opcode = NTASI_ANS_ADMIN_CMD_IDENTIFY;
+    command.nsid = 0;
+    command.prp1 = Adapter->AdminScratchDma;
+    command.cdw10 = NTASI_ANS_IDENTIFY_CNS_CONTROLLER;
+
+    status = ntasi_ans_controller_execute(
+        &Adapter->Controller, &Adapter->Controller.admin, &command,
+        NTASI_ANS_DMA_FROM_DEVICE, NULL);
+    if (status == NTASI_ANS_CONTROLLER_OK) {
+        CHAR model[41];
+        CHAR fw[9];
+
+        DmaBarrier(Adapter);
+        RtlCopyMemory(Adapter->IdentifyController, Adapter->AdminScratchBuffer,
+                      NTASI_ANS_IDENTIFY_DATA_SIZE);
+        Adapter->HasIdentifyController = TRUE;
+        CopyTrimmedNvmeAscii(model, sizeof(model),
+                             Adapter->IdentifyController + 24u, 40u);
+        CopyTrimmedNvmeAscii(fw, sizeof(fw),
+                             Adapter->IdentifyController + 64u, 8u);
+        ANS_LOG("identify-controller OK: model=\"%s\" fw=\"%s\"\n", model, fw);
+    } else {
+        ANS_LOG("identify-controller unavailable (non-fatal): status=%d "
+                "cqe=0x%04x\n",
+                status, (unsigned int)Adapter->Controller.last_completion_status);
+    }
+
+    status = ExecuteAdminGetSmartLog(Adapter, APPLE_NVME_POLL_LIMIT);
+    if (status == NTASI_ANS_CONTROLLER_OK) {
+        ULONG tempK = (ULONG)Adapter->SmartLog[1] |
+                      ((ULONG)Adapter->SmartLog[2] << 8);
+        ANS_LOG("smart-health OK: temp=%luK (%ldC) pct-used=%u%%\n",
+                tempK, tempK >= 273u ? (LONG)(tempK - 273u) : 0L,
+                (unsigned int)Adapter->SmartLog[5]);
+    } else {
+        ANS_LOG("smart-health unavailable (non-fatal): status=%d cqe=0x%04x\n",
+                status, (unsigned int)Adapter->Controller.last_completion_status);
+    }
 }
 
 static BOOLEAN
@@ -2399,6 +2544,12 @@ StartHardware(
     Adapter->AsyncSlotCount = 0;
     Adapter->AsyncFreeMask = 0;
     Adapter->AsyncSubmitCount = 0;
+    Adapter->AdminScratchBuffer = NULL;
+    Adapter->AdminScratchDma = 0;
+    InterlockedExchange(&Adapter->AdminCommandBusy, 0);
+    Adapter->HasIdentifyController = FALSE;
+    Adapter->HasIdentifyNamespace = FALSE;
+    Adapter->HasSmartLog = FALSE;
     RtlZeroMemory(&Adapter->BlockDevice, sizeof(Adapter->BlockDevice));
     RtlZeroMemory(&Adapter->Controller, sizeof(Adapter->Controller));
     /*
@@ -3160,6 +3311,7 @@ AdoptedLiveSession:
                                       APPLE_NVME_NAMESPACE_ID);
     if (status != NTASI_ANS_BLOCK_OK)
         goto Fail;
+    CaptureStartupNvmeMetadata(Adapter);
     Adapter->Controller.ops.synchronize = NvmeSynchronize;
     {
         ULONG asyncSlots = Adapter->Controller.slots < APPLE_NVME_ASYNC_MAX_SLOTS ?
@@ -5156,6 +5308,209 @@ CompleteRequest(
         StorPortNotification(NextRequest, Adapter);
 }
 
+static void
+ProcessIoControl(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _Inout_ PSCSI_REQUEST_BLOCK Srb
+    )
+{
+    PSRB_IO_CONTROL srbControl;
+    PSTORAGE_PROTOCOL_DATA_DESCRIPTOR desc;
+    PSTORAGE_PROTOCOL_SPECIFIC_DATA proto;
+    ULONG remaining;
+    ULONG headerMinSize;
+    ULONG protoBaseOffset;
+    ULONG payloadAvail;
+    PUCHAR outBuf;
+    ULONG copyLen;
+
+    Srb->ScsiStatus = SCSISTAT_GOOD;
+    if (!Adapter->HardwareReady || Adapter->Fatal) {
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_NO_HBA;
+        return;
+    }
+    if (Adapter->CrashDumpMode || Srb->DataBuffer == NULL ||
+        Srb->DataTransferLength < sizeof(SRB_IO_CONTROL)) {
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    srbControl = (PSRB_IO_CONTROL)Srb->DataBuffer;
+    if (srbControl->HeaderLength != sizeof(SRB_IO_CONTROL)) {
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    if (RtlCompareMemory(srbControl->Signature,
+                         IOCTL_MINIPORT_SIGNATURE_QUERY_PROTOCOL, 8) != 8 ||
+        srbControl->ControlCode != IOCTL_STORAGE_QUERY_PROPERTY) {
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    remaining = Srb->DataTransferLength - sizeof(SRB_IO_CONTROL);
+    if (srbControl->Length > remaining ||
+        srbControl->Length < sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR)) {
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    desc = (PSTORAGE_PROTOCOL_DATA_DESCRIPTOR)(
+        (PUCHAR)Srb->DataBuffer + sizeof(SRB_IO_CONTROL));
+    if (desc->Version == sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR) &&
+        desc->Size >= sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR)) {
+        headerMinSize = desc->Size;
+    } else if (desc->Version == STORAGE_PROTOCOL_DATA_DESCRIPTOR_EXT_VERSION &&
+               desc->Size >= sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR_EXT) &&
+               srbControl->Length >= sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR_EXT)) {
+        headerMinSize = desc->Size;
+    } else {
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    proto = &desc->ProtocolSpecificData;
+    if (proto->ProtocolType != ProtocolTypeNvme) {
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    protoBaseOffset = FIELD_OFFSET(STORAGE_PROTOCOL_DATA_DESCRIPTOR,
+                                   ProtocolSpecificData);
+    payloadAvail = srbControl->Length - protoBaseOffset;
+    if (proto->ProtocolDataLength == 0 ||
+        proto->ProtocolDataOffset < (headerMinSize - protoBaseOffset) ||
+        proto->ProtocolDataOffset > payloadAvail ||
+        proto->ProtocolDataLength > (payloadAvail - proto->ProtocolDataOffset)) {
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    outBuf = (PUCHAR)proto + proto->ProtocolDataOffset;
+
+    switch (proto->DataType) {
+    case NVMeDataTypeIdentify:
+        switch (proto->ProtocolDataRequestValue) {
+        case NTASI_ANS_IDENTIFY_CNS_CONTROLLER:
+            if (!Adapter->HasIdentifyController) {
+                srbControl->ReturnCode = SRB_STATUS_ERROR;
+                Srb->DataTransferLength = 0;
+                Srb->SrbStatus = SRB_STATUS_ERROR;
+                return;
+            }
+            copyLen = MinimumUlong(proto->ProtocolDataLength,
+                                   NTASI_ANS_IDENTIFY_DATA_SIZE);
+            RtlCopyMemory(outBuf, Adapter->IdentifyController, copyLen);
+            proto->ProtocolDataLength = copyLen;
+            proto->FixedProtocolReturnData = 0;
+            break;
+        case NTASI_ANS_IDENTIFY_CNS_NAMESPACE:
+            if (proto->ProtocolDataRequestSubValue != 0 &&
+                proto->ProtocolDataRequestSubValue != APPLE_NVME_NAMESPACE_ID) {
+                srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+                Srb->DataTransferLength = 0;
+                Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+                return;
+            }
+            if (!Adapter->HasIdentifyNamespace) {
+                srbControl->ReturnCode = SRB_STATUS_ERROR;
+                Srb->DataTransferLength = 0;
+                Srb->SrbStatus = SRB_STATUS_ERROR;
+                return;
+            }
+            copyLen = MinimumUlong(proto->ProtocolDataLength,
+                                   NTASI_ANS_IDENTIFY_DATA_SIZE);
+            RtlCopyMemory(outBuf, Adapter->IdentifyNamespace, copyLen);
+            proto->ProtocolDataLength = copyLen;
+            proto->FixedProtocolReturnData = 0;
+            break;
+        case NTASI_ANS_IDENTIFY_CNS_ACTIVE_NS:
+            copyLen = MinimumUlong(proto->ProtocolDataLength,
+                                   NTASI_ANS_IDENTIFY_DATA_SIZE);
+            RtlZeroMemory(outBuf, copyLen);
+            if (proto->ProtocolDataRequestSubValue < APPLE_NVME_NAMESPACE_ID &&
+                copyLen >= sizeof(ULONG)) {
+                ULONG nsid = APPLE_NVME_NAMESPACE_ID;
+                RtlCopyMemory(outBuf, &nsid, sizeof(nsid));
+            }
+            proto->ProtocolDataLength = copyLen;
+            proto->FixedProtocolReturnData = 0;
+            break;
+        default:
+            srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+            Srb->DataTransferLength = 0;
+            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            return;
+        }
+        break;
+
+    case NVMeDataTypeLogPage:
+    case NVMeDataTypeLogPageEx:
+        if ((proto->ProtocolDataRequestValue & 0xFFu) !=
+            NTASI_ANS_LOG_PAGE_HEALTH_INFO) {
+            srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+            Srb->DataTransferLength = 0;
+            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            return;
+        }
+        if (Adapter->HasSmartLog &&
+            InterlockedCompareExchange(&Adapter->AdminCommandBusy, 1, 0) == 0) {
+            /* Live refresh (bounded to ~20 ms) so SSD temperature and SMART
+             * counters update dynamically; falls back to last cached snapshot. */
+            (void)ExecuteAdminGetSmartLog(Adapter, 20000u);
+            InterlockedExchange(&Adapter->AdminCommandBusy, 0);
+        }
+        if (!Adapter->HasSmartLog) {
+            srbControl->ReturnCode = SRB_STATUS_ERROR;
+            Srb->DataTransferLength = 0;
+            Srb->SrbStatus = SRB_STATUS_ERROR;
+            return;
+        }
+        {
+            ULONGLONG logOffset =
+                ((ULONGLONG)proto->ProtocolDataRequestSubValue2 << 32) |
+                (ULONGLONG)proto->ProtocolDataRequestSubValue;
+            if (logOffset >= NTASI_ANS_SMART_LOG_SIZE) {
+                srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+                Srb->DataTransferLength = 0;
+                Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+                return;
+            }
+            copyLen = MinimumUlong(
+                proto->ProtocolDataLength,
+                (ULONG)(NTASI_ANS_SMART_LOG_SIZE - logOffset));
+            RtlCopyMemory(outBuf, Adapter->SmartLog + logOffset, copyLen);
+            proto->ProtocolDataLength = copyLen;
+            proto->FixedProtocolReturnData = 0;
+        }
+        break;
+
+    default:
+        srbControl->ReturnCode = SRB_STATUS_INVALID_REQUEST;
+        Srb->DataTransferLength = 0;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
+    }
+
+    srbControl->ReturnCode = SRB_STATUS_SUCCESS;
+    Srb->SrbStatus = SRB_STATUS_SUCCESS;
+    Srb->ScsiStatus = SCSISTAT_GOOD;
+}
+
 _Use_decl_annotations_
 BOOLEAN
 AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
@@ -5163,6 +5518,11 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
     int status;
 
+    if (Srb->Function == SRB_FUNCTION_IO_CONTROL) {
+        ProcessIoControl(adapter, Srb);
+        CompleteRequest(adapter, Srb);
+        return TRUE;
+    }
     if (Srb->PathId != 0) {
         Srb->SrbStatus = SRB_STATUS_INVALID_PATH_ID;
         CompleteRequest(adapter, Srb);
@@ -5379,7 +5739,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.23.0.2\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.24.0.0\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
