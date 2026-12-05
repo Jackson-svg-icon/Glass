@@ -25,7 +25,7 @@ native sub-word read.
 - The miniport uses bounded polling because MSI delivery for this device has
   not been demonstrated. A package upper filter works around sdport rejecting
   the valid group-zero raw MSI descriptor. It restores the descriptor before
-  START completes and never changes the translated interrupt. m1n1 applies the
+  START completes and never changes the translated interrupt. Aura applies the
   GL9755 card-detect/write-protect polarity, clock fields, and disabled SSC PLL
   before Windows owns PCI config space; the runtime driver never touches the
   vendor unlock at offset `0x800`.

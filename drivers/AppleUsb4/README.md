@@ -35,5 +35,5 @@ CLx, XDomain, or DP/PCIe tunnel management.
 drivers/AppleUsb4/tests/run-host-tests.sh
 ```
 
-Target-specific T6020 and J414s facts remain in m1n1 target documentation and
+Target-specific T6020 and J414s facts remain in Aura target documentation and
 fixtures rather than generic core APIs.

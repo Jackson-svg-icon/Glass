@@ -183,6 +183,6 @@ with a validated shared-memory window — **its absence is the evidence**.
   `drivers/gpio/gpio-macsmc.c` (GPL-2.0 OR MIT) at linux-asahi
   `030248d39b401c94695c9f7df2fed630d35120cd`; reimplemented here under
   MIT via the documented constants, cited per line above.
-- Transport: `../AppleSmc` (m1n1-derived, MIT) — see its README.
+- Transport: `../AppleSmc` (Aura/m1n1-derived, MIT) — see its README.
 - GpioClx client shape: Microsoft `gpioclx.h` (WDK 10.0.26100).
 All new code in this directory is MIT.

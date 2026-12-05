@@ -25,7 +25,7 @@ references `AppleSpiHid`'s shared modules.
 - **`AppleRtkitCore.c` / `.h`** — the RTKit coprocessor mailbox message
   codec. Ported verbatim (MIT SPDX header and m1n1 provenance comments
   intact) from `~/Developer/WindowsASi/src/apple-rtkit-core/apple_rtkit.{c,h}`,
-  itself a port of the MIT-licensed m1n1 driver (`repos/m1n1/src/rtkit.c`,
+  itself a port of the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/rtkit.c`,
   `asc.c`). RTKit is the message transport almost every Apple coprocessor
   speaks (ANS/NVMe, DCP display, SMC, SEP, ISP, SIO): a message is a 64-bit
   payload plus a one-byte endpoint (the ASC mailbox carries `msg0`=payload,
@@ -54,7 +54,7 @@ references `AppleSpiHid`'s shared modules.
   rides on top of the RTKit mailbox (application endpoints `0x20`-`0x2f`).
   Ported verbatim from
   `~/Developer/WindowsASi/src/apple-afk-core/apple_afk.{c,h}`, itself a port
-  of the MIT-licensed m1n1 driver (`repos/m1n1/src/afk.c`, `afk.h`), pinned
+  of the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/afk.c`, `afk.h`), pinned
   against `drivers/AppleDcp/README.md` SS2.2-2.4, SS5.1, SS5.4 in the
   WindowsASi tree. This is the transport DCP display and other coprocessor
   endpoints speak once the RTKit handshake above has brought the mailbox up.
@@ -136,7 +136,7 @@ ASan/UBSan when Clang is available, mirroring `AppleSpiHid/tests/run-host-tests.
 ## Provenance and license
 
 `AppleRtkitCore.{c,h}` and `AppleAfkCore.{c,h}` are MIT, ported from the
-MIT-licensed m1n1 drivers (`repos/m1n1/src/rtkit.c`, `asc.c`, `afk.c`,
+MIT-licensed Aura (inherited Asahi m1n1) drivers (`repos/aura/src/rtkit.c`, `asc.c`, `afk.c`,
 `afk.h`) via the WindowsASi host-tested seams at
 `~/Developer/WindowsASi/src/apple-rtkit-core/` and
 `~/Developer/WindowsASi/src/apple-afk-core/`. All new glue in this directory

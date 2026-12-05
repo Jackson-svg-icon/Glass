@@ -7,8 +7,8 @@ clock-switch mux. It follows the shape established by
 
 ## What `clk.c` does
 
-m1n1's `src/clk.c` is a single routine, `clk_set_mca_muxes()`
-(`repos/m1n1/src/clk.c:14-37`), run once at boot. It looks up the
+Aura's `src/clk.c` is a single routine, `clk_set_mca_muxes()`
+(`repos/aura/src/clk.c:14-37`), run once at boot. It looks up the
 `/arm-io/mca-switch` ADT node, reads its `reg` property to get a
 `(mca_clk_base, mca_clk_size)` MMIO window (clk.c:17-25), and then for every
 4-byte mux register in that window (`mca_clk_size / 4` of them, clk.c:33)
@@ -25,36 +25,36 @@ for (i = 0; i < (mca_clk_size / 4); i++)
            FIELD_PREP(CLK_MUX, NCO_BASE + min(NUM_NCOS - 1, i)));  // clk.c:34
 ```
 
-`mask32(addr, clear, set)` (`repos/m1n1/src/utils.h:133-142`) is a
+`mask32(addr, clear, set)` (`repos/aura/src/utils.h:133-142`) is a
 read-modify-write: `(old & ~clear) | set`. The first four muxes get their own
 dedicated NCO (5, 6, 7, 8); every mux from index 4 onward saturates at NCO 9
 (`NCO_BASE + NUM_NCOS - 1`).
 
 ## Provenance
 
-**`AppleClkCore.c` / `.h`** is ported from the MIT-licensed m1n1 driver
-`repos/m1n1/src/clk.c` (+ `clk.h`). It models the pure arithmetic
+**`AppleClkCore.c` / `.h`** is ported from the MIT-licensed Aura (inherited Asahi m1n1) driver
+`repos/aura/src/clk.c` (+ `clk.h`). It models the pure arithmetic
 `clk_set_mca_muxes()` performs, with every constant cited to its source line:
 
 - `NTASI_CLK_MCA_MUX_FIELD` = `CLK_MUX` = `GENMASK(27,24)` = `0x0F000000`
   (clk.c:9), with `NTASI_CLK_MCA_MUX_FIELD_SHIFT` = 24 (its lowest set bit,
-  the `FIELD_PREP`/`FIELD_GET` shift per `repos/m1n1/src/types.h:54-57`).
+  the `FIELD_PREP`/`FIELD_GET` shift per `repos/aura/src/types.h:54-57`).
 - `NTASI_CLK_MCA_NCO_BASE` = `NCO_BASE` = 5 (clk.c:11).
 - `NTASI_CLK_MCA_NUM_NCOS` = `NUM_NCOS` = 5 (clk.c:12).
 - `NTASI_CLK_MCA_MUX_STRIDE` = 4 bytes per mux register (clk.c:34,
   `mca_clk_base + 4 * i`).
 - `ntasi_clk_mca_nco_index(mux_index)` = `NCO_BASE + min(NUM_NCOS - 1,
-  mux_index)` (clk.c:34), the exact saturating formula, including m1n1's
-  `min()` (`repos/m1n1/src/utils.h:25`).
+  mux_index)` (clk.c:34), the exact saturating formula, including Aura's
+  `min()` (`repos/aura/src/utils.h:25`).
 - `ntasi_clk_mca_mux_field_value(mux_index)` = `FIELD_PREP(CLK_MUX,
   ntasi_clk_mca_nco_index(mux_index))` (clk.c:34).
 - `ntasi_clk_mca_mux_write_value(old_reg, mux_index)` = the value
   `mask32()` writes back: `(old_reg & ~CLK_MUX) | field_value` -- every other
-  bit in the register is preserved, matching m1n1's read-modify-write (not a
+  bit in the register is preserved, matching Aura's read-modify-write (not a
   blind overwrite).
 - `ntasi_clk_mca_mux_offset(mux_index)` = `4 * mux_index` (clk.c:34).
 - `ntasi_clk_mca_mux_count(reg_size)` = `reg_size / 4` (clk.c:33), truncating
-  exactly as m1n1's unsigned integer division does.
+  exactly as Aura's unsigned integer division does.
 
 A compile-time assert (`_Static_assert`) pins that the highest NCO index this
 formula can ever produce (`NCO_BASE + NUM_NCOS - 1 = 9`) fits the 4-bit
@@ -85,7 +85,7 @@ returns `STATUS_NOT_IMPLEMENTED`:
 
 - Whether that first (and only) memory resource really is the
   `/arm-io/mca-switch` window is an **unverified positional assumption**
-  mirroring m1n1's ADT lookup, not a confirmed hardware fact -- this
+  mirroring Aura's ADT lookup, not a confirmed hardware fact -- this
   repository has not captured the real ACPI `_CRS` description for this node
   from T-series hardware.
 - `AppleClkProgramMcaMuxes()` -- the function that would actually drive the
@@ -95,7 +95,7 @@ returns `STATUS_NOT_IMPLEMENTED`:
   hardware has a real (if likely non-destructive) blast radius, so this stub
   fails closed rather than guessing the resource identity is correct.
 
-No hardware constant is guessed anywhere in `AppleClk.c`; what the m1n1
+No hardware constant is guessed anywhere in `AppleClk.c`; what the Aura
 source left as an ADT-dependent fact (the MMIO base address) stays an open
 question here too.
 
@@ -103,7 +103,7 @@ question here too.
 
 - The ACPI `_CRS`/`_DSD` shape for the `ACPI\NTAS0060` node -- specifically,
   whether it exposes exactly one memory resource for the mca-switch window,
-  as m1n1's single ADT `reg` property implies -- is not hardware-verified.
+  as Aura's single ADT `reg` property implies -- is not hardware-verified.
 - The physical MMIO base address itself is an ADT/ACPI fact, supplied at
   runtime by firmware, and is never hardcoded.
 
@@ -122,8 +122,8 @@ design; only the host tests above are runnable and required to pass here.
 
 ## Provenance and license
 
-`AppleClkCore.c/.h` is ported from the MIT-licensed m1n1 driver
-`repos/m1n1/src/clk.c`/`clk.h`. The WDF project shape follows this repo's
+`AppleClkCore.c/.h` is ported from the MIT-licensed Aura (inherited Asahi m1n1) driver
+`repos/aura/src/clk.c`/`clk.h`. The WDF project shape follows this repo's
 `AppleSpi3Diag`/`AppleDart`/`ApplePmgr` templates and Microsoft's public
 Windows Driver Samples. All code in this driver directory is
 `SPDX-License-Identifier: MIT`.

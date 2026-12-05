@@ -19,7 +19,7 @@ width-safe implementation.
 
 ## Target prerequisites
 
-On the current J414s target the reader is on PCIe port 1. m1n1 must enable the
+On the current J414s target the reader is on PCIe port 1. Aura must enable the
 port and assert the target's SD power rail before Windows enumeration. The rail
 is target data (`gP16`/SMC GPIO pin 22 on the measured machine), not a generic
 driver constant. Mu requires no custom SD ACPI device.

@@ -8,8 +8,8 @@ device and is not inferred from a second `NTAS0011` memory resource.
 
 ## Provenance
 
-- **`AppleDartCore.c` / `.h`** — ported verbatim from the MIT-licensed m1n1
-  driver `repos/m1n1/src/dart.c`. Models DART leaf-PTE encode/decode:
+- **`AppleDartCore.c` / `.h`** — ported verbatim from the MIT-licensed Aura (inherited Asahi m1n1)
+  driver `repos/aura/src/dart.c`. Models DART leaf-PTE encode/decode:
   `pte = FIELD_PREP(offset_mask, paddr >> 14) | pte_flags | extra_flags`,
   parameterized per hardware generation, because the **same physical
   address encodes to different PTE bits** depending on generation:
@@ -50,25 +50,25 @@ device and is not inferred from a second `NTAS0011` memory resource.
   enables translation, and polls the `0x80` SID-1 TLB command with a strict
   iteration bound. Every post-write failure disables the stream, clears TCR
   and TTBR, barriers, and verifies the readable rollback state. The stream
-  set/clear aliases are treated as write-only because the primary m1n1 and
+  set/clear aliases are treated as write-only because the primary Aura and
   Linux implementations never use them as state registers.
 
 - **`AppleDartWirelessHandoffCore.c` / `.h`** — decode/validation for the
-  self-describing "wireless handoff ABI v2" descriptor m1n1 writes into the
+  self-describing "wireless handoff ABI v2" descriptor Aura writes into the
   last 16 KiB page of the dynamically-allocated page-table carveout
   (`drivers/AppleDart/DART_HANDOFF.md` has the full field-by-
   field contract). Every field is checked -- signature, version, structure
   size, flags, SID, page shift, every geometry field, cross-checks against
   the independently-discovered DART register and page-table carveout
   physical bases, and the L1/MSI-L2/descriptor CRC32s (the exact
-  bit-reversed CRC-32/ISO-HDLC algorithm m1n1 uses, ported byte-for-byte) --
+  bit-reversed CRC-32/ISO-HDLC algorithm Aura uses, ported byte-for-byte) --
   and the first failing field's specific status is returned so the caller
   can log the exact rejection reason. This module performs no MMIO and only
   reads memory the caller already mapped; it is how `AppleDart.c` discovers
   the carveout's physical base instead of hardcoding it.
 
-- **`AppleSartCore.c` / `.h`** — ported verbatim from the MIT-licensed m1n1
-  driver `repos/m1n1/src/sart.c`. SART sits in front of ANS/NVMe's RTKit
+- **`AppleSartCore.c` / `.h`** — ported verbatim from the MIT-licensed Aura (inherited Asahi m1n1)
+  driver `repos/aura/src/sart.c`. SART sits in front of ANS/NVMe's RTKit
   coprocessor and gates which physical address ranges it may DMA into or
   out of: 16 independent (flags, physical address, size) allow-region
   entries, 4 KiB page granularity. Three hardware generations (v0/v2/v3)
@@ -104,7 +104,7 @@ publication/revocation order, owned-entry cleanup, and capacity handling. No
 ADT parsing or timing lives in the portable layer.
 
 For J414s/T6020 internal wireless, the platform facts are now pinned from
-Asahi's device tree and m1n1. PCI RIDs 0x100 (Wi-Fi) and 0x101 (Bluetooth)
+Asahi's device tree and Aura. PCI RIDs 0x100 (Wi-Fi) and 0x101 (Bluetooth)
 are masked to stream ID 1 on the first PCIe DART, which is T8110-compatible
 at physical address `0x594000000`. Both functions must therefore share one
 page-table owner; independent per-driver TTBR programming would race.
@@ -127,7 +127,7 @@ against its own PDO (`WdfIoTargetSendInternalIoctlSynchronously` to
 | --- | --- |
 | `DRTB` / `DRTH` | T8110 register aperture base, and its bits 63:32 |
 | `DRTL` | aperture length (`0x4000`) |
-| `RSVB` / `RSVH` | this boot's m1n1 reservation base, and its bits 63:32 |
+| `RSVB` / `RSVH` | this boot's Aura reservation base, and its bits 63:32 |
 | `RSVS` | reservation size (`0x10000`) |
 
 `DRTH`/`RSVH` exist because both bases are wider than 32 bits and
@@ -189,7 +189,7 @@ reply returns `STATUS_ACPI_INVALID_DATA`, a geometry/contract violation
 returns `STATUS_DEVICE_CONFIGURATION_ERROR`, and a failed mapping returns
 `STATUS_INSUFFICIENT_RESOURCES`.
 The next hardware gate is proving this exact inherited state survives
-m1n1 -> Mu -> Windows, then wiring the provider lock, endpoint bus-master
+Aura -> Mu -> Windows, then wiring the provider lock, endpoint bus-master
 inventory, and client mapping ABI.
 
 ## The client request route (why a queue is not enough)
@@ -229,7 +229,7 @@ a zero counter.
   Current Asahi mappings are T8015→v0, T8103→v2, and T6000 plus all newer
   fallback compatibles→v3. The
   `flags_allow` enforcement at the encode boundary is a deliberate
-  strengthening over m1n1's raw `sartN_set_entry()`, which does not itself
+  strengthening over Aura's raw `sartN_set_entry()`, which does not itself
   re-validate flags (see `AppleSartCore.c` and the original seam's README
   for the full reasoning).
 

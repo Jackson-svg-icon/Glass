@@ -8,7 +8,7 @@ Read-only. Nothing here reboots, restarts a devnode, or touches DCP state.
 | `guest-ps.sh` | Runs PowerShell on the guest, quoting-safe. |
 | `pull-telemetry.sh` | Pulls an AppleDisplay REG_BINARY record off the live devnode and decodes it locally. |
 | `agx-probe.sh` | Rebuilds + deploys the AGX diagnostics probe and reads the paging/CDD record. |
-| `fb-capture.sh` | Captures the real DCP scanout buffer via m1n1 hv and says whether it has any pixels. |
+| `fb-capture.sh` | Captures the real DCP scanout buffer via Aura hv and says whether it has any pixels. |
 | `edge-structured-probe.ps1` | Starts one isolated Edge instance on the interactive desktop and records CDP, WebGL, WebGPU and GPU-process evidence as JSON. |
 
 ## Edge WebGL and WebGPU probe

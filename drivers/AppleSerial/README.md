@@ -25,19 +25,19 @@ use ACPI DBG2 and kernel transports before this PnP driver loads.
 - `AppleSerial.c`, `.h`, `.inx`: KMDF device, COM-port publication, I/O, power,
   ISR, and polling integration.
 - `AppleSerialCore.c`, `.h`: portable UART register and request-state logic.
-- `AppleHvXfer.c`, `.h`: optional Windows endpoint for m1n1's bulk transfer
+- `AppleHvXfer.c`, `.h`: optional Windows endpoint for Aura's bulk transfer
   channel.
 - `AppleHvXferCore.c`, `.h`, `AppleHvXferIoctl.h`: portable transfer protocol
   and public IOCTL definitions.
-- `tests/`: UART core tests, transfer simulation, and m1n1 ABI parity checks.
+- `tests/`: UART core tests, transfer simulation, and Aura ABI parity checks.
 
 The UART base and interrupt are always taken from ACPI resources. Target
-addresses do not appear in the driver. The register behavior follows m1n1,
+addresses do not appear in the driver. The register behavior follows Aura,
 Project Mu, and Asahi Linux's `apple,s5l-uart` implementation.
 
 The `hv_xfer` feature is inert until explicitly attached to a doorbell supplied
 for the current boot. Its protocol and bring-up procedure are documented in
-`../m1n1/docs/hv-bulk-xfer.md` in the workspace.
+`../aura/docs/hv-bulk-xfer.md` in the workspace.
 
 ## Build and test
 
@@ -47,4 +47,4 @@ drivers/AppleSerial/tests/run-host-tests.sh
 ```
 
 The host suite includes strict-warning and sanitizer builds plus an ABI parity
-check when the sibling m1n1 checkout is available.
+check when the sibling Aura checkout is available.

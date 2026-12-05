@@ -2,7 +2,7 @@
 
 ARM64 KMDF scaffold for `ACPI\NTAS0031`, the Apple SoC CPU cluster
 dynamic-voltage-and-frequency-scaling (DVFS) device. It follows the shape set
-by `AppleSpiHid`/`AppleSpi3Diag`: an m1n1-derived, host-tested portable core
+by `AppleSpiHid`/`AppleSpi3Diag`: an Aura/m1n1-derived, host-tested portable core
 module (`AppleCpuFreqCore.c/.h`) plus a thin, explicitly-stubbed KMDF
 integration layer (`AppleCpuFreq.c/.h`).
 
@@ -12,7 +12,7 @@ integration layer (`AppleCpuFreq.c/.h`).
 over essentially verbatim (same function names, same constants, same MIT
 SPDX header and m1n1 provenance comments — only the file names and the
 `#include` changed). It models Apple's CPU cluster DVFS register, ported from
-the MIT-licensed m1n1 driver (`repos/m1n1/src/cpufreq.c`):
+the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/cpufreq.c`):
 
 - One 64-bit `CLUSTER_PSTATE` register per CPU cluster, offset `0x20020` from
   that cluster's MMIO base, and every bitfield of it (`BUSY`, `SET`,
@@ -29,7 +29,7 @@ the MIT-licensed m1n1 driver (`repos/m1n1/src/cpufreq.c`):
 - `ntasi_cpufreq_pstate_decode()`, `ntasi_cpufreq_pstate_needs_switch()`,
   `ntasi_cpufreq_pstate_busy()`, `ntasi_cpufreq_apsc_busy()`.
 - Cluster base-address arithmetic (`origin + index * stride`), with the
-  stride left as a parameter because it is chip-specific (m1n1's own static
+  stride left as a parameter because it is chip-specific (Aura's own static
   tables use different strides for different chips — see the header comment).
 
 **Not modeled, because `cpufreq.c` itself doesn't do it:** any Hz-to-pstate
@@ -93,8 +93,8 @@ powershell -ExecutionPolicy Bypass -File .\Build-Arm64.ps1
 
 ## Provenance and license
 
-`AppleCpuFreqCore.c/.h` is ported from the MIT-licensed m1n1 driver
-(`repos/m1n1/src/cpufreq.c`), via the WindowsASi `apple-cpufreq-core` seam.
+`AppleCpuFreqCore.c/.h` is ported from the MIT-licensed Aura (inherited Asahi m1n1) driver
+(`repos/aura/src/cpufreq.c`), via the WindowsASi `apple-cpufreq-core` seam.
 The KMDF integration layer (`AppleCpuFreq.c/.h`), `.inx`, `.vcxproj`, and
 build script are new glue code, also MIT. No GPL Linux source is copied into
 this driver.

@@ -45,20 +45,20 @@ Each patch must record:
 - any generated inputs, including ACPI source and platform data;
 - reviewer conclusion on license compatibility.
 
-Do not copy GPL Linux or GPL-conjunctive Project Mu driver code into m1n1,
+Do not copy GPL Linux or GPL-conjunctive Project Mu driver code into Aura,
 Windows drivers, or another differently licensed component. Register layouts,
 public bindings, and observed behavior can guide a clean implementation, but
 the clean-room boundary must be documented.
 
 The NT-for-ASi vGIC implementation declares a permissive license but says it
-was inspired by Linux KVM. Before copying it into a deliberately GPL-clean
-m1n1 history, perform a provenance/diff review. If that standard cannot be met,
+was inspired by Linux KVM. Before copying it into a permissive component,
+perform a provenance/diff review. If that standard cannot be met,
 implement the GICv3 behavior from Arm specifications and target traces without
 consulting or line-copying KVM.
 
 ## Binary distribution gate
 
-Before distributing an m1n1 payload, Project Mu FD, U-Boot image, Windows
+Before distributing an Aura payload, Project Mu FD, U-Boot image, Windows
 driver, or combined bundle:
 
 1. generate an inventory of every linked object and embedded data file;

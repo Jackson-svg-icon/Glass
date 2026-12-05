@@ -52,16 +52,16 @@ Linux" below for exactly what changed and why.
 
 | Register | Offset | Source |
 |---|---|---|
-| ULCON | 0x000 | m1n1 `uart_regs.h`; not programmed by this driver (see note below) |
-| UCON | 0x004 | m1n1 `uart_regs.h`; RX-interrupt bits settled against Linux `apple_s5l_serial_startup()` |
-| UFCON | 0x008 | m1n1 `uart_regs.h`; not programmed by this driver (see note below) |
-| UTRSTAT | 0x010 | m1n1 `uart_regs.h`; polled every boot by m1n1's own console; ack grouping settled against Linux |
-| UERSTAT | 0x014 | m1n1 `uart_regs.h`; **now read** -- settled against Linux `s3c24xx_serial_rx_drain_fifo()` |
-| UFSTAT | 0x018 | m1n1 `uart_regs.h`; field layout confirmed byte-for-byte against Linux `s5l_serial_drv_data` |
-| UTXH | 0x020 | m1n1 `uart_regs.h`; written every boot by m1n1's own console |
-| URXH | 0x024 | m1n1 `uart_regs.h` |
-| UBRDIV | 0x028 | m1n1 `uart_regs.h`; written by `uart_setbaud()` every boot |
-| UFRACVAL | 0x02c | m1n1 `uart_regs.h`; unused by every implementation, Linux included |
+| ULCON | 0x000 | Aura `uart_regs.h`; not programmed by this driver (see note below) |
+| UCON | 0x004 | Aura `uart_regs.h`; RX-interrupt bits settled against Linux `apple_s5l_serial_startup()` |
+| UFCON | 0x008 | Aura `uart_regs.h`; not programmed by this driver (see note below) |
+| UTRSTAT | 0x010 | Aura `uart_regs.h`; polled every boot by Aura's own console; ack grouping settled against Linux |
+| UERSTAT | 0x014 | Aura `uart_regs.h`; **now read** -- settled against Linux `s3c24xx_serial_rx_drain_fifo()` |
+| UFSTAT | 0x018 | Aura `uart_regs.h`; field layout confirmed byte-for-byte against Linux `s5l_serial_drv_data` |
+| UTXH | 0x020 | Aura `uart_regs.h`; written every boot by Aura's own console |
+| URXH | 0x024 | Aura `uart_regs.h` |
+| UBRDIV | 0x028 | Aura `uart_regs.h`; written by `uart_setbaud()` every boot |
+| UFRACVAL | 0x02c | Aura `uart_regs.h`; unused by every implementation, Linux included |
 
 MMIO base (T602x / M2 Pro, `/arm-io/uart0`): **0x39b200000**, length
 0x1000, confirmed FOUR independent ways (no literal address lives in the
@@ -84,13 +84,13 @@ driver -- it always comes from ACPI `_CRS` at runtime):
    same length, same raw AIC interrupt number as every other source.
 
 Baud divider (`UBRDIV = ((clock/baud + 7) / 16) - 1`, 24 MHz reference):
-identical in m1n1's `uart_setbaud()`, Mu's independent
+identical in Aura's `uart_setbaud()`, Mu's independent
 `AppleUartSerialPortLib.c` (`AppleSerialPortCalculateBaudRateConfig`), and
 Linux's generic S3C baud-clock path.
 
 ## Settled by Asahi Linux: SAM5250-vs-8900
 
-m1n1's `src/hv_vuart.c` -- the hypervisor's emulation of this exact
+Aura's `src/hv_vuart.c` -- the hypervisor's emulation of this exact
 register block for a Windows guest -- carries an explicit, unresolved
 comment at the `UFSTAT` read path:
 
@@ -123,7 +123,7 @@ s3c24xx_set_bit(port, APPLE_S5L_UCON_RXTO_LEGACY_ENA, S3C2410_UCON);
 ```
 
 `RXTO_LEGACY_ENA` (bit 11, acking to `UTRSTAT` bit 3) does not exist
-anywhere in m1n1's header and was missing from this driver entirely. Linux
+anywhere in Aura's header and was missing from this driver entirely. Linux
 enables both RX-timeout mechanisms defensively because it does not know
 which one a given chip revision actually implements. `apple_serial_build_
 ucon()` now sets all three, matching Linux exactly, and the write-1-to-clear
@@ -137,7 +137,7 @@ Linux also demonstrates TX-interrupt mode works on real hardware (Apple's
 TX IRQ is edge-triggered; Linux "kicks" it by writing the first bytes
 directly, then lets `TXTHRESH` interrupts drive the rest). This driver
 deliberately keeps TX synchronous/polled anyway: `UTRSTAT.TXBE` is real,
-correctly-used status in all four implementations (m1n1,
+correctly-used status in all four implementations (Aura,
 `AppleUartSerialPortLib`, Linux, this driver), so polling it remains
 correct -- just less efficient under sustained heavy write load than
 Linux's interrupt-driven TX. That is a deliberate simplicity tradeoff, not
@@ -311,8 +311,8 @@ path is actually doing the work -- check them on the first real boot.
 
 ## Provenance files (read, not modified, by this driver)
 
-- `~/Developer/m1n1/src/uart_regs.h`, `~/Developer/m1n1/src/uart.c`,
-  `~/Developer/m1n1/src/hv_vuart.c` (MIT).
+- `~/Developer/aura/src/uart_regs.h`, `~/Developer/aura/src/uart.c`,
+  `~/Developer/aura/src/hv_vuart.c` (MIT).
 - `~/Developer/Asahi/repos/linux-asahi` (GPL-2.0; sparse checkout --
   `drivers/tty/serial/samsung_tty.c` and `include/linux/serial_s3c.h`
   were read via `git show HEAD:<path>` rather than a materialized working
@@ -325,7 +325,7 @@ path is actually doing the work -- check them on the first real boot.
   history) -- read only; not modified, and not owned by this driver.
 
 `drivers/AppleUart/` (a different driver, targeting `ACPI\NTAS0022` /
-T6050's `/arm-io/uartN` + dockchannel variants) shares the same m1n1
+T6050's `/arm-io/uartN` + dockchannel variants) shares the same Aura
 provenance but is a separate, pre-existing scaffold owned by another
 agent; nothing in that directory was read into this implementation beyond
 confirming the register map matched independently.
@@ -359,9 +359,9 @@ is the pure logic that glue delegates every completion-ownership decision
 to, which is where the actual correctness risk in a cancel-safe pended I/O
 path lives.
 
-## The m1n1 `hv_xfer` bulk channel (design note)
+## The Aura `hv_xfer` bulk channel (design note)
 
-This driver hosts a second, unrelated feature: the Windows end of m1n1's
+This driver hosts a second, unrelated feature: the Windows end of Aura's
 `hv_xfer` bulk host<->guest data channel. It shares the devnode and nothing
 else -- it touches no UART register, no ring, no timer, and no interrupt.
 
@@ -380,8 +380,8 @@ page. The guest writes one command word; that single trap parks the vCPU in
 window instead of one per byte. Measured on this J414s, three consecutive
 `hv.xfer_selftest()` runs: **10.6 MB/s write, 23.3 MB/s read**.
 
-The full hypervisor-side specification is `m1n1/docs/hv-bulk-xfer.md`; the ABI
-is `m1n1/src/hv_xfer.h`.
+The full hypervisor-side specification is `aura/docs/hv-bulk-xfer.md`; the ABI
+is `aura/src/hv_xfer.h`.
 
 ### Where it lives, and why here
 
@@ -417,20 +417,20 @@ An unmapped guest physical address does not read as all-ones on this platform.
 `hv_exc_proxy(EXC_SYNC)` parks the vCPU in the hypervisor shell. There is no
 way to make the first read of the doorbell safe from inside Windows.
 
-The doorbell only exists on a boot where the operator ran m1n1 with
+The doorbell only exists on a boot where the operator ran Aura with
 `NTASI_HV_XFER=1`. A registry value persists across *all* boots, so it would
 silently re-arm that hazard on every later boot where the channel was not
 enabled -- a driver that stalls the machine at start, on a machine whose
 recovery path is the very console this driver serves.
 
 So the base arrives only in `IOCTL_APPLE_HVXFER_ATTACH`, from an operator who
-watched m1n1 print it this boot. Nothing in this module touches MMIO until then.
+watched Aura print it this boot. Nothing in this module touches MMIO until then.
 That is the entire safety interlock, and it is why there is no registry knob.
 
 ### Discovery: the window is guest-owned, via `CMD_SET_WINDOW`
 
 The channel offers two windows. This driver uses the guest-owned one by
-default and treats m1n1's own window as a fallback behind an explicit flag.
+default and treats Aura's own window as a fallback behind an explicit flag.
 
 *Guest-owned (default).* `MmAllocateContiguousMemorySpecifyCacheNode(size, 0,
 MAXLONGLONG, 0, MmCached, MM_ANY_NODE_OK)`, then `MmGetPhysicalAddress()`, then
@@ -463,7 +463,7 @@ driver does not own.
 This is the decision that can corrupt data silently, so it is stated
 explicitly.
 
-m1n1 maps all DRAM Normal write-back at EL2 (`mmu_add_default_mappings`), and
+Aura maps all DRAM Normal write-back at EL2 (`mmu_add_default_mappings`), and
 `hv_map_hw()`'s stage-2 entry leaves the guest free to pick its own attributes.
 There is no S2FWB, so for the combined stage-1/stage-2 attribute **the guest's
 choice wins**.
@@ -490,7 +490,7 @@ is memory Windows itself allocated.
 
 ### Access widths: 32 bits, always
 
-`handle_xfer()` in m1n1 returns false for any doorbell access that is not 4 or
+`handle_xfer()` in Aura returns false for any doorbell access that is not 4 or
 8 bytes wide, that is unaligned, or that runs off the end of `NAME`. A hook
 returning false ends in `hv_exc_proxy(EXC_SYNC)` -- the guest parks in the
 hypervisor shell and the machine needs a human.
@@ -499,14 +499,14 @@ So the sequencer issues 32-bit `READ_REGISTER_ULONG`/`WRITE_REGISTER_ULONG` and
 nothing else, including into `NAME`, which is written as 16 word stores rather
 than the 64 byte stores the doc's example uses (also 48 fewer VM exits). The
 host tests record the offset of every access the sequencer makes and assert the
-properties m1n1 would fault on; `tests/run-host-tests.sh` additionally greps
+properties Aura would fault on; `tests/run-host-tests.sh` additionally greps
 `AppleHvXfer.c` for any sub-word register accessor and fails the build if one
 appears.
 
 ### Blocking, IRQL and serialisation
 
 The `CMD` store blocks for the whole host round trip -- tens of milliseconds
-for a full window. m1n1 compensates `CNTVOFF_EL2` across the stall
+for a full window. Aura compensates `CNTVOFF_EL2` across the stall
 (`hv_exc.c`), so Windows does not see the time pass, but the store still must
 not happen at raised IRQL or under a spin lock.
 
@@ -537,7 +537,7 @@ without a lock.
 | A command fails at runtime | Negative `Status` in the completion. Nothing is left inconsistent; the next `OPEN` resets the stream. |
 | Guest crashes mid-transfer | Host leaves a visible `<name>.part`, never a truncated file that looks complete. Reopening the tag drops the stale stream, so a retry just works. |
 | Device removed / driver unloaded | `EvtDeviceReleaseHardware` issues `RESET_WINDOW` **before** freeing the buffer, so EL2 never keeps a pointer into memory Windows has reused. |
-| **Operator attaches on a boot where m1n1 did not map the doorbell** | **The vCPU parks in the hypervisor shell.** Unavoidable and unmitigable from inside Windows; the interlock is that the base must be supplied explicitly, per session. |
+| **Operator attaches on a boot where Aura did not map the doorbell** | **The vCPU parks in the hypervisor shell.** Unavoidable and unmitigable from inside Windows; the interlock is that the base must be supplied explicitly, per session. |
 
 The vUART path is untouched throughout. If anything above fails, the console
 and the existing push path work exactly as before.
@@ -559,8 +559,8 @@ bookkeeping is the only thing that knows which buffer it owns.
 
 `tests/AppleHvXferCoreTests.c` is mostly a **simulator of the other end**:
 `sim_read_reg`/`sim_write_reg`/`sim_execute` are transcribed from
-`m1n1/src/hv_xfer.c` and `sim_host_*` from
-`proxyclient/m1n1/hv/xfer.py`, including the parts that refuse things. The
+`aura/src/hv_xfer.c` and `sim_host_*` from
+`proxyclient/aura/hv/xfer.py`, including the parts that refuse things. The
 sequencer is then driven against it for a 300 KB multi-chunk `GET` and a 200 KB
 `PUT` and every byte is compared -- because the expensive failure here is not a
 crash, it is a driver package that arrives with its bytes in the wrong place and
@@ -568,7 +568,7 @@ then gets installed. A test that only checked return codes would not catch a
 window-offset bug.
 
 `tests/check-hvxfer-abi-parity.py` re-derives all 40 ABI constants, both
-feature bits and the window cap from m1n1's own `src/hv_xfer.h` and
+feature bits and the window cap from Aura's own `src/hv_xfer.h` and
 `src/hv_xfer.c` and fails on any drift. It is skipped, not failed, when that
 tree is absent.
 
@@ -576,9 +576,9 @@ tree is absent.
 
 Preconditions, both of which are easy to get wrong:
 
-* **The boot profile must pin an m1n1 that actually contains `hv_xfer`.**
+* **The boot profile must pin an Aura build that actually contains `hv_xfer`.**
   `ntasi-hw-tools/boot-xfer-test.sh` already exports `NTASI_HV_XFER=1`, but its
-  m1n1 pin is `5e6a9067` -- which is the *parent* of `f517d363`, the commit that
+  Aura pin is `5e6a9067` -- which is the *parent* of `f517d363`, the commit that
   adds `src/hv_xfer.c`. With that pin `hv.attach_xfer()` does not exist, the
   module's `try` catches it, and the boot proceeds silently without a channel.
   Move the pin (and the manifest) to `f517d363` or later.
@@ -622,7 +622,7 @@ Invoke-HvXfer.ps1 ping
 ```
 
 `attach` allocates the contiguous window and binds it with `SET_WINDOW`; watch
-m1n1 print `hv_xfer: window bound to guest buffer 0x... (phys 0x...) +0x100000`
+Aura print `hv_xfer: window bound to guest buffer 0x... (phys 0x...) +0x100000`
 and check that the physical address matches the `window=` the client reports.
 `ping` should answer `host protocol version 1`, and `info` should now show
 `features=0x3` -- bit 0 set means a host answered.

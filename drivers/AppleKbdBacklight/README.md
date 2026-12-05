@@ -38,7 +38,7 @@ tables and the driver would disagree about the platform.
 ## Driver behavior
 
 - D0 entry raises the firmware-described optional parent and FPWM leaf to ACTIVE with
-  the exact m1n1 read-modify-write-poll sequence (shared `ApplePmgrCore`
+  the exact Aura read-modify-write-poll sequence (shared `ApplePmgrCore`
   seam), bounded at 10000 polls.  Any failure (`DEV_DISABLE`, `PARENT_OFF`,
   timeout) fails D0 entry **before** the first FPWM register access, because
   touching an unpowered Apple SoC block can hang the fabric.

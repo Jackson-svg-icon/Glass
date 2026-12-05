@@ -24,20 +24,20 @@ reference; what still genuinely needs hardware is listed at the end.
 
 ## Layered modules
 
-- **`AppleSmcCore.c/.h`** — message/key codec, ported from m1n1
+- **`AppleSmcCore.c/.h`** — message/key codec, ported from Aura (inherited Asahi m1n1)
   `src/smc.c` (MIT). Field masks, the seven message types, id sequencing,
   INITIALIZE/WRITE_KEY builders, result parsing, 4CC key codec, plus the
   read-side builders (READ_KEY / GET_KEY_BY_INDEX / GET_KEY_INFO) pinned
-  against m1n1's own Python reference (`proxyclient/m1n1/fw/smc.py`) and
+  against Aura's own Python reference (`proxyclient/aura/fw/smc.py`) and
   cross-checked against Linux `drivers/mfd/macsmc.c` (linux-asahi
   `030248d39b401c94695c9f7df2fed630d35120cd`, `:146-148`, `:202`, `:214`).
   **Host-tested** (`tests/AppleSmcCoreTests.c`).
 
 - **`AppleSmcSessionCore.c/.h`** — the SMC-flavoured RTKit session:
-  m1n1's boot shape (IOP INIT, HELLO [11,12], multi-message EPMAP with
+  Aura's boot shape (IOP INIT, HELLO [11,12], multi-message EPMAP with
   acknowledgements, system-endpoint starts, IOP/AP power-on), the **SRAM
   buffer policy** (every coprocessor buffer must be IOP-provided and lie
-  inside the SRAM aperture — m1n1 `rtkit.c:371-379`, Linux
+  inside the SRAM aperture — Aura `rtkit.c:371-379`, Linux
   `macsmc.c:307-332`; a zero or out-of-window address fails closed, and
   no reply is sent for accepted grants), endpoint 0x20 start,
   SMC_INITIALIZE with shared-memory capture *validated against the SRAM
@@ -94,8 +94,8 @@ tools/driver package smc-gpio          # builds/signs BOTH drivers' packages
 ## What still needs hardware (nothing here is provable offline)
 
 - Whether the RTKit management handshake proceeds exactly as pinned when
-  Windows attaches to the SMC in whatever state m1n1 + Mu leave it
-  (m1n1's own comment: the INIT wakeup "can be sent unconditionally").
+  Windows attaches to the SMC in whatever state Aura + Mu leave it
+  (Aura's own comment: the INIT wakeup "can be sent unconditionally").
 - The shared-memory address the real SMC returns, and its containment in
   the published SRAM window.
 - Stability of reads: 100 iterations of `#KEY`/battery keys (Stage 1 exit
@@ -106,7 +106,7 @@ tools/driver package smc-gpio          # builds/signs BOTH drivers' packages
 ## Provenance and license
 
 `AppleSmcCore` and the session protocol are ported from the MIT-licensed
-m1n1 (`src/smc.c`, `src/rtkit.c`, `proxyclient/m1n1/fw/smc.py`), with
+Aura (`src/smc.c`, `src/rtkit.c`, `proxyclient/aura/fw/smc.py`), with
 Linux `drivers/mfd/macsmc.c` (linux-asahi
 `030248d39b401c94695c9f7df2fed630d35120cd`) as the cross-check for the
 read-side shapes and the SRAM policy. All code in this directory is MIT.

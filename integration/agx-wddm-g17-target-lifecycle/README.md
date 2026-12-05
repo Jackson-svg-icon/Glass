@@ -11,9 +11,9 @@ Only after retirement and preflight does a changed shape clear the target/TPC/de
 From this checkout, use the existing cached Python environment:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 /path/to/aurora-silicon/m1n1/.venv/bin/python3 integration/agx-wddm-g17-target-lifecycle/run.py --output build/target-lifecycle/replay-new --mutants
-PYTHONDONTWRITEBYTECODE=1 /path/to/aurora-silicon/m1n1/.venv/bin/python3 integration/agx-wddm-g17-first-compute/run.py --output build/target-lifecycle/cold-new --no-mutants
-PYTHONDONTWRITEBYTECODE=1 /path/to/aurora-silicon/m1n1/.venv/bin/python3 integration/agx-wddm-g17-shared-aperture/native.py --out build/target-lifecycle/native-new
+PYTHONDONTWRITEBYTECODE=1 /path/to/aurora-silicon/aura/.venv/bin/python3 integration/agx-wddm-g17-target-lifecycle/run.py --output build/target-lifecycle/replay-new --mutants
+PYTHONDONTWRITEBYTECODE=1 /path/to/aurora-silicon/aura/.venv/bin/python3 integration/agx-wddm-g17-first-compute/run.py --output build/target-lifecycle/cold-new --no-mutants
+PYTHONDONTWRITEBYTECODE=1 /path/to/aurora-silicon/aura/.venv/bin/python3 integration/agx-wddm-g17-shared-aperture/native.py --out build/target-lifecycle/native-new
 ```
 
 Output paths must be new. Native build requires a clean local commit. The first replay compiles actual boot/job/mapper cores and extracts the complete actual AgxwG17rPublish function. Its OS types, logging and KMD object-check boundary are modeled; the publication body, target preparation, mapping and retirement are production code. Existing firmware scheduling and VDM/compute effects are modeled and never prove shader execution or large-surface raster correctness. The fixtures use explicit geometry/layout arithmetic and captured 256×256 command streams. They exercise lifecycle at 64×64 and 2048×1536, not hardware rendering conformance at those sizes.

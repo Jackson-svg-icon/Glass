@@ -6,7 +6,7 @@ TPS6598x USB-PD/Type-C controller sit on, so it gates both power sequencing
 and USB-C bring-up (driver #8 in the WindowsASi porting map).
 
 This directory follows the shape established by `AppleSpiHid`/`AppleSpi3Diag`:
-a portable, host-tested "core" module holding the Asahi/m1n1-derived protocol
+a portable, host-tested "core" module holding the Asahi/Aura/m1n1-derived protocol
 logic, plus a thin KMDF skeleton that is expected to wire that core up to real
 hardware later.
 
@@ -14,10 +14,10 @@ hardware later.
 
 Ported essentially verbatim (same function names, same logic, same constants)
 from the WindowsASi seam `apple-spmi-core`, which is itself ported from the
-MIT-licensed m1n1 driver (`repos/m1n1/src/spmi.c`, `spmi.h`). Pure C11, no
+MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/spmi.c`, `spmi.h`). Pure C11, no
 MMIO/UEFI/WDK dependencies.
 
-m1n1's `spmi.c` drives the peripheral through three MMIO registers per
+Aura's `spmi.c` drives the peripheral through three MMIO registers per
 instance (status, 32-bit command/TX-FIFO word, 32-bit reply/RX-FIFO word).
 Every transfer is `raw_command()`: write one command word, optionally stream
 payload bytes, then read and validate one reply word. This seam models:
@@ -25,7 +25,7 @@ payload bytes, then read and validate one reply word. This seam models:
 - the command-word and reply-word field layouts (`cmd_extra_mask`,
   `cmd_active_mask`, `cmd_addr_mask`, `cmd_opcode_mask`, and the four
   `reply_*_mask` fields), which are identical across both SPMI generations
-  m1n1 supports, pinned with `_Static_assert`s against their literal hex
+  Aura supports, pinned with `_Static_assert`s against their literal hex
   values;
 - all twelve wire opcode constants (`SPMI_OPC_RESET`, `_SLEEP`, `_SHUTDOWN`,
   `_WAKEUP`, `_SLAVE_DESC`, `_EXT_WRITE`, `_EXT_READ`, `_EXT_WRITEL`,
@@ -33,7 +33,7 @@ payload bytes, then read and validate one reply word. This seam models:
 - the per-generation register map (`ntasi_spmi_regs_gen1` /
   `ntasi_spmi_regs_gen4`): register offsets and status-word empty/count masks,
   which *do* differ between generations — selecting between them is left to
-  the caller (the ADT `gen` property in m1n1; the runtime driver here), not
+  the caller (the ADT `gen` property in Aura; the runtime driver here), not
   hard-coded;
 - command-word encoders for every shape `spmi.c` itself builds (reset/sleep/
   shutdown/wakeup, `reg0_write`, `ext_read`/`ext_write`, `ext_read_long`/
@@ -53,7 +53,7 @@ gen1 vs. gen4 in the first place; the TX-FIFO drain/leftover-RX-data handling
 and `wait_rx_fifo()` timeout loop; payload byte streaming into/out of the
 command/reply FIFO words; and field layouts for `SPMI_OPC_SLAVE_DESC`/
 `_WRITE`/`_READ`, which `spmi.c` defines but never itself constructs a command
-for (only m1n1's Python reference does) — so no `extra`-field packing
+for (only Aura's Python reference does) — so no `extra`-field packing
 convention is guessed for them here.
 
 Run the host tests:
@@ -105,6 +105,6 @@ a hardware constant the seam itself left unresolved.
 ## Provenance and license
 
 `AppleSpmiCore.c`/`.h` are ported from the WindowsASi seam `apple-spmi-core`,
-itself ported from the MIT-licensed m1n1 driver `repos/m1n1/src/spmi.c`,
+itself ported from the MIT-licensed Aura (inherited Asahi m1n1) driver `repos/aura/src/spmi.c`,
 `spmi.h`. All new glue code in `AppleSpmi.c`/`.h`/`.inx`/`.vcxproj` is
 original and MIT-licensed.

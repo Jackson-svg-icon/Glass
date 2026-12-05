@@ -12,7 +12,7 @@ command ever reaches real hardware.
   **verbatim** from `~/Developer/WindowsASi/src/apple-tps6598x-core/
   apple_tps6598x.{c,h}` (only the file names and the self-include changed;
   every identifier, comment, and the MIT SPDX header are untouched). Ported
-  from the MIT-licensed m1n1 driver (`repos/m1n1/src/tps6598x.c`,
+  from the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/tps6598x.c`,
   `tps6598x.h`) — the second half of driver #8 in
   `the driver roadmap` ("SPMI + tps6598x PMU/PD"); the SPMI
   transport codec itself is `apple-spmi-core` (a separate driver directory,
@@ -105,7 +105,7 @@ KMDF build itself is **unverified-on-host**.
 `AppleTypeCCore.c/.h` is ported, with its MIT SPDX header and m1n1
 provenance comments intact, from
 `~/Developer/WindowsASi/src/apple-tps6598x-core/` (itself ported from the
-MIT-licensed m1n1 `tps6598x.c`/`tps6598x.h`). All new glue in
+MIT-licensed Aura (inherited Asahi m1n1) `tps6598x.c`/`tps6598x.h`). All new glue in
 `AppleTypeC.c/.h`, the `.inx`, and the build scripts is original and
 licensed MIT. This driver is **not production-ready**: it proves the
 register/command contract on the host and detects the ACPI-assigned I2C

@@ -13,7 +13,7 @@ AURORADBG_TARGET=j414s
 target manifest owns:
 
 - boot runner and artifact roots;
-- generic m1n1 and Mu builder paths;
+- generic Aura and Mu builder paths;
 - default Mu profile and required features;
 - USB port numbers and Windows MMIO aliases;
 - MTP staging alias geometry;

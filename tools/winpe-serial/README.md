@@ -5,7 +5,7 @@ full Windows, opens `COM1`, and starts a native ARM64 command server. It works
 with a plain WinPE image through `cmd.exe`; if WinPE-PowerShell is installed,
 the same server also accepts PowerShell scripts.
 
-The channel is designed for a noisy m1n1 vUART rather than a reliable terminal:
+The channel is designed for a noisy Aura vUART rather than a reliable terminal:
 
 - every command and response frame is authenticated with HMAC-SHA256 using a
   per-image 256-bit key and a fresh boot nonce;

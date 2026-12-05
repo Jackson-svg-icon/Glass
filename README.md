@@ -83,7 +83,7 @@ See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.
 
 ## Provenance, licensing, and contributing
 
-Acceptable inputs include Asahi/Aurora Linux sources, upstream `aura`/`m1n1`/Mu
+Acceptable inputs include Asahi/Aurora Linux sources, upstream `aura`/Mu/Mesa
 work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware traces from
 project-owned Macs. Leaked source, private Apple documentation, and proprietary
 blobs are never accepted.
@@ -96,5 +96,5 @@ Original contributions in this repository are MIT-licensed by default; per-file
 ## Project relationship
 
 AuroraSilicon is independent experimental work, not an official Asahi Linux or
-NT-for-ASi product. Thanks to Asahi Linux, NT-for-ASi, Project Mu, TianoCore,
-and all contributors testing hardware, traces, and reviews.
+NT-for-ASi product. Thanks to Asahi Linux, NT-for-ASi, Aura, Project Mu,
+TianoCore, and all contributors testing hardware, traces, and reviews.

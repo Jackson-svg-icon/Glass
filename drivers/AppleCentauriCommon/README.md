@@ -61,14 +61,14 @@ here was measured on J813 hardware** — the machine cannot enumerate the part
 | Label | Means |
 |---|---|
 | **MEASURED** | Read directly on the build host, or decoded out of J813's own ADT / the J813 IPSW. |
-| **UPSTREAM** | Read from Asahi/m1n1 source. Strong evidence, not a measurement of *this* machine. |
+| **UPSTREAM** | Read from Asahi/Aura source. Strong evidence, not a measurement of *this* machine. |
 | **DERIVED** | Arithmetic or inference from the above, with the inputs shown. |
 | **UNKNOWN** | Not established. Named so it stays named. |
 
 ### 1.1 Sources, all read at the paths below on the build host
 
 - J813 ADT: `OtherResources/IPSW-T8142-25G76/DeviceTree.j813ap.bin`
-  (423,660 bytes, 503 nodes), decoded with `m1n1/proxyclient/m1n1/adt.py`.
+  (423,660 bytes, 503 nodes), decoded with `aura/proxyclient/aura/adt.py`.
 - J813 IPSW: `OS Images/apple/UniversalMac_26.6.1_25G76_Restore.ipsw`
   (macOS 26.6.1 / 25G76), `BuildManifest.plist` j813ap identity.
 - J813 kernelcache:
@@ -197,8 +197,8 @@ Also present: `manual-enable`, `keep-root-port-on`,
 DERIVED, and important for anyone porting the J414s work: the three Centauri
 functions' DART mappers carry **no fixed `reg`** (no hard-coded stream ID) —
 only `vm-force`. Stream IDs are requested at runtime through
-`function-dart_request_sid`. This differs from the BCM4388 path, where m1n1
-installs a fixed RID2SID mapping (`m1n1/src/pcie.c`,
+`function-dart_request_sid`. This differs from the BCM4388 path, where Aura
+installs a fixed RID2SID mapping (`aura/src/pcie.c`,
 `BCM4388_WIFI_RID2SID 0x80010100`). The J414s handoff design does not carry
 over unchanged.
 
@@ -218,7 +218,7 @@ MEASURED, `/arm-io/dart-apcie0`.
 
 `dart,t8110` is the variant `drivers/AppleDart` already implements
 (`AppleDartT8110DomainCore.c`, `AppleDartT8110HandoffMmioCore.h`) and that
-`m1n1/proxyclient/m1n1/hw/dart8110.py` drives. That code is directly reusable.
+`aura/proxyclient/aura/hw/dart8110.py` drives. That code is directly reusable.
 
 ## 4. Transport: ACIPC
 

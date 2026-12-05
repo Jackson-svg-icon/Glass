@@ -3,7 +3,7 @@
 J804 is the MacBook Pro with the T8152 SoC. Windows on J804 runs as
 the only guest of an EL2 hypervisor carrier, not on bare metal, and it is
 not selected through `abg`: there is no `target.json` here, because
-`aurora.target.v2` assumes an m1n1 + Mu boot runner and J804 boots through
+`aurora.target.v2` assumes an Aura + Mu boot runner and J804 boots through
 the carrier and its own session scripts instead.
 
 | Path | What |

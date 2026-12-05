@@ -67,5 +67,5 @@ tools/driver package aop-audio
 ```
 
 No Apple firmware is stored here. Wire formats are clean-room C
-reimplementations of documented Asahi/m1n1 behavior; see source headers and
+reimplementations of documented Asahi/Aura behavior; see source headers and
 `LICENSES.md` for provenance.

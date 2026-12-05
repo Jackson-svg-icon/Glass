@@ -12,7 +12,7 @@ behavior; the GPL Linux driver was read as behavioral reference only, no
 code copied.**
 
 `AppleGpioCore.c/.h` was written from scratch for this repository. There is
-no MIT-licensed m1n1 source to port: `repos/m1n1/src` has no general
+no MIT-licensed Aura (inherited Asahi m1n1) source to port: `repos/aura/src` has no general
 GPIO/pinctrl driver (checked 2026-07-24; `dcp.c`'s SMC-GPIO power-enable
 helper is a narrow, different mechanism that never touches this register).
 The register model was derived by reading the GPL-2.0-only Asahi Linux

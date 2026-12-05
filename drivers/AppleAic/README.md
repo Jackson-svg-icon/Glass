@@ -10,7 +10,7 @@ contains no PnP project.
 - AIC2: T6000-family layout, CSRT, event, and Fast-IPI model.
 - AIC3: multi-die layout, CSRT, event, mask, and EOI model.
 - Native normalization: one validated interface over the three CSRT payloads.
-- vGIC: m1n1 EL2 list-register, distributor/redistributor, SGI, MADT, and GTDT
+- vGIC: Aura EL2 list-register, distributor/redistributor, SGI, MADT, and GTDT
   models for the emulated-GIC boot path.
 
 Platform files are fixtures for named machines, not generic defaults. Real
@@ -30,7 +30,7 @@ Windows deployment status.
   and runtime components.
 - `aic_native*.c`, `.h`: shared validation, target, transport, and doorbell
   contracts.
-- `vgic_*.c`, `.h`: m1n1 emulated-GIC models and ACPI tables.
+- `vgic_*.c`, `.h`: Aura emulated-GIC models and ACPI tables.
 - `emit_*.c`: offline CSRT/MADT/GTDT emitters.
 - `tests/`: strict-warning and sanitizer acceptance suites.
 

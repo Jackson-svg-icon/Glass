@@ -33,4 +33,4 @@ drivers/AppleDapf/tests/run-host-tests.sh
 powershell -ExecutionPolicy Bypass -File drivers/AppleDapf/Build-Arm64.ps1
 ```
 
-The portable implementation is MIT-derived from m1n1.
+The portable implementation is MIT-derived from Aura (inherited Asahi m1n1).

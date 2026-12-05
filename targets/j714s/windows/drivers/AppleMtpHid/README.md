@@ -77,7 +77,7 @@ index 1 is used, whose parent TX/RX status bits are 2 and 3.
 ## Preboot ownership contract
 
 The driver deliberately starts at the DockChannel protocol boundary. Before
-Windows probes `NTAS0050`, firmware or m1n1 must:
+Windows probes `NTAS0050`, firmware or Aura must:
 
 - initialize MTP DAPF and the MTP DART stream used by ASC shared memory;
 - boot the MTP ASC/helper and leave it running across ExitBootServices;
@@ -191,8 +191,8 @@ The Visual Studio/WDK equivalent is `AppleMtpHid.vcxproj`. Both builds link
 
 ## Protocol provenance
 
-- m1n1 `proxyclient/m1n1/fw/mtp.py` and
-  `proxyclient/m1n1/hw/dockchannel.py` (MIT).
+- Aura `proxyclient/aura/fw/mtp.py` and
+  `proxyclient/aura/hw/dockchannel.py` (MIT).
 - Asahi Linux `drivers/soc/apple/dockchannel.c` and
   `drivers/hid/dockchannel-hid/dockchannel-hid.c`, plus the MTP parser and
   sensor-geometry handling in `drivers/hid/hid-magicmouse.c`, at pinned commit

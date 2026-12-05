@@ -34,7 +34,7 @@ names `afe-reset` and `stm-reset` the same way Asahi does; opaque INIT token
 values are echoed to firmware but are not treated as stable board IDs. It does
 not contain target MMIO addresses or derive physical pins from names.
 
-Before Windows starts the device, firmware or m1n1 must leave MTP/DART and the
+Before Windows starts the device, firmware or Aura must leave MTP/DART and the
 ASC running, release DockChannel ownership, preserve pending INIT messages, and
 retain the firmware-staging mapping.
 
@@ -63,5 +63,5 @@ tools/driver package mtp-hid
 tools/driver verify mtp-hid
 ```
 
-Transport formats follow m1n1 and Asahi; the Windows-visible collection follows
+Transport formats follow Aura and Asahi; the Windows-visible collection follows
 Microsoft's Precision Touchpad contract.

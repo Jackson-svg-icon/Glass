@@ -2,7 +2,7 @@
 
 ARM64 KMDF scaffold for the Apple Silicon serial UART (`ACPI\NTAS0022`). This
 is a bring-up skeleton, not a working serial driver: the portable wire-level
-codec is host-tested and verified against its m1n1 source, but the KMDF
+codec is host-tested and verified against its Aura source, but the KMDF
 integration that would actually talk to hardware is stubbed and honestly
 marked as such (see "Status" below).
 
@@ -11,7 +11,7 @@ marked as such (see "Status" below).
 `AppleUartCore.c`/`.h` are copied verbatim (MIT SPDX header and m1n1
 provenance comments intact) from the host-testable seam at
 `~/Developer/WindowsASi/src/apple-uart-core/`, itself ported from the
-MIT-licensed m1n1 drivers `repos/m1n1/src/uart.c` + `uart_regs.h` and
+MIT-licensed Aura (inherited Asahi m1n1) drivers `repos/aura/src/uart.c` + `uart_regs.h` and
 `dockchannel_uart.c`. No MMIO/UEFI/WDK dependency lives in the core module —
 it is pure register bit-layout and arithmetic, so the same verified code can
 back a Windows driver, an EFI bootloader console, or a firmware.
@@ -46,7 +46,7 @@ Left entirely to the runtime, and *not* implemented by this scaffold:
 - **which variant a given ACPI node is** — a bare `ACPI\NTAS0022` match does
   not distinguish s5l from dockchannel; that requires the real T6050
   ADT/firmware description;
-- any transmit/receive timing, retry, or interrupt strategy — m1n1 itself
+- any transmit/receive timing, retry, or interrupt strategy — Aura itself
   only busy-polls at boot, so there is no timeout/backoff constant to port.
 
 ## Status: hardware-gated stubs (`NEEDS-HARDWARE`)
@@ -87,4 +87,4 @@ Strict warnings (`-Wall -Wextra -Wpedantic -Wconversion -Werror`) for
 Pins the s5l baud-divider math (including the documented 115200/9600/750000/
 1500000 cases and the fail-closed zero-baud case), `UTRSTAT`/`UFSTAT`
 decoding, and the dockchannel tx-free/rx-count/rx-byte logic against the
-upstream m1n1 behavior.
+Aura behavior.

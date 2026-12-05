@@ -36,6 +36,7 @@ The first request starts the user daemon. `abg service stop` drains and exits;
 abg status
 abg events --follow --timeout 60
 
+# Aura EL2 hypervisor / bootloader commands (legacy CLI subcommand name `m1n1`)
 abg m1n1 methods
 abg m1n1 call p read32 0x23b100000
 abg m1n1 doctor
@@ -70,7 +71,7 @@ All commands return JSON. The dense command contract is in
 ## Build and boot model
 
 `boot prepare` fingerprints all three source trees, reuses matching sealed
-artifacts, and builds only changed or missing m1n1/Mu components. It does not
+artifacts, and builds only changed or missing Aura/Mu components. It does not
 touch hardware. `--force-build` explicitly discards the cache decision.
 
 The selected `targets/<target>/target.json` supplies builder paths, artifact
@@ -79,7 +80,7 @@ receive the target explicitly and seal it into their manifests. Legacy J414s
 script and manifest names remain readable during migration.
 
 `boot windows` prepares, launches, streams state, and succeeds only after the
-Windows agent announces readiness. The daemon keeps the run_guest PTY, m1n1
+Windows agent announces readiness. The daemon keeps the run_guest PTY, Aura
 control socket, and vUART under one owner. Events and boot logs are retained
 under `~/Library/Application Support/AuroraDbg/logs` with bounded rotation.
 
@@ -108,12 +109,12 @@ routed port.
 - `proxy` uses the managed hypervisor transfer path.
 - Host pulls use exclusive creation and never overwrite evidence.
 
-Managed hypervisor calls interrupt through m1n1's supported API and execute on
+Managed hypervisor calls interrupt through Aura's supported API and execute on
 the paused HV thread. No command text is injected into a REPL.
 
 Debugger options:
 
-- `abg hv gdb start` — m1n1 EL1/EL2 GDB server
+- `abg hv gdb start` — Aura EL1/EL2 GDB server
 - `abg windows kd start --port 50000` — exclusive raw vUART KD bridge
 - `abg windbg start` — headless DbgEng client in the debugger VM
 
@@ -132,7 +133,7 @@ sudo make -C native/vdm install
 ```
 
 Managed Windows shutdown waits for an OS-originated PSCI boundary, performs
-recovery, and chainloads the latest verified m1n1 artifact. A fault or failed
+recovery, and chainloads the latest verified Aura artifact. A fault or failed
 recovery remains a nonzero outcome.
 
 ## Verification policy

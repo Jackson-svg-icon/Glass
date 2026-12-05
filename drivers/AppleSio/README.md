@@ -13,10 +13,10 @@ Unlike the other RTKit-endpoint drivers in this porting effort (SMC, NVMe),
 on the host/bootloader side, **before** RTKit is started: it walks a fixed
 table of "copy rules", copies firmware configuration bytes out of Apple
 Device Tree (ADT) properties into a handful of page-granular DMA mappings,
-and emits a flat list of `(key, value)` firmware parameters. m1n1 hands both
+and emits a flat list of `(key, value)` firmware parameters. Aura hands both
 the mapping list and the parameter list to the OS via FDT properties
 (`sio-firmware-data@...`, `apple,sio-firmware-params`) — see
-`repos/m1n1/src/kboot.c:2123-2187`, `dt_set_sio_fwdata()`. The RTKit
+`repos/aura/src/kboot.c:2123-2187`, `dt_set_sio_fwdata()`. The RTKit
 handshake and DMA-descriptor programming that actually *use* this data at
 runtime live in the OS-side SIO driver (Linux
 `drivers/soc/apple/apple-sio.c`), not in `sio.c` — there is no "SIO message
@@ -25,7 +25,7 @@ subtype" to model because `sio.c` sends no messages at all.
 ## Provenance
 
 `AppleSioCore.c` / `AppleSioCore.h` are ported, MIT-licensed, from the
-MIT-licensed m1n1 driver `repos/m1n1/src/sio.c` / `sio.h`. Every constant,
+MIT-licensed Aura (inherited Asahi m1n1) driver `repos/aura/src/sio.c` / `sio.h`. Every constant,
 struct, and arithmetic expression is copied verbatim from the WindowsASi
 `apple-sio-core` seam, itself checked line by line against `sio.c`; see the
 citations inline. SIO rides on RTKit (`../apple-rtkit-core` in the seam
@@ -46,7 +46,7 @@ standalone and depends on nothing else.
   truncation;
 - the page-granular bump-allocator/merge placement math
   (`alloc_mapped_data()` / `mapping_fixup()`, `sio.c:16-51`), including the
-  `MERGE_SIO_FWDATA` slack-reuse heuristic m1n1 builds with by default.
+  `MERGE_SIO_FWDATA` slack-reuse heuristic Aura builds with by default.
 
 **Hardware-gated work** (`AppleSio.c`'s `AppleSioEvtPrepareHardware`):
 

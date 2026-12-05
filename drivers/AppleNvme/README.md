@@ -54,5 +54,5 @@ tools/driver build nvme
 tools/driver verify nvme -- build/apple-nvme-readonly-stage
 ```
 
-Core code is MIT-derived from m1n1 and cross-checked against Asahi's maintained
+Core code is MIT-derived from Aura (inherited Asahi m1n1) and cross-checked against Asahi's maintained
 Apple NVMe implementation.

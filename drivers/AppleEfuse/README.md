@@ -14,7 +14,7 @@ behavior; the GPL Linux driver was read as behavioral reference only, no
 code copied.**
 
 `AppleEfuseCore.c/.h` was written from scratch for this repository. There
-is no MIT-licensed m1n1 source to port: `repos/m1n1/src` has no general
+is no MIT-licensed Aura (inherited Asahi m1n1) source to port: `repos/aura/src` has no general
 efuse/nvmem block driver (checked 2026-07-24). The one efuse-adjacent file
 found, `kboot_atc.c`, only reads specific ATC (USB4/Thunderbolt PHY)
 calibration bit fields at fixed, PHY-specific MMIO addresses -- a narrow

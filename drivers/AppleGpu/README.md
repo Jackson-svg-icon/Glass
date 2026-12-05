@@ -12,7 +12,7 @@ Current contents:
 
 - `AppleGpuProbeCore.{c,h}` — the fail-closed device/firmware acceptance
   rule: exactly `(chip 0x6020, AGX generation 14, variant 'S',
-  1..2 clusters, firmware-compat 13.5.0)` with m1n1's firmware-compat
+  1..2 clusters, firmware-compat 13.5.0)` with Aura's firmware-compat
   folding reproduced verbatim (citations in the header). Everything else
   is rejected before any hardware would be touched.
 - `tests/run-host-tests.sh` — pure-C11 host tests in the platform

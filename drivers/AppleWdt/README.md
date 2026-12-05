@@ -11,8 +11,8 @@ contract (`AppleWdtCore.c/.h`) plus a KMDF integration skeleton
 `AppleWdtCore.c/.h` is the `apple-wdt-core` seam from
 `WindowsASi/src/apple-wdt-core`, ported essentially verbatim (MIT SPDX header
 and all m1n1 provenance comments preserved; only the filenames and header
-guard changed). That seam itself ports the MIT-licensed m1n1 driver
-(`repos/m1n1/src/wdt.c`, 58 lines, reproduced in full inside
+guard changed). That seam itself ports the MIT-licensed Aura (inherited Asahi m1n1) driver
+(`repos/aura/src/wdt.c`, 58 lines, reproduced in full inside
 `AppleWdtCore.h`), which exposes exactly two operations against three
 registers relative to a base address the ADT supplies:
 
@@ -37,7 +37,7 @@ the two control values `wdt.c` ever writes (`0` disable / `0x4` enable, bit
 watchdog gate, and the exact ALARM/COUNT/CTL write-order/values of
 `wdt_reboot()` with the tick count parameterized. **No timeout-from-clock
 arithmetic is modeled**, because `wdt.c` doesn't do any -- the `0x100000`
-alarm value is a bare literal in m1n1, not derived from `CNTFRQ_EL0` or any
+alarm value is a bare literal in Aura, not derived from `CNTFRQ_EL0` or any
 clock rate. All of this is pinned with `_Static_assert` and mirrored 1:1 in
 the host test.
 
@@ -58,7 +58,7 @@ original and MIT licensed.
   generically maps whatever `CmResourceTypeMemory` resources ACPI hands it
   (first as primary, second as secondary) but does not know:
   - the real ACPI `_CRS` MMIO base(s) for the WDT register block(s);
-  - the ACPI-side equivalent of the ADT `wdt-version` property, which m1n1
+  - the ACPI-side equivalent of the ADT `wdt-version` property, which Aura
     uses to decide whether a second watchdog control register exists and
     where it lives.
 
@@ -88,4 +88,4 @@ powershell -ExecutionPolicy Bypass -File .\Build-Arm64.ps1
 
 ## License
 
-MIT throughout: the ported core (m1n1-derived) and the new KMDF glue.
+MIT throughout: the ported core (Aura/m1n1-derived) and the new KMDF glue.

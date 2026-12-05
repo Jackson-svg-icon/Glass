@@ -10,7 +10,7 @@ targets sit behind it. The driver is not hardware-validated yet.
 The FIFO command-word codec in `AppleI2cCore.c`/`.h` is copied verbatim
 (MIT SPDX header and m1n1 provenance comments intact) from
 `~/Developer/WindowsASi/src/apple-i2c-core/apple_i2c.c`/`.h`, itself ported
-from the MIT-licensed m1n1 driver (`repos/m1n1/src/i2c.c`, `i2c.h`). All new
+from the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/i2c.c`, `i2c.h`). All new
 glue in this directory (`AppleI2c.c`/`.h`, the `.inx`, the `.vcxproj`,
 `Build-Arm64.ps1`, the test runner) is also MIT.
 
@@ -23,7 +23,7 @@ bits in the same word; a 32-bit word read from the receive FIFO (**MRXFIFO**,
 offset `0x04`) carries a received data byte plus an EMPTY/valid flag. Status
 is **SMSTA** (`0x14`, `XFER_BUSY`/`XFER_ENDED`) and control is **CTL**
 (`0x1C`, `CLEAR_TX`/`CLEAR_RX`). `AppleI2cCore` models exactly the bit
-layouts m1n1 builds/parses for these words -- see its header comment for the
+layouts Aura builds/parses for these words -- see its header comment for the
 full register map -- with no MMIO/UEFI/WDK dependency at all.
 
 ## What's modeled vs. what's left to the runtime
@@ -43,8 +43,8 @@ shell:
 
 - MMIO reads and writes to MTXFIFO/MRXFIFO/SMSTA/CTL.
 - The ADT lookup and **PMGR power-enable** that must run before the PASemi
-  block will respond to MMIO at all (`i2c_init` in m1n1).
-- FIFO push/pop timing. m1n1 polls MRXFIFO for `!EMPTY` in a
+  block will respond to MMIO at all (`i2c_init` in Aura).
+- FIFO push/pop timing. Aura polls MRXFIFO for `!EMPTY` in a
   10 us/5000-iteration loop and SMSTA for `XFER_ENDED` in a 50000-iteration
   loop -- both loop bounds are integration behavior the portable core
   deliberately does not model, and this driver does not invent replacement

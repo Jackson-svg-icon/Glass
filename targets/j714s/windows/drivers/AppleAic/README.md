@@ -1,7 +1,7 @@
 # Apple Interrupt Controller — HAL Extension
 
 This directory is **not a KMDF driver**. AIC3 (and the vGIC Windows actually
-sees under m1n1's EL2) is the machine's interrupt controller, so on real
+sees under Aura's EL2) is the machine's interrupt controller, so on real
 Windows-on-ARM64 it has to be serviced by a **HAL extension** — a small PE
 the HAL loads and calls through a private `HALEXTENSION`/`ImportTable` ABI
 extremely early in boot, before any ordinary PnP driver (KMDF included) can
@@ -22,7 +22,7 @@ guest-visible interrupt path:
    event path.
 2. **AIC2 j316s native track** (`aic2_*.c/.h`) — the T6000 controller
    contract adapted from the AIC3 model and pinned to the live J316s ADT,
-   Asahi's `apple,aic2` implementation, and the campaign's m1n1 traces.
+   Asahi's `apple,aic2` implementation, and the campaign's Aura traces.
    It validates the CSRT payload, computes every bank address, models
    event/EOI state, and encodes local/global Fast IPIs without touching MMIO.
 3. **AIC3 native track** (`aic3_*.c/.h`) — the real Apple Interrupt
@@ -33,9 +33,9 @@ guest-visible interrupt path:
 4. **vGIC-under-EL2 track** (`vgic_*.c/.h`) — Apple SoCs have **no physical
    GIC**. The CPU interface (`ICH_*`/`ICC_*` EL2 registers) is real
    hardware since M1, but the distributor, redistributors, and all
-   list-register bookkeeping are entirely m1n1's software emulation,
+   list-register bookkeeping are entirely Aura's software emulation,
    running in its hypervisor at EL2. This is what a stock Windows ARM64
-   GIC driver actually talks to when running under m1n1 — hence "vGIC",
+   GIC driver actually talks to when running under Aura — hence "vGIC",
    not "GIC".
 
 Both tracks are ported from MIT-licensed sources, contain no MMIO/UEFI/WDK
@@ -73,7 +73,7 @@ subdirectory (`"aic3_layout.h"` → `"../aic3_layout.h"`, etc.), matching the
 
 The AIC2 values come from three permitted layers: Asahi Linux
 `drivers/irqchip/irq-apple-aic.c` and `t600x-die0.dtsi`, the saved J316s ADT,
-and repeated local m1n1 traces. The fixture intentionally leaves `board_id`
+and repeated local Aura traces. The fixture intentionally leaves `board_id`
 zero because no clean source establishes a numeric encoding for the ADT
 string `J316s`.
 
@@ -99,9 +99,9 @@ the reserved ABI tail without changing the payload size.
 
 | File | Seam | Role |
 | --- | --- | --- |
-| `vgic_lr_model.c/.h` | `src/vgic-model` | `ICH_VTR_EL2` list-register **count** decode, `ICH_ELRSR_EL2` free-LR selection, and the SGI/virq ring overflow accounting — mirrors `integration/m1n1/0003-vgic-listreg-count-and-overflow.patch` exactly (m1n1 cannot be cross-built on this host, so this pins the patch's arithmetic before it ever runs on T6050). |
+| `vgic_lr_model.c/.h` | `src/vgic-model` | `ICH_VTR_EL2` list-register **count** decode, `ICH_ELRSR_EL2` free-LR selection, and the SGI/virq ring overflow accounting — mirrors `integration/aura/0003-vgic-listreg-count-and-overflow.patch` exactly (Aura cannot be cross-built on this host, so this pins the patch's arithmetic before it ever runs on T6050). |
 | `vgic_gicv3.c/.h` | `src/vgic-gicv3-core` | `ICH_LR<n>_EL2` field pack/unpack (including a **latent upstream bug** this seam deliberately reproduces rather than silently fixing — see the header comment), `ICC_SGI1R_EL1`/SGI decode, and `GICD_*`/`GICR_*` banked-register offset math. Complements `vgic_lr_model` without duplicating any constant or test. |
-| `vgic_acpi.c/.h`, `emit_vgic_acpi.c` | `src/vgic-acpi-core` | Emits/validates the MADT (GICC×N + GICD + GICR, never an ITS) and GTDT that describe m1n1's emulated GICv3 to the Windows ARM64 guest, plus `ntasi_vgic_acpi_gate()`, a consistency gate against a caller-supplied manifest. Carries fixtures for M1/T8103 (the confirmed physical test machine), T6050/J714s, and both T6020/M2 Pro CPU bins — every fixture's open caveats (e.g. `Aff2` unknown pending an `MPIDR_EL1` capture) are documented in the seam's own README and repeated, not resolved, here. |
+| `vgic_acpi.c/.h`, `emit_vgic_acpi.c` | `src/vgic-acpi-core` | Emits/validates the MADT (GICC×N + GICD + GICR, never an ITS) and GTDT that describe Aura's emulated GICv3 to the Windows ARM64 guest, plus `ntasi_vgic_acpi_gate()`, a consistency gate against a caller-supplied manifest. Carries fixtures for M1/T8103 (the confirmed physical test machine), T6050/J714s, and both T6020/M2 Pro CPU bins — every fixture's open caveats (e.g. `Aff2` unknown pending an `MPIDR_EL1` capture) are documented in the seam's own README and repeated, not resolved, here. |
 
 Nothing in this directory invents a hardware constant beyond what its
 originating seam already pinned against a cited source line or a captured
@@ -116,7 +116,7 @@ preserved, not resolved.
 | Register/ABI/ACPI-table contract (every `.c`/`.h` above) | portable, host-tested, no MMIO/UEFI/WDK dependency; the matching Project Mu branch now produces this exact AIC2 CSRT payload |
 | CSRT/MADT/GTDT table emitters | build and run on the host (`emit_aic3_csrt`, `emit_vgic_acpi`), produce real bytes for offline inspection |
 | Actual HAL-extension binary (loaded by the real Windows HAL, driving live MMIO, wired into `HalpInterruptXxx`) | implemented in `../../HalExtAppleInterruptController`; it fails closed unless the exact Windows 26100.1 public-PDB-derived signatures, CSRT bytes, live AIC2 capabilities, and MMIO extent match. WDK 26100 Debug and Release builds pass `/W4 /WX`, InfVerif, Inf2Cat, PE/export checks, and isolated bench signing. Hardware acceptance remains pending. |
-| Which track j316s uses | native AIC2. Project Mu publishes native MADT/GTDT plus the AIC2 CSRT, and the small m1n1 bridge converts Apple FIQ delivery into AIC EVENT/virtual-IRQ delivery without advertising a GIC. The vGIC files remain a separate historical/reference track. |
+| Which track j316s uses | native AIC2. Project Mu publishes native MADT/GTDT plus the AIC2 CSRT, and the small Aura bridge converts Apple FIQ delivery into AIC EVENT/virtual-IRQ delivery without advertising a GIC. The vGIC files remain a separate historical/reference track. |
 
 ## Packaging (HAL extension, not KMDF)
 
@@ -158,7 +158,7 @@ No WDK is required.
 
 Every `aic3_*` and `vgic_*` file carries its own `SPDX-License-Identifier:
 MIT` header and the provenance comments from its originating WindowsASi
-seam (ultimately the MIT-licensed m1n1 and `m1n1_windows-vgic-fixes`
+seam (ultimately the MIT-licensed Aura (inherited Asahi m1n1) and `m1n1_windows-vgic-fixes`
 sources, plus public ACPI 6.5 structure layouts for the MADT/GTDT/CSRT
 envelopes). This `README.md` and `tests/run-host-tests.sh` are new glue,
 also MIT. Nothing here is production-ready: it is the tested contract layer

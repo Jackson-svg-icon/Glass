@@ -12,13 +12,13 @@ where the source material runs out.
   **verbatim** from `~/Developer/WindowsASi/src/apple-usb-dwc3-core/
   apple_usb_dwc3.{c,h}` (only the file names and the self-include changed;
   every identifier, comment, and the MIT SPDX header are untouched). Ported
-  from the MIT-licensed m1n1 driver (`repos/m1n1/src/usb_dwc3.c`,
+  from the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/usb_dwc3.c`,
   `usb_dwc3_regs.h`, `usb.c`, `kboot_atc.c`). It models, with no MMIO/UEFI/
   WDK dependency:
   - the DWC3 *indexed* global registers (`GUSB2PHYCFG(n)`, `GUSB3PIPECTL(n)`,
     `GEVNTADRLO/HI/SIZ/COUNT(n)`) and the endpoint-command block's offset
     math, including the reversed `DEPCMDPAR2/1/0` ordering;
-  - `GCTL.PRTCAP` role bit-packing (m1n1 only ever drives DEVICE mode; this
+  - `GCTL.PRTCAP` role bit-packing (Aura only ever drives DEVICE mode; this
     seam also models the HOST/OTG encodings Windows' xHCI stack needs);
   - `DCFG` device-address/speed RMW, `SETEPCONFIG` param packing, the
     single-TRB pattern, and the 32-bit event-word decoder;
@@ -95,7 +95,7 @@ KMDF build itself is **unverified-on-host**.
 `AppleUsbDwc3Core.c/.h` is ported, with its MIT SPDX header and m1n1
 provenance comments intact, from
 `~/Developer/WindowsASi/src/apple-usb-dwc3-core/` (itself ported from the
-MIT-licensed m1n1 `usb_dwc3.c`/`usb_dwc3_regs.h`/`usb.c`/`kboot_atc.c`). All
+MIT-licensed Aura (inherited Asahi m1n1) `usb_dwc3.c`/`usb_dwc3_regs.h`/`usb.c`/`kboot_atc.c`). All
 new glue in `AppleUsbDwc3.c/.h`, the `.inx`, and the build scripts is
 original and licensed MIT. This driver is **not production-ready**: it
 proves the register/bit-packing contract on the host and gives the KMDF

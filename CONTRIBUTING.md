@@ -6,7 +6,7 @@ before opening a new bug report or pull request.
 ## Code, provenance, and licensing standards
 
 1. **Clean-room and public provenance only.** Acceptable references include
-   Asahi/Aurora Linux sources, upstream `aura` / `m1n1` / Project Mu / Mesa
+   Asahi/Aurora Linux sources, upstream `aura` / Project Mu / Mesa
    work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware traces from
    project-owned Macs. Leaked source, private Apple documentation, and
    proprietary firmware or calibration binaries are never acceptable.

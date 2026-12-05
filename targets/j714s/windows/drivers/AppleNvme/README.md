@@ -17,7 +17,7 @@ a proprietary NVMMU with a per-tag 128-byte TCB. Both use Apple-modified
 ## Provenance
 
 `AppleNvmeCore.c` / `AppleNvmeCore.h` began as a port of the MIT-licensed
-m1n1 driver (`repos/m1n1/src/nvme.c`) via the WindowsASi seam
+Aura driver (`repos/aura/src/nvme.c`) via the WindowsASi seam
 `apple-nvme-core`. The proprietary TCB layout, DMA direction flags, and
 `NVMMU_TCB_STAT` offset are cross-checked against Asahi Linux's maintained
 `drivers/nvme/host/apple.c`; that caught an older m1n1 offset typo and a
@@ -203,7 +203,7 @@ does, not a guess at ANS2 behavior `nvme.c` itself never exercises:
    tracing.
 2. **NLB semantics.** The block core now follows standard NVMe zero-based NLB,
    consistent with Linux. Physical-hardware write testing remains required.
-3. **Multiple commands in flight.** m1n1 always uses tag 0 — never proven
+3. **Multiple commands in flight.** Aura always uses tag 0 — never proven
    concurrently. Concurrent tags, per-tag doorbell-write ordering, and
    completion ordering are inference from the NVMMU design, not observed
    behavior.
@@ -217,7 +217,7 @@ does, not a guess at ANS2 behavior `nvme.c` itself never exercises:
    performance milestone.
 5. **WRITE command field layout.** `ntasi_ans_cmd_rw()` accepts an
    `opcode` parameter so it can build both READ and WRITE commands, but
-   m1n1's `nvme.c` has no `nvme_write()` — only flush and read are
+   Aura's `nvme.c` has no `nvme_write()` — only flush and read are
    implemented there. Extending the same field layout to WRITE is a
    documented generalization by symmetry with spec-standard NVMe RW
    command fields, not something independently verified in `nvme.c`.

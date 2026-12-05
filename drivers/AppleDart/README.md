@@ -47,5 +47,5 @@ tools/driver package dart
 tools/driver verify dart
 ```
 
-The DART and SART cores are MIT-derived from m1n1; detailed provenance remains
+The DART and SART cores are MIT-derived from Aura (inherited Asahi m1n1); detailed provenance remains
 in the source headers and `DART_HANDOFF.md`.

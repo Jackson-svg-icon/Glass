@@ -10,12 +10,12 @@ below.
 `ApplePcieCore.c`/`.h` are copied verbatim (MIT SPDX header and every m1n1
 line-citation comment intact) from the `apple-pcie-core` seam at
 `~/Developer/WindowsASi/src/apple-pcie-core/`, itself ported from the
-MIT-licensed m1n1 driver (`repos/m1n1/src/pcie.c`, `src/pcie.h`,
+MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/pcie.c`, `src/pcie.h`,
 `src/types.h` for `BIT`/`GENMASK`/`FIELD_PREP`). Windows uses inbox PCIe over
 ACPI MCFG where the host bridge is standard enough; this seam locks the
 config-space and port-register address arithmetic an MCFG-describing
 firmware layer and any Apple-specific port-bringup shim need to agree with
-m1n1 on.
+Aura on.
 
 ## What's portable and host-tested
 
@@ -40,7 +40,7 @@ MMIO, no ADT, no PHY/link-training logic:
    capability registers (`LNKCAP`/`LNKCAP2`/`LNKCTL2` + `GENMASK` fields),
    and the DesignWare DBI registers (`PORT_LINK_CONTROL`,
    `LINK_WIDTH_SPEED_CONTROL`) and their lane-mode encodings.
-4. **`ntasi_pcie_field_prep()`/`_field_get()`** — mirror m1n1's
+4. **`ntasi_pcie_field_prep()`/`_field_get()`** — mirror Aura's
    `FIELD_PREP`/`FIELD_GET`, exercised against the two live call sites that
    use them (max-link-width and max-link-speed programming).
 
