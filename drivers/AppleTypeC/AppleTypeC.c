@@ -1,279 +1,1547 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * KMDF integration skeleton for the TI TPS6598x USB-PD + Type-C mux
- * controller (ACPI\NTAS0041). The portable register/4CC-command contract
- * lives in AppleTypeCCore.c/.h, ported verbatim from the MIT-licensed m1n1
- * driver (see that file's header for the exact provenance and byte-order
- * derivation).
+ * AppleTypeC.sys - Apple Silicon (T8142 / J813 M5) USB-C PD (Ace3 over Gen 4 SPMI),
+ * ATCPHY (USB 2.0 / USB 3.0 5G / USB 3.1 Gen 2 10G / USB4 40G), and PIPEHANDLER driver.
  *
- * This file is deliberately a SKELETON, not a working Type-C driver.
- * TPS6598x is register-addressed by 8-bit index over a transport -- I2C on
- * most machines, SPMI on some (AppleTypeCCore.h's "Left to the runtime"
- * section) -- and this driver does not open either transport:
- * - I2C: the ACPI\NTAS0041 device's \_CRS I2cSerialBus() connection
- *   resource is detected (real, standard KMDF/SPB resource-list code, no
- *   invented IDs), but no WDFIOTARGET is opened against it. Opening the SPB
- *   I2C target and issuing the actual register reads/writes belongs to
- *   apple-i2c-core's PASemi I2C FIFO codec, a separate driver directory
- *   (`AppleI2c`), not duplicated here.
- * - SPMI: the register-select indirection (`TPS_SPMI_REG_SELECT`/`_DATA`)
- *   rides on apple-spmi-core's command/reply codec, also a separate driver
- *   directory (`AppleSpmi`).
+ * Binds ACPI\AURA8158 (\_SB.TYPC) published dynamically by Mu AuraJ813UsbDevices.c.
+ * Zero proprietary tunables are compiled into this driver: every ATCPHY/USB2/DWC3
+ * tunable is loaded at runtime from Mu's CRC32-verified 'AUCT' EfiReservedMemoryType
+ * handoff table extracted from live iBoot ADT.
  *
- * Every TPS6598x command exchange (`ntasi_tps6598x_cmd_encode`/`_decode`,
- * the CMD1/DATA1 protocol) is therefore `NEEDS-HARDWARE:` and fails closed
- * with STATUS_NOT_IMPLEMENTED -- there is no transport this driver actually
- * drives yet to carry it.
+ * Strict host-proxy safety: only guest-owned ports listed in Hdr.GuestPortMask are
+ * ever touched on SPMI or ATCPHY; Aura's debug proxy port (ATC1 / hpm1 USID 0x0A
+ * when proxy is on USB1) is never accessed.
  */
 
 #include "AppleTypeC.h"
+#include "../AppleUsb4/AppleUsb4Ioctl.h"
 
-#ifndef APPLE_TYPEC_ENABLE_DIAGNOSTICS
-#define APPLE_TYPEC_ENABLE_DIAGNOSTICS 1
-#endif
+#define TYPEC_LOG(_lvl, _fmt, ...) \
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleTypeC: " _fmt, ##__VA_ARGS__)
 
-#if APPLE_TYPEC_ENABLE_DIAGNOSTICS
-#define TYPEC_LOG(_level, _format, ...)                                     \
-    KdPrintEx((DPFLTR_IHVDRIVER_ID, (_level),                               \
-               "AppleTypeC: " _format, __VA_ARGS__))
-#else
-#define TYPEC_LOG(_level, _format, ...) do { } while (0)
-#endif
-
-/*
- * NEEDS-HARDWARE: issuing a TPS6598x command (writing DATA1/CMD1, polling
- * CMD1 via ntasi_tps6598x_cmd1_status, reading DATA1 back) requires an open
- * I2C or SPMI transport this skeleton does not create -- see the file
- * comment above. This stub demonstrates the intended call shape using the
- * ported codec (ntasi_tps6598x_cmd_encode/_cmd1_status) without ever
- * touching a real register, and fails closed.
- */
-static NTSTATUS
-AppleTypeCIssueCommand(
-    PAPPLE_TYPEC_DEVICE_CONTEXT Context,
-    const char Command[4]
-    )
+/* Synchronously quiesce AppleUsb4 (\Device\AppleUsb4) before powering off ATCPHY.
+ * Matches Linux tipd/core.c:819-822: ACIO must be shut down before ATCPHY power-off
+ * or mode teardown to prevent fabric hangs on T8142. Must be called without Ctx->Lock. */
+static void NotifyUsb4Quiesce(uint32_t PortIndex)
 {
-    uint32_t encoded = ntasi_tps6598x_cmd_encode(Command);
+    UNICODE_STRING devName;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile = NULL;
 
-    UNREFERENCED_PARAMETER(Context);
-    TYPEC_LOG(DPFLTR_WARNING_LEVEL,
-              "NEEDS-HARDWARE: command 0x%08x not issued -- no I2C/SPMI "
-              "transport is opened by this skeleton\n", encoded);
-    return STATUS_NOT_IMPLEMENTED;
+    RtlInitUnicodeString(&devName, APPLE_USB4_DEVICE_NAME);
+    InitializeObjectAttributes(&oa, &devName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = ZwCreateFile(&hFile, GENERIC_READ | GENERIC_WRITE, &oa, &iosb, NULL,
+                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(st)) {
+        return;
+    }
+
+    APPLE_USB4_PORT_REQUEST req;
+    req.PortIndex = PortIndex;
+    req.CableInfoOverride = 0;
+    (void)ZwDeviceIoControlFile(hFile, NULL, NULL, NULL, &iosb,
+                                IOCTL_APPLE_USB4_QUIESCE,
+                                &req, sizeof(req), NULL, 0);
+    ZwClose(hFile);
 }
 
-NTSTATUS
-AppleTypeCEvtDevicePrepareHardware(
+/* -------------------------------------------------------------------------
+ * Hardware register definitions (verified against Linux atc.c & Aura spmi.c)
+ * ------------------------------------------------------------------------- */
+
+/* Apple Gen 4 SPMI (nub-spmi-a0 @ 0x388908000) */
+#define SPMI_GEN4_STATUS            0x200u
+#define SPMI_GEN4_CMD               0x210u
+#define SPMI_GEN4_REPLY             0x220u
+#define SPMI_STATUS_RX_EMPTY        (1u << 30)
+#define SPMI_STATUS_TX_EMPTY        (1u << 14)
+#define SPMI_CMD_ACTIVE             (1u << 15)
+#define SPMI_REPLY_ACK              (1u << 15)
+
+#define SPMI_OPC_EXT_WRITE          0x00u
+#define SPMI_OPC_WAKEUP             0x13u
+#define SPMI_OPC_EXT_READ           0x20u
+#define SPMI_OPC_ZERO_WRITE         0x80u
+
+/* Ace3 (sn201202x) SPMI indirect register bridge */
+#define ACE3_SPMI_REG_SELECT        0x00u
+#define ACE3_SPMI_REG_SIZE          0x1Fu
+#define ACE3_SPMI_REG_DATA          0x20u
+#define ACE3_SPMI_SELECT_TRIG       0x80u
+
+/* Ace3 / TPS6598x registers */
+#define ACE3_REG_MODE               0x03u
+#define ACE3_REG_CMD1               0x08u
+#define ACE3_REG_DATA1              0x09u
+#define ACE3_REG_INT_EVENT1         0x14u
+#define ACE3_REG_INT_MASK1          0x16u
+#define ACE3_REG_INT_CLEAR1         0x18u
+#define ACE3_REG_STATUS             0x1Au
+#define ACE3_REG_POWER_STATE        0x20u
+#define ACE3_REG_ACTIVE_PDO         0x34u
+#define ACE3_REG_POWER_STATUS       0x3Fu
+#define ACE3_REG_RX_ID_SOP          0x48u
+#define ACE3_REG_DATA_STATUS        0x5Fu
+#define ACE3_CMD_INVALID            0x444D4321u /* "!CMD" */
+
+/* Ace3 STATUS (0x1A) bits */
+#define ACE3_STATUS_PLUG_PRESENT    (1u << 0)
+#define ACE3_STATUS_PLUG_FLIPPED    (1u << 4)
+#define ACE3_STATUS_PORT_ROLE_SRC   (1u << 5)
+#define ACE3_STATUS_DATA_ROLE_DFP   (1u << 6)
+#define ACE3_STATUS_USB_HOST_MASK   (3u << 22)
+
+/* Ace3 DATA_STATUS (0x5F) bits (sn201202x / cd321x layout) */
+#define ACE3_DS_DATA_CONN           (1u << 0)
+#define ACE3_DS_CONN_ORIENTATION    (1u << 1)
+#define ACE3_DS_USB2_CONN           (1u << 4)
+#define ACE3_DS_USB3_CONN           (1u << 5)
+#define ACE3_DS_USB3_SPEED_GEN2     (1u << 6)
+#define ACE3_DS_DP_CONN             (1u << 8)
+#define ACE3_DS_TBT_CONN            (1u << 16)
+#define ACE3_DS_USB4_CONN           (1u << 23)
+#define ACE3_DS_CABLE_SPEED_SHIFT   25u
+#define ACE3_DS_CABLE_SPEED_MASK    (7u << 25)
+
+/* T8142 (ATCPHY_GENERATION_T8122) core registers (base 0x403000000 + p*0x8000000) */
+#define ACIOPHY_CFG0                0x00008u
+#define ACIOPHY_CFG0_COMMON_BIG     (1u << 0)
+#define ACIOPHY_CFG0_COMMON_BIG_OV  (1u << 1)
+#define ACIOPHY_CFG0_COMMON_SMALL   (1u << 2)
+#define ACIOPHY_CFG0_COMMON_SMALL_OV (1u << 3)
+#define ACIOPHY_CFG0_COMMON_CLAMP   (1u << 4)
+#define ACIOPHY_CFG0_COMMON_CLAMP_OV (1u << 5)
+
+#define ACIOPHY_LANE_MODE_T8122     0x00060u
+#define ACIOPHY_CROSSBAR_T8122      0x00064u
+#define ACIOPHY_CROSSBAR_USB4       0x00u
+#define ACIOPHY_CROSSBAR_USB4_SWAP  0x01u
+#define ACIOPHY_CROSSBAR_OFF        0x0Au
+#define ACIOPHY_CROSSBAR_USB3_DP    (0x10u | (0x008u << 5))
+#define ACIOPHY_CROSSBAR_USB3_SWAP  (0x11u | (0x008u << 5))
+
+#define AUS_COMMON_DIG_RCAL1        0x00804u
+#define AUS_COMMON_DIG_RCAL1_DONE   (1u << 0)
+#define AUS_COMMON_SHIM_BIAS        0x00A00u
+#define AUS_COMMON_SHIM_BGBIAS_OV   (1u << 1)
+
+/* T8122/T8142 USB3 host BIST registers (Linux atc.c:1477-1567) */
+#define ACIOPHY_BIST_CFG1           0x17000u
+#define ACIOPHY_BIST_CFG1_CLK_EN    (1u << 0)
+#define ACIOPHY_BIST_CFG1_USB_EN    (1u << 2)
+#define ACIOPHY_BIST_CFG2           0x17004u
+#define ACIOPHY_BIST_CFG2_STAT_RE   (1u << 2)
+#define ACIOPHY_BIST_STATUS2        0x17080u
+#define ACIOPHY_BIST_STATUS2_LN0    (1u << 7)
+#define ACIOPHY_BIST_OV1            0x17088u
+#define ACIOPHY_BIST_OV1_RESET_N    0x00100000u
+#define ACIOPHY_BIST_OV1_PD_SHIFT   25u
+#define ACIOPHY_BIST_OV1_PD_MASK    (3u << 25)
+#define ACIOPHY_BIST_OV2            0x1708Cu
+#define ACIOPHY_BIST_OV2_RESET_N    0x200u
+#define ACIOPHY_BIST_OV2_PD         0x020u
+
+#define ATCPHY_POWER_CTRL           0x20000u
+#define ATCPHY_POWER_SLEEP_SMALL    (1u << 0)
+#define ATCPHY_POWER_SLEEP_BIG      (1u << 1)
+#define ATCPHY_POWER_CLAMP_EN       (1u << 2)
+#define ATCPHY_POWER_APB_RESET_N    (1u << 3)
+#define ATCPHY_POWER_PHY_RESET_N    (1u << 4)
+#define ATCPHY_POWER_STAT           0x20004u
+#define ATCPHY_MISC                 0x20008u
+#define ATCPHY_MISC_RESET_N         (1u << 0)
+
+/* T8142 PIPEHANDLER registers (0x402A84000 + p*0x8000000) */
+#define PIPE_OVERRIDE               0x00u
+#define PIPE_OVERRIDE_RXVALID       (1u << 0)
+#define PIPE_OVERRIDE_RXDETECT      (1u << 2)
+#define PIPE_OVERRIDE_VALUES        0x04u
+#define PIPE_OVERRIDE_VAL_RXDET0    (1u << 1)
+#define PIPE_OVERRIDE_VAL_RXDET1    (1u << 2)
+#define PIPE_MUX_CTRL               0x0Cu
+#define PIPE_MUX_CLK_MASK_T8142     0x70u
+#define PIPE_MUX_CLK_SHIFT_T8142    4u
+#define PIPE_MUX_DATA_MASK_T8142    0x03u
+#define PIPE_MUX_CLK_OFF            0u
+#define PIPE_MUX_CLK_USB3           1u
+#define PIPE_MUX_CLK_USB4           2u
+#define PIPE_MUX_CLK_DUMMY          4u
+#define PIPE_MUX_DATA_USB3          0u
+#define PIPE_MUX_DATA_USB4          1u
+#define PIPE_MUX_DATA_DUMMY         2u
+#define PIPE_LOCK_REQ               0x10u
+#define PIPE_LOCK_ACK               0x14u
+#define PIPE_LOCK_EN                (1u << 0)
+#define PIPE_AON_GEN                0x1Cu
+#define PIPE_NONSELECTED_OVERRIDE   0x20u
+#define PIPE_NSO_NATIVE_PD_MASK     0x0Fu
+#define PIPE_NSO_NATIVE_RESET       (1u << 12)
+#define PIPE_NSO_DUMMY_PHY_EN       (1u << 15)
+#define PIPE_NSO_BOOT_HOLD          (1u << 16)
+
+/* USB2PHY registers (0x402A90000 + p*0x8000000) */
+#define USB2PHY_USBCTL              0x00u
+#define USB2PHY_USBCTL_RUN          2u
+#define USB2PHY_CTL                 0x04u
+#define USB2PHY_CTL_RESET           (1u << 0)
+#define USB2PHY_CTL_PORT_RESET      (1u << 1)
+#define USB2PHY_CTL_APB_RESET_N     (1u << 2)
+#define USB2PHY_CTL_SIDDQ           (1u << 3)
+#define USB2PHY_SIG                 0x08u
+#define USB2PHY_SIG_VBUS            0x0Fu
+#define USB2PHY_SIG_HOST            (7u << 12)
+#define USB2PHY_MISCTUNE            0x1Cu
+#define USB2PHY_MISCTUNE_CLK_GATES  ((1u << 29) | (1u << 30))
+
+/* J813 Ace3 USIDs (verified from live J813 ADT /arm-io/nub-spmi-a0/hpm{0,1}) */
+static const uint8_t gJ813HpmUsids[APPLE_TYPEC_MAX_PORTS] = { 0x0Cu, 0x0Au };
+
+/* -------------------------------------------------------------------------
+ * MMIO & delay helpers
+ * ------------------------------------------------------------------------- */
+
+static __forceinline uint32_t RegRead32(volatile uint8_t *Base, uint32_t Off) {
+    return READ_REGISTER_ULONG((volatile ULONG *)(Base + Off));
+}
+
+static __forceinline void RegWrite32(volatile uint8_t *Base, uint32_t Off, uint32_t Val) {
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + Off), Val);
+}
+
+static __forceinline void RegSet32(volatile uint8_t *Base, uint32_t Off, uint32_t Bits) {
+    RegWrite32(Base, Off, RegRead32(Base, Off) | Bits);
+}
+
+static __forceinline void RegClear32(volatile uint8_t *Base, uint32_t Off, uint32_t Bits) {
+    RegWrite32(Base, Off, RegRead32(Base, Off) & ~Bits);
+}
+
+static __forceinline void RegMask32(volatile uint8_t *Base, uint32_t Off, uint32_t Mask, uint32_t Val) {
+    uint32_t cur = RegRead32(Base, Off);
+    RegWrite32(Base, Off, (cur & ~Mask) | (Val & Mask));
+}
+
+static void DelayUs(ULONG Us) {
+    if (Us <= 500 || KeGetCurrentIrql() > PASSIVE_LEVEL) {
+        KeStallExecutionProcessor(Us);
+    } else {
+        LARGE_INTEGER interval;
+        interval.QuadPart = -((LONGLONG)Us * 10LL);
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    }
+}
+
+static BOOLEAN PollReg32(volatile uint8_t *Base, uint32_t Off, uint32_t Mask, uint32_t Target, ULONG TimeoutUs) {
+    ULONG elapsed = 0;
+    while (elapsed <= TimeoutUs) {
+        if ((RegRead32(Base, Off) & Mask) == Target) {
+            return TRUE;
+        }
+        DelayUs(10);
+        elapsed += 10;
+    }
+    return ((RegRead32(Base, Off) & Mask) == Target);
+}
+
+static uint32_t CalcCrc32(const uint8_t *Data, size_t Len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < Len; i++) {
+        crc ^= Data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+/* -------------------------------------------------------------------------
+ * Zero-blob 'AUCT' tunable handoff loader
+ * ------------------------------------------------------------------------- */
+
+static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    Ctx->HandoffValid = FALSE;
+    Ctx->GuestPortMask = 0;
+    Ctx->HandoffSections = 0;
+
+    if (Ctx->HandoffBase == NULL || Ctx->HandoffLen < sizeof(AURA_USBC_HANDOFF_HEADER)) {
+        return;
+    }
+
+    const AURA_USBC_HANDOFF_HEADER *hdr = (const AURA_USBC_HANDOFF_HEADER *)Ctx->HandoffBase;
+    if (hdr->Magic != AURA_USBC_HANDOFF_MAGIC ||
+        hdr->Version != AURA_USBC_HANDOFF_VERSION ||
+        hdr->UsedBytes < sizeof(*hdr) ||
+        hdr->UsedBytes > Ctx->HandoffLen ||
+        hdr->SectionCount > 64u) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "invalid AUCT handoff header magic=0x%08x ver=%u used=%u\n",
+                  hdr->Magic, hdr->Version, hdr->UsedBytes);
+        return;
+    }
+
+    /* Verify CRC32 with Crc32 field zeroed. */
+    uint32_t savedCrc = hdr->Crc32;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < hdr->UsedBytes; i++) {
+        uint8_t byte = (i >= FIELD_OFFSET(AURA_USBC_HANDOFF_HEADER, Crc32) &&
+                        i < FIELD_OFFSET(AURA_USBC_HANDOFF_HEADER, Crc32) + 4)
+                           ? 0
+                           : Ctx->HandoffBase[i];
+        crc ^= byte;
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    crc = ~crc;
+    if (crc != savedCrc) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT CRC mismatch calc=0x%08x expected=0x%08x\n", crc, savedCrc);
+        return;
+    }
+
+    Ctx->HandoffValid = TRUE;
+    Ctx->ChipId = hdr->ChipId;
+    Ctx->BoardId = hdr->BoardId;
+    Ctx->GuestPortMask = hdr->GuestPortMask;
+    Ctx->HandoffSections = hdr->SectionCount;
+    TYPEC_LOG(DPFLTR_INFO_LEVEL, "AUCT handoff valid: chip=0x%x board=0x%x guest_mask=0x%x sections=%u\n",
+              Ctx->ChipId, Ctx->BoardId, Ctx->GuestPortMask, Ctx->HandoffSections);
+}
+
+static ULONG ApplyHandoffSection(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint16_t SectionId,
+    uint16_t PortIndex,
+    volatile uint8_t *TargetBase,
+    ULONG TargetSpan
+    )
+{
+    if (!Ctx->HandoffValid || TargetBase == NULL || TargetSpan < 4) {
+        return 0;
+    }
+    const AURA_USBC_HANDOFF_HEADER *hdr = (const AURA_USBC_HANDOFF_HEADER *)Ctx->HandoffBase;
+    const AURA_USBC_HANDOFF_SECTION *secs =
+        (const AURA_USBC_HANDOFF_SECTION *)(Ctx->HandoffBase + sizeof(*hdr));
+    ULONG applied = 0;
+
+    for (uint32_t i = 0; i < hdr->SectionCount; i++) {
+        if (secs[i].SectionId != SectionId || secs[i].PortIndex != PortIndex ||
+            (secs[i].Flags & AURA_USBC_SEC_FLAG_RAW) != 0) {
+            continue;
+        }
+        if (secs[i].DataOffset + secs[i].DataSize > hdr->UsedBytes) {
+            continue;
+        }
+        uint32_t count = secs[i].DataSize / sizeof(AURA_USBC_TUNABLE_TRIPLE);
+        const AURA_USBC_TUNABLE_TRIPLE *triples =
+            (const AURA_USBC_TUNABLE_TRIPLE *)(Ctx->HandoffBase + secs[i].DataOffset);
+        for (uint32_t j = 0; j < count; j++) {
+            uint32_t off = triples[j].Offset;
+            if ((off & 3u) != 0 || off + 4u > TargetSpan) {
+                continue;
+            }
+            RegMask32(TargetBase, off, triples[j].Mask, triples[j].Value);
+            applied++;
+        }
+    }
+    return applied;
+}
+
+/* -------------------------------------------------------------------------
+ * Gen 4 SPMI + Ace3 (sn201202x) client (polled, matches Aura spmi.c/tps6598x.c)
+ * ------------------------------------------------------------------------- */
+
+static void SpmiDrainRx(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (int i = 0; i < 64; i++) {
+        if (RegRead32(Ctx->SpmiBase, SPMI_GEN4_STATUS) & SPMI_STATUS_RX_EMPTY) {
+            break;
+        }
+        (void)RegRead32(Ctx->SpmiBase, SPMI_GEN4_REPLY);
+    }
+}
+
+static NTSTATUS SpmiRawCommand(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint8_t Usid,
+    uint8_t Opc,
+    uint16_t Extra,
+    const uint8_t *DataIn,
+    size_t LenIn,
+    uint8_t *DataOut,
+    size_t LenOut
+    )
+{
+    if (Ctx->SpmiBase == NULL || Usid > 15 || LenOut > 16 || LenIn > 16) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    SpmiDrainRx(Ctx);
+    if (!PollReg32(Ctx->SpmiBase, SPMI_GEN4_STATUS, SPMI_STATUS_TX_EMPTY, SPMI_STATUS_TX_EMPTY, 5000)) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    uint32_t cmd = ((uint32_t)Extra << 16) | SPMI_CMD_ACTIVE | ((uint32_t)Usid << 8) | Opc;
+    RegWrite32(Ctx->SpmiBase, SPMI_GEN4_CMD, cmd);
+
+    for (size_t i = 0; i < LenIn; ) {
+        uint32_t word = 0;
+        for (size_t j = 0; j < 4 && i < LenIn; j++, i++) {
+            word |= ((uint32_t)DataIn[i]) << (j * 8);
+        }
+        RegWrite32(Ctx->SpmiBase, SPMI_GEN4_CMD, word);
+    }
+
+    if (!PollReg32(Ctx->SpmiBase, SPMI_GEN4_STATUS, SPMI_STATUS_RX_EMPTY, 0, 10000)) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    uint32_t reply = RegRead32(Ctx->SpmiBase, SPMI_GEN4_REPLY);
+    if ((reply & 0xFFu) != Opc || ((reply >> 8) & 0x0Fu) != Usid) {
+        SpmiDrainRx(Ctx);
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    for (size_t i = 0; i < LenOut; ) {
+        if (!PollReg32(Ctx->SpmiBase, SPMI_GEN4_STATUS, SPMI_STATUS_RX_EMPTY, 0, 2000)) {
+            return STATUS_IO_TIMEOUT;
+        }
+        uint32_t word = RegRead32(Ctx->SpmiBase, SPMI_GEN4_REPLY);
+        for (size_t j = 0; j < 4 && i < LenOut; j++, i++) {
+            DataOut[i] = (uint8_t)(word >> (j * 8));
+        }
+    }
+
+    uint32_t expectedMask = (LenOut == 16) ? 0xFFFFu : ((1u << LenOut) - 1u);
+    if ((reply >> 16) != expectedMask) {
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    if (LenOut == 0 && (reply & SPMI_REPLY_ACK) == 0) {
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SpmiWakeup(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid) {
+    NTSTATUS st = SpmiRawCommand(Ctx, Usid, SPMI_OPC_WAKEUP, 0, NULL, 0, NULL, 0);
+    if (NT_SUCCESS(st)) {
+        DelayUs(10000);
+    }
+    return st;
+}
+
+static NTSTATUS SpmiExtRead(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8_t Addr, uint8_t *Buf, size_t Len) {
+    size_t off = 0;
+    while (off < Len) {
+        size_t chunk = (Len - off > 16) ? 16 : (Len - off);
+        NTSTATUS st = SpmiRawCommand(Ctx, Usid, (uint8_t)(SPMI_OPC_EXT_READ | (chunk - 1)),
+                                     (uint16_t)(Addr + off), NULL, 0, Buf + off, chunk);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        off += chunk;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SpmiExtWrite(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8_t Addr, const uint8_t *Buf, size_t Len) {
+    size_t off = 0;
+    while (off < Len) {
+        size_t chunk = (Len - off > 16) ? 16 : (Len - off);
+        NTSTATUS st = SpmiRawCommand(Ctx, Usid, (uint8_t)(SPMI_OPC_EXT_WRITE | (chunk - 1)),
+                                     (uint16_t)(Addr + off), Buf + off, chunk, NULL, 0);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        off += chunk;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS Ace3SelectReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8_t Reg) {
+    uint8_t r7 = Reg & 0x7Fu;
+    NTSTATUS st = SpmiRawCommand(Ctx, Usid, (uint8_t)(SPMI_OPC_ZERO_WRITE | r7),
+                                 (uint16_t)((uint16_t)r7 << 8), NULL, 0, NULL, 0);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    for (int attempt = 0; attempt < 50; attempt++) {
+        uint8_t sel = 0xFF;
+        st = SpmiExtRead(Ctx, Usid, ACE3_SPMI_REG_SELECT, &sel, 1);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        if (sel == r7) {
+            return STATUS_SUCCESS;
+        }
+        if (sel != (r7 | ACE3_SPMI_SELECT_TRIG)) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        DelayUs(1000);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS Ace3ReadReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint8_t Reg, uint8_t *Buf, size_t Len) {
+    if (!Port->HpmAwake) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+            Port->HpmAwake = TRUE;
+        }
+    }
+    NTSTATUS st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+    if (!NT_SUCCESS(st)) {
+        /* Retry once after wakeup in case HPM went to low-power state. */
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+            Port->HpmAwake = TRUE;
+            st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+        }
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+    }
+    return SpmiExtRead(Ctx, Port->HpmUsid, ACE3_SPMI_REG_DATA, Buf, Len);
+}
+
+static NTSTATUS Ace3WriteReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint8_t Reg, const uint8_t *Buf, size_t Len) {
+    if (!Port->HpmAwake) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+            Port->HpmAwake = TRUE;
+        }
+    }
+    NTSTATUS st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+    if (!NT_SUCCESS(st)) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+            Port->HpmAwake = TRUE;
+            st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+        }
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+    }
+    return SpmiExtWrite(Ctx, Port->HpmUsid, ACE3_SPMI_REG_DATA, Buf, Len);
+}
+
+static NTSTATUS Ace3Exec4cc(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    const char FourCc[4],
+    const uint8_t *DataIn,
+    size_t LenIn,
+    uint8_t *DataOut,
+    size_t LenOut
+    )
+{
+    NTSTATUS st;
+    if (DataIn != NULL && LenIn > 0) {
+        st = Ace3WriteReg(Ctx, Port, ACE3_REG_DATA1, DataIn, LenIn);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+    }
+    st = Ace3WriteReg(Ctx, Port, ACE3_REG_CMD1, (const uint8_t *)FourCc, 4);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    for (int i = 0; i < 100; i++) {
+        uint32_t cmd = 0;
+        st = Ace3ReadReg(Ctx, Port, ACE3_REG_CMD1, (uint8_t *)&cmd, 4);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        if (cmd == 0) {
+            if (DataOut != NULL && LenOut > 0) {
+                return Ace3ReadReg(Ctx, Port, ACE3_REG_DATA1, DataOut, LenOut);
+            }
+            return STATUS_SUCCESS;
+        }
+        if (cmd == ACE3_CMD_INVALID) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        DelayUs(5000);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+/* -------------------------------------------------------------------------
+ * T8142 (ATCPHY_GENERATION_T8122) PIPEHANDLER & ATCPHY Engine
+ * ------------------------------------------------------------------------- */
+
+static BOOLEAN PipeClearStaleLock(PAPPLE_TYPEC_PORT_STATE Port, ULONG TimeoutUs) {
+    if (RegRead32(Port->Pipe, PIPE_LOCK_ACK) & PIPE_LOCK_EN) {
+        RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+        return PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, TimeoutUs);
+    }
+    return TRUE;
+}
+
+static void PipeSetMuxT8142(PAPPLE_TYPEC_PORT_STATE Port, uint32_t DataSel, uint32_t ClkSel) {
+    RegMask32(Port->Pipe, PIPE_MUX_CTRL, PIPE_MUX_CLK_MASK_T8142,
+              PIPE_MUX_CLK_OFF << PIPE_MUX_CLK_SHIFT_T8142);
+    DelayUs(10);
+    RegMask32(Port->Pipe, PIPE_MUX_CTRL, PIPE_MUX_DATA_MASK_T8142, DataSel);
+    DelayUs(10);
+    RegMask32(Port->Pipe, PIPE_MUX_CTRL, PIPE_MUX_CLK_MASK_T8142,
+              ClkSel << PIPE_MUX_CLK_SHIFT_T8142);
+    DelayUs(10);
+}
+
+static void PipeEnableDummyPhyT8142(PAPPLE_TYPEC_PORT_STATE Port) {
+    /* T8142: clear_boot_hold = true, park_dummy_phy = true (Linux atc.c:1833-1840) */
+    RegClear32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_BOOT_HOLD);
+    RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_DUMMY_PHY_EN);
+}
+
+static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN Lock) {
+    if (Port->Pipe == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!PipeClearStaleLock(Port, 2000)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: stale pipehandler lock before DUMMY\n", Port->PortIndex);
+    }
+
+    RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
+    RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+
+    if (Lock) {
+        RegSet32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+        if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, PIPE_LOCK_EN, 2000)) {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipe lock timeout before DUMMY\n", Port->PortIndex);
+        }
+    }
+
+    PipeSetMuxT8142(Port, PIPE_MUX_DATA_DUMMY, PIPE_MUX_CLK_DUMMY);
+
+    if (Lock) {
+        RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+        (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 2000);
+    }
+
+    RegMask32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_PD_MASK, 2u);
+    RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_RESET);
+    PipeEnableDummyPhyT8142(Port);
+
+    Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
+    return STATUS_SUCCESS;
+}
+
+/* Exact T8122/T8142 USB3 host BIST dance (Linux atc.c:1477-1567) */
+static NTSTATUS AtcPhyHostBistT8122(PAPPLE_TYPEC_PORT_STATE Port) {
+    NTSTATUS err = STATUS_SUCCESS;
+
+    RegSet32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_CLK_EN);
+    RegWrite32(Port->Core, ACIOPHY_BIST_OV1,
+               ACIOPHY_BIST_OV1_RESET_N | (2u << ACIOPHY_BIST_OV1_PD_SHIFT));
+    RegWrite32(Port->Core, ACIOPHY_BIST_OV2,
+               ACIOPHY_BIST_OV2_RESET_N | ACIOPHY_BIST_OV2_PD);
+
+    /* Phase 1 */
+    RegSet32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+    if (!PollReg32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN, ACIOPHY_BIST_CFG1_USB_EN, 10000)) {
+        err = (NTSTATUS)0xE0000011u;
+    }
+    RegClear32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+    if (!PollReg32(Port->Core, ACIOPHY_BIST_STATUS2, ACIOPHY_BIST_STATUS2_LN0, 0, 10000)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: BIST STATUS2 phase 1 timeout (0x%x)\n",
+                  Port->PortIndex, RegRead32(Port->Core, ACIOPHY_BIST_STATUS2));
+        if (NT_SUCCESS(err)) err = (NTSTATUS)0xE0000012u;
+    }
+
+    RegSet32(Port->Core, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_STAT_RE);
+    DelayUs(10);
+    RegClear32(Port->Core, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_STAT_RE);
+
+    RegMask32(Port->Core, ACIOPHY_BIST_OV1, ACIOPHY_BIST_OV1_PD_MASK, 3u << ACIOPHY_BIST_OV1_PD_SHIFT);
+    DelayUs(10);
+
+    /* Phase 2 */
+    RegSet32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+    if (!PollReg32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN, ACIOPHY_BIST_CFG1_USB_EN, 10000)) {
+        if (NT_SUCCESS(err)) err = (NTSTATUS)0xE0000021u;
+    }
+    RegClear32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+    if (!PollReg32(Port->Core, ACIOPHY_BIST_STATUS2, ACIOPHY_BIST_STATUS2_LN0, 0, 10000)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: BIST STATUS2 phase 2 timeout (0x%x)\n",
+                  Port->PortIndex, RegRead32(Port->Core, ACIOPHY_BIST_STATUS2));
+        if (NT_SUCCESS(err)) err = (NTSTATUS)0xE0000022u;
+    }
+
+    RegSet32(Port->Core, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_STAT_RE);
+    DelayUs(10);
+    RegClear32(Port->Core, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_STAT_RE);
+
+    /* atcphy_clear_nonselected_phy_reset */
+    RegMask32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_PD_MASK, 3u);
+    RegClear32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_RESET);
+
+    /* Phase 3 */
+    RegClear32(Port->Core, ACIOPHY_BIST_OV2, ACIOPHY_BIST_OV2_RESET_N | ACIOPHY_BIST_OV2_PD);
+    RegSet32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+    if (!PollReg32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN, ACIOPHY_BIST_CFG1_USB_EN, 10000)) {
+        if (NT_SUCCESS(err)) err = (NTSTATUS)0xE0000031u;
+    }
+    RegClear32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+    RegClear32(Port->Core, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_CLK_EN);
+    return err;
+}
+
+static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Pipe == NULL || Port->Core == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!PipeClearStaleLock(Port, 2000)) {
+        return (NTSTATUS)0xE0000001u;
+    }
+
+    /* Ensure dummy PHY is enabled so the lock handshake ACKs on T8142 */
+    PipeEnableDummyPhyT8142(Port);
+
+    RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
+    RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+
+    RegSet32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+    if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, PIPE_LOCK_EN, 6000)) {
+        /* Matches AppleT8142USBXHCI / apple_t6050_usb3_pipe.h:61-66: when transitioning
+         * from parked DUMMY (0x42), LOCK_ACK may not assert within 6 ms; proceed with BIST & mux. */
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler lock timeout for USB3 (proceeding per T8142)\n",
+                  Port->PortIndex);
+    }
+
+    NTSTATUS st = AtcPhyHostBistT8122(Port);
+    if (!NT_SUCCESS(st)) {
+        RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+        RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+        (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 2000);
+        return st;
+    }
+
+    PipeSetMuxT8142(Port, PIPE_MUX_DATA_USB3, PIPE_MUX_CLK_USB3);
+    RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+    RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+    if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 5000)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler unlock timeout after USB3\n", Port->PortIndex);
+    }
+
+    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u;
+    if (mux != 0x10u) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 mux readback 0x%x != 0x10\n", Port->PortIndex, mux);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Port->PipeState = APPLE_TYPEC_PIPE_USB3;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Pipe == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!PipeClearStaleLock(Port, 6000)) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
+    RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+
+    RegSet32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+    if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, PIPE_LOCK_EN, 6000)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler lock timeout for USB4 (proceeding per atc.c)\n",
+                  Port->PortIndex);
+    }
+
+    PipeSetMuxT8142(Port, PIPE_MUX_DATA_USB4, PIPE_MUX_CLK_USB4);
+    RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+
+    RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+    (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 6000);
+
+    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u;
+    if (mux != 0x21u) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB4 mux readback 0x%x != 0x21\n", Port->PortIndex, mux);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Port->PipeState = APPLE_TYPEC_PIPE_USB4;
+    return STATUS_SUCCESS;
+}
+
+static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Usb2Phy == NULL) {
+        return;
+    }
+    uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+    uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+    if (usbctl == USB2PHY_USBCTL_RUN && (sig & USB2PHY_SIG_HOST) == USB2PHY_SIG_HOST) {
+        return;
+    }
+
+    ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_USB2_DFLT, (uint16_t)Port->PortIndex,
+                        Port->Usb2Phy, Port->Usb2PhyLen);
+    ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_USB2_HOST, (uint16_t)Port->PortIndex,
+                        Port->Usb2Phy, Port->Usb2PhyLen);
+    RegSet32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_RESET);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    DelayUs(10);
+    if (Port->Usb2Evt != NULL) {
+        RegSet32(Port->Usb2Evt, 0x0, (1u << 0) | (1u << 3));
+        DelayUs(10);
+    }
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_CLK_GATES);
+    DelayUs(5000);
+    RegWrite32(Port->Usb2Phy, USB2PHY_USBCTL, USB2PHY_USBCTL_RUN);
+}
+
+static NTSTATUS AtcPhyPowerOff(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Core == NULL) {
+        return STATUS_SUCCESS;
+    }
+    uint32_t pwr = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
+    if ((pwr & (ATCPHY_POWER_SLEEP_SMALL | ATCPHY_POWER_SLEEP_BIG | ATCPHY_POWER_APB_RESET_N)) == 0) {
+        return STATUS_SUCCESS;
+    }
+
+    RegClear32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+    RegClear32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+    RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
+
+    RegClear32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
+    (void)PollReg32(Port->Core, ATCPHY_POWER_STAT, ATCPHY_POWER_SLEEP_BIG, 0, 5000);
+
+    RegClear32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
+    (void)PollReg32(Port->Core, ATCPHY_POWER_STAT, ATCPHY_POWER_SLEEP_SMALL, 0, 5000);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AtcPhyPowerOn(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Core == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    RegSet32(Port->Core, ATCPHY_MISC, ATCPHY_MISC_RESET_N);
+
+    RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
+    if (!PollReg32(Port->Core, ATCPHY_POWER_STAT, ATCPHY_POWER_SLEEP_SMALL, ATCPHY_POWER_SLEEP_SMALL, 100000)) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: ATCPHY SLEEP_SMALL timeout\n", Port->PortIndex);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
+    if (!PollReg32(Port->Core, ATCPHY_POWER_STAT, ATCPHY_POWER_SLEEP_BIG, ATCPHY_POWER_SLEEP_BIG, 100000)) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: ATCPHY SLEEP_BIG timeout\n", Port->PortIndex);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    RegClear32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
+    RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+    return STATUS_SUCCESS;
+}
+
+static void AtcPhyWakeCommonT8122(PAPPLE_TYPEC_PORT_STATE Port) {
+    RegSet32(Port->Core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL);
+    DelayUs(10);
+    RegSet32(Port->Core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG);
+    DelayUs(10);
+    RegSet32(Port->Core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG_OV);
+    DelayUs(10);
+    RegClear32(Port->Core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP);
+    DelayUs(10);
+    RegSet32(Port->Core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, AUS_COMMON_SHIM_BIAS, AUS_COMMON_SHIM_BGBIAS_OV);
+    DelayUs(10);
+}
+
+static NTSTATUS AtcPhyConfigureMode(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    uint32_t Mode,
+    BOOLEAN Flipped
+    )
+{
+    NTSTATUS st;
+    uint16_t p = (uint16_t)Port->PortIndex;
+
+    /* Always park PIPE on DUMMY before changing high-speed lane mode. */
+    if (Port->PipeState != APPLE_TYPEC_PIPE_DUMMY) {
+        (void)PipeSwitchToDummy(Port, TRUE);
+    }
+
+    AtcPhyEnsureUsb2HostOn(Ctx, Port);
+
+    if (Mode == APPLE_TYPEC_MODE_OFF || Mode == APPLE_TYPEC_MODE_USB2) {
+        (void)AtcPhyPowerOff(Port);
+        PipeEnableDummyPhyT8142(Port);
+        Port->ActivePhyMode = Mode;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u: configured mode=%u (USB2/OFF) mux=0x%x\n",
+                  Port->PortIndex, Mode, RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+        return STATUS_SUCCESS;
+    }
+
+    /* Clean power cycle of ATCPHY core before programming new lanes */
+    (void)AtcPhyPowerOff(Port);
+    DelayUs(100);
+    st = AtcPhyPowerOn(Port);
+    if (!NT_SUCCESS(st)) {
+        Port->LastError = (uint32_t)st;
+        return st;
+    }
+
+    /* Apply live iBoot ADT tunables from 'AUCT' reserved handoff */
+    ULONG nAxi = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_AXI2AF, p, Port->Axi2af, Port->Axi2afLen);
+    ULONG nCmn = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, Port->Core, Port->CoreLen);
+    ULONG nLn = 0;
+
+    if (Mode == APPLE_TYPEC_MODE_USB3) {
+        uint16_t laneSec = Flipped ? AURA_USBC_SEC_ATCPHY_LANE1_USB : AURA_USBC_SEC_ATCPHY_LANE0_USB;
+        nLn = ApplyHandoffSection(Ctx, laneSec, p, Port->Core, Port->CoreLen);
+    } else if (Mode == APPLE_TYPEC_MODE_USB4) {
+        nLn += ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_LANE0_CIO, p, Port->Core, Port->CoreLen);
+        nLn += ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_LANE1_CIO, p, Port->Core, Port->CoreLen);
+    }
+
+    AtcPhyWakeCommonT8122(Port);
+
+    /* Configure T8122/T8142 LANE_MODE (0x60) & CROSSBAR (0x64) */
+    uint32_t laneMode = 0;
+    uint32_t crossbar = ACIOPHY_CROSSBAR_OFF;
+    if (Mode == APPLE_TYPEC_MODE_USB3) {
+        /* 3-bit fields: RX0[2:0], TX0[5:3], RX1[8:6], TX1[11:9] (USB4=0, USB3=1, DP=2, OFF=3) */
+        laneMode = Flipped ? ((2u << 0) | (2u << 3) | (1u << 6) | (1u << 9))
+                           : ((1u << 0) | (1u << 3) | (2u << 6) | (2u << 9));
+        crossbar = Flipped ? ACIOPHY_CROSSBAR_USB3_SWAP : ACIOPHY_CROSSBAR_USB3_DP;
+    } else if (Mode == APPLE_TYPEC_MODE_USB4) {
+        laneMode = 0u; /* all 4 sublanes = USB4 (0) */
+        crossbar = Flipped ? ACIOPHY_CROSSBAR_USB4_SWAP : ACIOPHY_CROSSBAR_USB4;
+    }
+
+    RegMask32(Port->Core, ACIOPHY_LANE_MODE_T8122, 0xFFFu, laneMode);
+    RegMask32(Port->Core, ACIOPHY_CROSSBAR_T8122, 0x3FFFFu, crossbar);
+    /* ATCPHY_MISC_LANE_SWAP (BIT2): set only for flipped USB3; intentionally clear for USB4 (Linux atc.c:1156) */
+    if (Mode == APPLE_TYPEC_MODE_USB3 && Flipped) {
+        RegSet32(Port->Core, ATCPHY_MISC, (1u << 2));
+    } else {
+        RegClear32(Port->Core, ATCPHY_MISC, (1u << 2));
+    }
+
+    /* Release PHY reset and wait for RCAL1 calibration done (Linux atc.c:4287-4308) */
+    RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+    if (!PollReg32(Port->Core, AUS_COMMON_DIG_RCAL1, AUS_COMMON_DIG_RCAL1_DONE,
+                   AUS_COMMON_DIG_RCAL1_DONE, 100000)) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: RCAL1 calibration timeout (mode=%u, RCAL1=0x%x)\n",
+                  Port->PortIndex, Mode, RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1));
+        Port->LastError = (uint32_t)STATUS_IO_TIMEOUT;
+        return STATUS_IO_TIMEOUT;
+    }
+
+    if (Mode == APPLE_TYPEC_MODE_USB3) {
+        st = PipeSwitchToUsb3Host(Port);
+        if (!NT_SUCCESS(st)) {
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 PIPE switch failed 0x%08x; parking DUMMY\n",
+                      Port->PortIndex, st);
+            (void)PipeSwitchToDummy(Port, FALSE);
+            Port->LastError = (uint32_t)st;
+            return st;
+        }
+    }
+
+    Port->ActivePhyMode = Mode;
+    Port->ActiveFlipped = Flipped;
+    Port->ReconfigCount++;
+    Port->LastError = 0;
+
+    TYPEC_LOG(DPFLTR_INFO_LEVEL,
+              "port%u: configured mode=%u flip=%u tunables=(%lu,%lu,%lu) RCAL1=0x%x MUX=0x%x\n",
+              Port->PortIndex, Mode, Flipped ? 1 : 0, nAxi, nCmn, nLn,
+              RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1),
+              RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+    return STATUS_SUCCESS;
+}
+
+/* -------------------------------------------------------------------------
+ * Port state polling & hotplug state machine
+ * ------------------------------------------------------------------------- */
+
+static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
+                               uint32_t Status, uint32_t DataStatus,
+                               uint32_t PwrStatus, uint32_t ActivePdo,
+                               uint32_t Vid, uint32_t Pid)
+{
+    APPLE_TYPEC_PORT_STATUS *s = &Port->Snapshot;
+    RtlZeroMemory(s, sizeof(*s));
+    s->Present         = Port->Present ? 1u : 0u;
+    s->PortIndex       = Port->PortIndex;
+    s->HpmUsid         = Port->HpmUsid;
+    s->ModeFourCc      = ModeCc;
+    s->AceStatus       = Status;
+    s->AceDataStatus   = DataStatus;
+    s->AcePowerStatus  = PwrStatus;
+    s->ActivePdo       = ActivePdo;
+    s->PartnerVid      = Vid;
+    s->PartnerPid      = Pid;
+    s->PlugPresent     = (Status & ACE3_STATUS_PLUG_PRESENT) ? 1u : 0u;
+    s->Flipped         = (Status & ACE3_STATUS_PLUG_FLIPPED) ? 1u : 0u;
+    s->PowerRoleSource = (Status & ACE3_STATUS_PORT_ROLE_SRC) ? 1u : 0u;
+    s->DataRoleHost    = (Status & ACE3_STATUS_DATA_ROLE_DFP) ? 1u : 0u;
+    s->Usb2Conn        = (DataStatus & ACE3_DS_USB2_CONN) ? 1u : 0u;
+    s->Usb3Conn        = (DataStatus & ACE3_DS_USB3_CONN) ? 1u : 0u;
+    s->Usb3Gen2        = (DataStatus & ACE3_DS_USB3_SPEED_GEN2) ? 1u : 0u;
+    s->Usb4Conn        = (DataStatus & ACE3_DS_USB4_CONN) ? 1u : 0u;
+    s->TbtConn         = (DataStatus & ACE3_DS_TBT_CONN) ? 1u : 0u;
+    s->DpConn          = (DataStatus & ACE3_DS_DP_CONN) ? 1u : 0u;
+    s->CableSpeed      = (DataStatus & ACE3_DS_CABLE_SPEED_MASK) >> ACE3_DS_CABLE_SPEED_SHIFT;
+    s->OverrideMode    = Port->OverrideMode;
+    s->ActivePhyMode   = Port->ActivePhyMode;
+    s->PipeState       = Port->PipeState;
+    if (Port->Core != NULL) {
+        s->RegPowerCtrl = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
+        s->RegLaneMode  = RegRead32(Port->Core, ACIOPHY_LANE_MODE_T8122);
+        s->RegCrossbar  = RegRead32(Port->Core, ACIOPHY_CROSSBAR_T8122);
+        s->RegRcal1     = RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1);
+    }
+    if (Port->Pipe != NULL) {
+        s->RegPipeMux = RegRead32(Port->Pipe, PIPE_MUX_CTRL);
+        s->RegPipeAon = RegRead32(Port->Pipe, PIPE_AON_GEN);
+        s->RegPipeNso = RegRead32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE);
+    }
+    if (Port->Usb2Phy != NULL) {
+        s->RegUsb2UsbCtl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL);
+        s->RegUsb2Ctl    = RegRead32(Port->Usb2Phy, USB2PHY_CTL);
+        s->RegUsb2Sig    = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+    }
+    s->ReconfigCount = Port->ReconfigCount;
+    s->LastError     = Port->LastError;
+}
+
+static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN ForceApply) {
+    if (!Port->Present) {
+        return;
+    }
+
+    uint32_t modeCc = 0, status = 0, dataStatus = 0, pwrStatus = 0, activePdo = 0;
+    uint32_t vid = 0, pid = 0;
+    uint8_t  evBuf[11] = { 0 };
+    uint8_t  rxId[24]  = { 0 };
+
+    /* Acknowledge any pending Ace3 interrupt event bits */
+    if (NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_INT_EVENT1, evBuf, 11))) {
+        BOOLEAN any = FALSE;
+        for (int i = 0; i < 11; i++) {
+            if (evBuf[i] != 0) any = TRUE;
+        }
+        if (any) {
+            (void)Ace3WriteReg(Ctx, Port, ACE3_REG_INT_CLEAR1, evBuf, 11);
+        }
+    }
+
+    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
+        return;
+    }
+    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_POWER_STATUS, (uint8_t *)&pwrStatus, 2);
+    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_ACTIVE_PDO, (uint8_t *)&activePdo, 4);
+
+    if ((status & ACE3_STATUS_PLUG_PRESENT) != 0 &&
+        NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_RX_ID_SOP, rxId, sizeof(rxId)))) {
+        /* Byte 0 = count, bytes 1..4 = ID Header VDO (VID in [15:0]), bytes 9..12 = Product VDO (PID in [31:16]) */
+        uint32_t idHdr = 0, prodVdo = 0;
+        RtlCopyMemory(&idHdr, rxId + 1, 4);
+        RtlCopyMemory(&prodVdo, rxId + 9, 4);
+        vid = idHdr & 0xFFFFu;
+        pid = (prodVdo >> 16) & 0xFFFFu;
+    }
+
+    BOOLEAN plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
+    BOOLEAN flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+
+    uint32_t desiredMode = APPLE_TYPEC_MODE_OFF;
+    if (Port->OverrideMode != APPLE_TYPEC_MODE_AUTO) {
+        desiredMode = Port->OverrideMode;
+        if (Port->ForceFlip) {
+            flipped = Port->ForcedFlipped;
+        }
+    } else if (plugPresent) {
+        if ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0) {
+            desiredMode = APPLE_TYPEC_MODE_USB4;
+        } else if ((dataStatus & ACE3_DS_USB3_CONN) != 0) {
+            desiredMode = APPLE_TYPEC_MODE_USB3;
+        } else {
+            desiredMode = APPLE_TYPEC_MODE_USB2;
+        }
+    }
+
+    if (ForceApply ||
+        desiredMode != Port->ActivePhyMode ||
+        (desiredMode >= APPLE_TYPEC_MODE_USB3 && flipped != Port->ActiveFlipped)) {
+        TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                  "port%u: state transition STATUS=0x%08x DS=0x%08x -> mode %u->%u flip=%u\n",
+                  Port->PortIndex, status, dataStatus, Port->ActivePhyMode, desiredMode, flipped ? 1 : 0);
+        if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
+            /* Tell AppleUsb4 to stop ACIO BEFORE we touch ATCPHY power/clocks (unlock around IPC). */
+            Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+            Port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+            WdfWaitLockRelease(Ctx->Lock);
+            NotifyUsb4Quiesce(Port->PortIndex);
+            WdfWaitLockAcquire(Ctx->Lock, NULL);
+            if (Ctx->Stopping) {
+                return;
+            }
+        }
+        (void)AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
+    }
+
+    Port->LastAceStatus     = status;
+    Port->LastAceDataStatus = dataStatus;
+    UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
+}
+
+VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
+
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (!ctx->Stopping) {
+        ctx->PollTicks++;
+        for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+            PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
+        }
+    }
+    WdfWaitLockRelease(ctx->Lock);
+}
+
+VOID AppleTypeCEvtPollTimer(WDFTIMER Timer) {
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
+    if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PollWorkItem);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * IOCTL Interface (for typec-status.exe AND AppleUsb4.sys)
+ * ------------------------------------------------------------------------- */
+
+VOID AppleTypeCEvtIoDeviceControl(
+    WDFQUEUE Queue,
+    WDFREQUEST Request,
+    size_t OutputBufferLength,
+    size_t InputBufferLength,
+    ULONG IoControlCode
+    )
+{
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t bytesReturned = 0;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+
+    switch (IoControlCode) {
+    case IOCTL_APPLE_TYPEC_GET_STATUS: {
+        APPLE_TYPEC_STATUS_RESPONSE *out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(out, sizeof(*out));
+            out->Version         = 1u;
+            out->ChipId          = ctx->ChipId;
+            out->BoardId         = ctx->BoardId;
+            out->GuestPortMask   = ctx->GuestPortMask;
+            out->HandoffValid    = ctx->HandoffValid ? 1u : 0u;
+            out->HandoffSections = ctx->HandoffSections;
+            out->InterruptCount  = (uint32_t)ctx->InterruptCount;
+            out->PollTicks       = ctx->PollTicks;
+            for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+                out->Ports[i] = ctx->Ports[i].Snapshot;
+            }
+            bytesReturned = sizeof(*out);
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_TYPEC_SET_MODE: {
+        APPLE_TYPEC_MODE_REQUEST *in = NULL;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present ||
+                in->Mode > APPLE_TYPEC_MODE_USB4) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
+                port->OverrideMode  = in->Mode;
+                port->ForceFlip     = in->ForceFlip ? TRUE : FALSE;
+                port->ForcedFlipped = in->Flipped ? TRUE : FALSE;
+                PollOnePortLocked(ctx, port, TRUE);
+                status = (port->LastError == 0) ? STATUS_SUCCESS : (NTSTATUS)port->LastError;
+            }
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_TYPEC_SET_PIPE: {
+        APPLE_TYPEC_PIPE_REQUEST *in = NULL;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
+                if (in->PipeTarget == APPLE_TYPEC_PIPE_DUMMY) {
+                    status = PipeSwitchToDummy(port, TRUE);
+                } else if (in->PipeTarget == APPLE_TYPEC_PIPE_USB3) {
+                    status = PipeSwitchToUsb3Host(port);
+                } else if (in->PipeTarget == APPLE_TYPEC_PIPE_USB4) {
+                    status = PipeSwitchToUsb4Routed(port);
+                } else {
+                    status = STATUS_INVALID_PARAMETER;
+                }
+            }
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_TYPEC_SEND_CMD: {
+        APPLE_TYPEC_CMD_REQUEST *in = NULL;
+        APPLE_TYPEC_CMD_RESPONSE *out = NULL;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+        if (NT_SUCCESS(status)) {
+            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        }
+        if (NT_SUCCESS(status)) {
+            if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present ||
+                in->DataInLen > sizeof(in->DataIn)) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                RtlZeroMemory(out, sizeof(*out));
+                NTSTATUS cmdSt = Ace3Exec4cc(ctx, &ctx->Ports[in->PortIndex], in->FourCc,
+                                             in->DataInLen ? in->DataIn : NULL, in->DataInLen,
+                                             out->DataOut, sizeof(out->DataOut));
+                out->Status = (uint32_t)cmdSt;
+                out->DataOutLen = NT_SUCCESS(cmdSt) ? sizeof(out->DataOut) : 0;
+                bytesReturned = sizeof(*out);
+                status = STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_TYPEC_FORCE_POLL: {
+        for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+            PollOnePortLocked(ctx, &ctx->Ports[i], TRUE);
+        }
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    WdfWaitLockRelease(ctx->Lock);
+    WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+}
+
+/* -------------------------------------------------------------------------
+ * KMDF PnP / Power / Interrupt Callbacks
+ * ------------------------------------------------------------------------- */
+
+static volatile uint8_t *MapMmio(PHYSICAL_ADDRESS Pa, ULONG Len, BOOLEAN Cached) {
+    return (volatile uint8_t *)MmMapIoSpaceEx(
+        Pa, Len,
+        Cached ? (PAGE_READONLY) : (PAGE_READWRITE | PAGE_NOCACHE));
+}
+
+NTSTATUS AppleTypeCEvtDevicePrepareHardware(
     WDFDEVICE Device,
     WDFCMRESLIST ResourcesRaw,
     WDFCMRESLIST ResourcesTranslated
     )
 {
-    PAPPLE_TYPEC_DEVICE_CONTEXT context = AppleTypeCGetContext(Device);
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    ULONG index;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR mems[32];
+    ULONG memCount = 0;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
-    context->I2cConnectionFound = FALSE;
-    context->I2cConnectionIdLowPart = 0;
-    context->I2cConnectionIdHighPart = 0;
-    context->InterruptResourceCount = 0;
+    for (ULONG i = 0; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (d != NULL && d->Type == CmResourceTypeMemory && memCount < 32) {
+            mems[memCount++] = *d;
+        }
+    }
 
-    for (index = 0; index < count; index++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+    TYPEC_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware: %lu memory resources\n", memCount);
+    if (memCount < 4) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "expected >= 4 memory resources, got %lu\n", memCount);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 
-        if (descriptor == NULL)
-            continue;
+    ctx->SpmiBase    = MapMmio(mems[0].u.Memory.Start, mems[0].u.Memory.Length, FALSE);
+    ctx->SpmiLen     = mems[0].u.Memory.Length;
+    ctx->PmgrNubBase = MapMmio(mems[1].u.Memory.Start, mems[1].u.Memory.Length, FALSE);
+    ctx->PmgrNubLen  = mems[1].u.Memory.Length;
+    ctx->PmgrAtcBase = MapMmio(mems[2].u.Memory.Start, mems[2].u.Memory.Length, FALSE);
+    ctx->PmgrAtcLen  = mems[2].u.Memory.Length;
+    ctx->HandoffBase = (uint8_t *)MapMmio(mems[3].u.Memory.Start, mems[3].u.Memory.Length, TRUE);
+    ctx->HandoffLen  = mems[3].u.Memory.Length;
 
-        if (descriptor->Type == CmResourceTypeInterrupt) {
-            context->InterruptResourceCount++;
+    if (!ctx->SpmiBase || !ctx->PmgrNubBase || !ctx->PmgrAtcBase || !ctx->HandoffBase) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ValidateHandoff(ctx);
+    if (!ctx->HandoffValid) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    ULONG idx = 4;
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        if ((ctx->GuestPortMask & (1u << p)) == 0) {
             continue;
         }
-        if (descriptor->Type != CmResourceTypeConnection)
-            continue;
-        if (descriptor->u.Connection.Class !=
-                CM_RESOURCE_CONNECTION_CLASS_SERIAL ||
-            descriptor->u.Connection.Type !=
-                CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C)
-            continue;
+        if (idx + 7 > memCount) {
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u missing MMIO resources (idx=%lu count=%lu)\n",
+                      p, idx, memCount);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
+        RtlZeroMemory(port, sizeof(*port));
+        port->Present    = TRUE;
+        port->PortIndex  = p;
+        port->HpmUsid    = gJ813HpmUsids[p];
+        port->Core       = MapMmio(mems[idx + 0].u.Memory.Start, mems[idx + 0].u.Memory.Length, FALSE);
+        port->CoreLen    = mems[idx + 0].u.Memory.Length;
+        port->Axi2af     = MapMmio(mems[idx + 1].u.Memory.Start, mems[idx + 1].u.Memory.Length, FALSE);
+        port->Axi2afLen  = mems[idx + 1].u.Memory.Length;
+        port->Lioa       = MapMmio(mems[idx + 2].u.Memory.Start, mems[idx + 2].u.Memory.Length, FALSE);
+        port->LioaLen    = mems[idx + 2].u.Memory.Length;
+        port->Usb2Phy    = MapMmio(mems[idx + 3].u.Memory.Start, mems[idx + 3].u.Memory.Length, FALSE);
+        port->Usb2PhyLen = mems[idx + 3].u.Memory.Length;
+        port->Usb2Evt    = MapMmio(mems[idx + 4].u.Memory.Start, mems[idx + 4].u.Memory.Length, FALSE);
+        port->Usb2EvtLen = mems[idx + 4].u.Memory.Length;
+        port->Pipe       = MapMmio(mems[idx + 5].u.Memory.Start, mems[idx + 5].u.Memory.Length, FALSE);
+        port->PipeLen    = mems[idx + 5].u.Memory.Length;
+        port->DrdCfg     = MapMmio(mems[idx + 6].u.Memory.Start, mems[idx + 6].u.Memory.Length, FALSE);
+        port->DrdCfgLen  = mems[idx + 6].u.Memory.Length;
+        idx += 7;
 
-        context->I2cConnectionFound = TRUE;
-        context->I2cConnectionIdLowPart = descriptor->u.Connection.IdLowPart;
-        context->I2cConnectionIdHighPart = descriptor->u.Connection.IdHighPart;
-        TYPEC_LOG(DPFLTR_INFO_LEVEL,
-                  "I2C connection resource id=%08lx:%08lx\n",
-                  context->I2cConnectionIdHighPart,
-                  context->I2cConnectionIdLowPart);
+        if (!port->Core || !port->Axi2af || !port->Lioa || !port->Usb2Phy ||
+            !port->Usb2Evt || !port->Pipe || !port->DrdCfg) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+        port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
     }
 
-    TYPEC_LOG(DPFLTR_INFO_LEVEL,
-              "resources: i2c-connection=%u interrupt-count=%lu\n",
-              context->I2cConnectionFound, context->InterruptResourceCount);
-
-    if (!context->I2cConnectionFound) {
-        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                  "no I2C connection resource in \\_CRS -- an SPMI-attached "
-                  "TPS6598x is out of scope for this skeleton, see README\n");
-    }
-
-    /* No hardware is actually opened, so there is nothing to fail on here:
-     * the device can enter D0 in the "detected resources, drove nothing"
-     * state described in the README. */
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-AppleTypeCEvtDeviceReleaseHardware(
-    WDFDEVICE Device,
-    WDFCMRESLIST ResourcesTranslated
-    )
-{
-    PAPPLE_TYPEC_DEVICE_CONTEXT context = AppleTypeCGetContext(Device);
+static void UnmapIf(volatile uint8_t **Ptr, ULONG *Len) {
+    if (*Ptr != NULL && *Len != 0) {
+        MmUnmapIoSpace((PVOID)*Ptr, *Len);
+        *Ptr = NULL;
+        *Len = 0;
+    }
+}
 
+NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated) {
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
-    context->I2cConnectionFound = FALSE;
+
+    ctx->Stopping = TRUE;
+    if (ctx->PollTimer != NULL) {
+        WdfTimerStop(ctx->PollTimer, TRUE);
+    }
+    if (ctx->PollWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PollWorkItem);
+    }
+
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        UnmapIf(&ctx->Ports[p].Core,    &ctx->Ports[p].CoreLen);
+        UnmapIf(&ctx->Ports[p].Axi2af,  &ctx->Ports[p].Axi2afLen);
+        UnmapIf(&ctx->Ports[p].Lioa,    &ctx->Ports[p].LioaLen);
+        UnmapIf(&ctx->Ports[p].Usb2Phy, &ctx->Ports[p].Usb2PhyLen);
+        UnmapIf(&ctx->Ports[p].Usb2Evt, &ctx->Ports[p].Usb2EvtLen);
+        UnmapIf(&ctx->Ports[p].Pipe,    &ctx->Ports[p].PipeLen);
+        UnmapIf(&ctx->Ports[p].DrdCfg,  &ctx->Ports[p].DrdCfgLen);
+        ctx->Ports[p].Present = FALSE;
+    }
+    UnmapIf(&ctx->SpmiBase,    &ctx->SpmiLen);
+    UnmapIf(&ctx->PmgrNubBase, &ctx->PmgrNubLen);
+    UnmapIf(&ctx->PmgrAtcBase, &ctx->PmgrAtcLen);
+    if (ctx->HandoffBase != NULL && ctx->HandoffLen != 0) {
+        MmUnmapIoSpace(ctx->HandoffBase, ctx->HandoffLen);
+        ctx->HandoffBase = NULL;
+        ctx->HandoffLen = 0;
+    }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-AppleTypeCEvtDeviceD0Entry(
-    WDFDEVICE Device,
-    WDF_POWER_DEVICE_STATE PreviousState
-    )
-{
-    PAPPLE_TYPEC_DEVICE_CONTEXT context = AppleTypeCGetContext(Device);
-    NTSTATUS status;
-
+NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
     UNREFERENCED_PARAMETER(PreviousState);
 
-    /* "SSPS" (tps6598x_powerup, tps6598x.c:264) is the first command
-     * tps6598x.c ever issues; demonstrating the call shape here, not
-     * actually driving hardware -- see AppleTypeCIssueCommand. */
-    status = AppleTypeCIssueCommand(context, "SSPS");
-    UNREFERENCED_PARAMETER(status);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    ctx->Stopping = FALSE;
 
-    /* Unlike AppleUsbDwc3, D0Entry does not propagate the NEEDS-HARDWARE
-     * failure: no destructive or unsafe operation was attempted (no
-     * transport was opened, let alone written to), so there is nothing to
-     * roll back. The device simply has no working command path yet. */
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
+        if (!port->Present) {
+            continue;
+        }
+        /* Wake guest Ace3 HPM, ensure S0 power state (SSPS 0), and bring up ATCPHY! */
+        if (NT_SUCCESS(SpmiWakeup(ctx, port->HpmUsid))) {
+            port->HpmAwake = TRUE;
+            uint8_t pstate = 0xFF;
+            if (NT_SUCCESS(Ace3ReadReg(ctx, port, ACE3_REG_POWER_STATE, &pstate, 1)) && pstate != 0) {
+                uint8_t s0 = 0;
+                (void)Ace3Exec4cc(ctx, port, "SSPS", &s0, 1, NULL, 0);
+            }
+        }
+        PollOnePortLocked(ctx, port, TRUE);
+    }
+
+    WdfWaitLockRelease(ctx->Lock);
+
+    if (ctx->PollTimer != NULL) {
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(500));
+    }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-AppleTypeCEvtDeviceD0Exit(
-    WDFDEVICE Device,
-    WDF_POWER_DEVICE_STATE TargetState
-    )
-{
-    PAPPLE_TYPEC_DEVICE_CONTEXT context = AppleTypeCGetContext(Device);
-
+NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
     UNREFERENCED_PARAMETER(TargetState);
-    TYPEC_LOG(DPFLTR_INFO_LEVEL, "D0Exit interrupts=%lu\n",
-              context->InterruptCount);
+
+    ctx->Stopping = TRUE;
+    if (ctx->PollTimer != NULL) {
+        WdfTimerStop(ctx->PollTimer, TRUE);
+    }
+    if (ctx->PollWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PollWorkItem);
+    }
     return STATUS_SUCCESS;
 }
 
-BOOLEAN
-AppleTypeCEvtInterruptIsr(
-    WDFINTERRUPT Interrupt,
-    ULONG MessageID
-    )
-{
+BOOLEAN AppleTypeCEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID) {
     WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
-    PAPPLE_TYPEC_DEVICE_CONTEXT context = AppleTypeCGetContext(device);
-
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
     UNREFERENCED_PARAMETER(MessageID);
 
-    /*
-     * NEEDS-HARDWARE: INT_EVENT1 (TPS_REG_INT_EVENT1, AppleTypeCCore.h)
-     * would need to be read back over the (unopened) transport to know
-     * which event fired, and INT_CLEAR1 written to acknowledge it. This
-     * skeleton never unmasks any TPS6598x interrupt, so this line should
-     * never assert; if it does, there is nothing safe to do but count it.
-     */
-    context->InterruptCount++;
-    TYPEC_LOG(DPFLTR_WARNING_LEVEL, "%s",
-              "NEEDS-HARDWARE: unexpected interrupt; not claimed\n");
-    return FALSE;
+    InterlockedIncrement(&ctx->InterruptCount);
+    WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
 }
 
-VOID
-AppleTypeCEvtInterruptDpc(
-    WDFINTERRUPT Interrupt,
-    WDFOBJECT AssociatedObject
-    )
-{
-    UNREFERENCED_PARAMETER(Interrupt);
+VOID AppleTypeCEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject) {
+    WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
     UNREFERENCED_PARAMETER(AssociatedObject);
-    /* Unreachable while AppleTypeCEvtInterruptIsr never claims the line. */
+
+    if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PollWorkItem);
+    }
 }
 
-NTSTATUS
-AppleTypeCEvtDeviceAdd(
-    WDFDRIVER Driver,
-    PWDFDEVICE_INIT DeviceInit
-    )
-{
-    WDF_PNPPOWER_EVENT_CALLBACKS pnpPowerCallbacks;
-    WDF_OBJECT_ATTRIBUTES deviceAttributes;
-    WDF_INTERRUPT_CONFIG interruptConfig;
+NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_INTERRUPT_CONFIG irqCfg;
+    WDF_TIMER_CONFIG timerCfg;
+    WDF_WORKITEM_CONFIG workCfg;
+    WDF_IO_QUEUE_CONFIG queueCfg;
+    UNICODE_STRING ntName;
+    UNICODE_STRING dosName;
     WDFDEVICE device;
-    PAPPLE_TYPEC_DEVICE_CONTEXT context;
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Driver);
 
-    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
-    pnpPowerCallbacks.EvtDevicePrepareHardware =
-        AppleTypeCEvtDevicePrepareHardware;
-    pnpPowerCallbacks.EvtDeviceReleaseHardware =
-        AppleTypeCEvtDeviceReleaseHardware;
-    pnpPowerCallbacks.EvtDeviceD0Entry = AppleTypeCEvtDeviceD0Entry;
-    pnpPowerCallbacks.EvtDeviceD0Exit = AppleTypeCEvtDeviceD0Exit;
-    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes,
-                                             APPLE_TYPEC_DEVICE_CONTEXT);
-    status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    context = AppleTypeCGetContext(device);
-    RtlZeroMemory(context, sizeof(*context));
-    context->Device = device;
-
-    WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, AppleTypeCEvtInterruptIsr,
-                              AppleTypeCEvtInterruptDpc);
-    status = WdfInterruptCreate(device, &interruptConfig,
-                                 WDF_NO_OBJECT_ATTRIBUTES, &context->Interrupt);
+    RtlInitUnicodeString(&ntName, APPLE_TYPEC_NT_DEVICE_NAME);
+    status = WdfDeviceInitAssignName(DeviceInit, &ntName);
     if (!NT_SUCCESS(status)) {
-        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "WdfInterruptCreate failed 0x%08lx\n",
-                  status);
+        return status;
+    }
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = AppleTypeCEvtDevicePrepareHardware;
+    pnp.EvtDeviceReleaseHardware = AppleTypeCEvtDeviceReleaseHardware;
+    pnp.EvtDeviceD0Entry         = AppleTypeCEvtDeviceD0Entry;
+    pnp.EvtDeviceD0Exit          = AppleTypeCEvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLE_TYPEC_DEVICE_CONTEXT);
+    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ctx = AppleTypeCGetContext(device);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->Device = device;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    status = WdfWaitLockCreate(&attrs, &ctx->Lock);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_WORKITEM_CONFIG_INIT(&workCfg, AppleTypeCEvtPollWorkItem);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    status = WdfWorkItemCreate(&workCfg, &attrs, &ctx->PollWorkItem);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, AppleTypeCEvtPollTimer, 500);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    status = WdfTimerCreate(&timerCfg, &attrs, &ctx->PollTimer);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleTypeCEvtInterruptIsr, AppleTypeCEvtInterruptDpc);
+    status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
+    if (!NT_SUCCESS(status)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "WdfInterruptCreate failed 0x%08x (continuing polled)\n", status);
+        ctx->Interrupt = NULL;
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchSequential);
+    queueCfg.EvtIoDeviceControl = AppleTypeCEvtIoDeviceControl;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(device, &queueCfg, &attrs, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlInitUnicodeString(&dosName, APPLE_TYPEC_DOS_DEVICE_NAME);
+    status = WdfDeviceCreateSymbolicLink(device, &dosName);
+    if (!NT_SUCCESS(status)) {
         return status;
     }
 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-DriverEntry(
-    PDRIVER_OBJECT DriverObject,
-    PUNICODE_STRING RegistryPath
-    )
-{
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG config;
-    NTSTATUS status;
-
     WDF_DRIVER_CONFIG_INIT(&config, AppleTypeCEvtDeviceAdd);
-    status = WdfDriverCreate(DriverObject, RegistryPath,
-                              WDF_NO_OBJECT_ATTRIBUTES, &config,
-                              WDF_NO_HANDLE);
-    if (!NT_SUCCESS(status)) {
-        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "WdfDriverCreate failed 0x%08lx\n",
-                  status);
-    }
-    return status;
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
