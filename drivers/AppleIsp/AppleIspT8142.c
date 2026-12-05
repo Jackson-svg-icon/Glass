@@ -11,12 +11,22 @@
 #include "AppleIsp.h"
 
 /*
- * Optional per-machine IMX958 ISP calibration setfile extracted by the user
- * from their own macOS installation (not redistributed in source control).
- * Placed at C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin.
+ * Optional IMX958 ISP calibration setfile extracted from the user's own macOS
+ * installation (not redistributed in source control). Search order prefers
+ * Aurora's canonical staged vendorfw tree before manual fallback paths:
+ *   1. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
+ *   2. C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
+ *   3. C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
+ *
+ * Raw aurora-installer/macOS setfiles (magic 0x22240106 BE) receive the
+ * idempotent clean-room H17 lens-shading stride fixup in-driver before
+ * CH_SET_FILE_LOAD.
  */
-#define NTASI_ISP_IMX958_SETFILE_PATH L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin"
-#define NTASI_ISP_IMX958_SETFILE_MIN  0x20u
+static const PCWSTR g_T8142Imx958SetfilePaths[3] = {
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2224_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\apple\\isp_2224_01XX.dat",
+    L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
+};
 
 static NTSTATUS
 AppleIspT8142ReadSetfileFromDisk(
@@ -24,57 +34,79 @@ AppleIspT8142ReadSetfileFromDisk(
     _Out_ ULONG *OutSize
     )
 {
-    UNICODE_STRING path;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    FILE_STANDARD_INFORMATION fsi;
-    HANDLE hFile = NULL;
-    NTSTATUS st;
-    ULONG fileBytes;
+    NTSTATUS lastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+    ULONG i;
 
     *OutSize = 0u;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->DataSurface.Virtual || Device->DataSurface.Size < NTASI_ISP_IMX958_SETFILE_MIN)
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->DataSurface.Virtual ||
+        Device->DataSurface.Size < NTASI_ISP_SETFILE_MIN_SIZE)
         return STATUS_INVALID_DEVICE_STATE;
 
-    RtlInitUnicodeString(&path, NTASI_ISP_IMX958_SETFILE_PATH);
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    for (i = 0u; i < RTL_NUMBER_OF(g_T8142Imx958SetfilePaths); i++) {
+        UNICODE_STRING path;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK iosb;
+        FILE_STANDARD_INFORMATION fsi;
+        HANDLE hFile = NULL;
+        NTSTATUS st;
+        ULONG fileBytes;
 
-    st = ZwCreateFile(&hFile,
-                      GENERIC_READ | SYNCHRONIZE,
-                      &oa,
-                      &iosb,
-                      NULL,
-                      FILE_ATTRIBUTE_NORMAL,
-                      FILE_SHARE_READ,
-                      FILE_OPEN,
-                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-                      NULL,
-                      0u);
-    if (!NT_SUCCESS(st))
-        return st;
+        RtlInitUnicodeString(&path, g_T8142Imx958SetfilePaths[i]);
+        InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    RtlZeroMemory(&fsi, sizeof(fsi));
-    st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
-    if (!NT_SUCCESS(st)) {
+        st = ZwCreateFile(&hFile,
+                          GENERIC_READ | SYNCHRONIZE,
+                          &oa,
+                          &iosb,
+                          NULL,
+                          FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ,
+                          FILE_OPEN,
+                          FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                          NULL,
+                          0u);
+        if (!NT_SUCCESS(st)) {
+            lastStatus = st;
+            continue;
+        }
+
+        RtlZeroMemory(&fsi, sizeof(fsi));
+        st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+        if (!NT_SUCCESS(st)) {
+            ZwClose(hFile);
+            lastStatus = st;
+            continue;
+        }
+
+        if (fsi.EndOfFile.QuadPart < (LONGLONG)NTASI_ISP_SETFILE_MIN_SIZE ||
+            (ULONGLONG)fsi.EndOfFile.QuadPart > (ULONGLONG)Device->DataSurface.Size) {
+            ZwClose(hFile);
+            lastStatus = STATUS_INVALID_BUFFER_SIZE;
+            continue;
+        }
+
+        fileBytes = (ULONG)fsi.EndOfFile.QuadPart;
+        RtlZeroMemory(Device->DataSurface.Virtual, Device->DataSurface.Size);
+        st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb,
+                        Device->DataSurface.Virtual, fileBytes, NULL, NULL);
         ZwClose(hFile);
-        return st;
+        if (!NT_SUCCESS(st) || iosb.Information != fileBytes) {
+            lastStatus = NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
+            continue;
+        }
+
+        if (!ntasi_isp_setfile_is_imx958((const uint8_t *)Device->DataSurface.Virtual, fileBytes)) {
+            NTASI_ISP_ERR("T8142 setfile candidate %lu rejected (bad IMX958 magic)", i);
+            lastStatus = STATUS_INVALID_IMAGE_FORMAT;
+            continue;
+        }
+
+        (VOID)ntasi_isp_setfile_fixup_h17((uint8_t *)Device->DataSurface.Virtual, fileBytes);
+        *OutSize = fileBytes;
+        return STATUS_SUCCESS;
     }
 
-    if (fsi.EndOfFile.QuadPart < (LONGLONG)NTASI_ISP_IMX958_SETFILE_MIN ||
-        (ULONGLONG)fsi.EndOfFile.QuadPart > (ULONGLONG)Device->DataSurface.Size) {
-        ZwClose(hFile);
-        return STATUS_INVALID_BUFFER_SIZE;
-    }
-
-    fileBytes = (ULONG)fsi.EndOfFile.QuadPart;
-    st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb,
-                    Device->DataSurface.Virtual, fileBytes, NULL, NULL);
-    ZwClose(hFile);
-    if (!NT_SUCCESS(st) || iosb.Information != fileBytes)
-        return NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
-
-    *OutSize = fileBytes;
-    return STATUS_SUCCESS;
+    return lastStatus;
 }
 
 /* ----------------------------------------------------- Hardware Definitions */
@@ -1909,10 +1941,10 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     /* 2. Load optional user-extracted IMX958 setfile from disk (INOUT on H17) */
     if (Device->Telemetry.SensorVersion == NTASI_ISP_T8142_SENSOR_IMX958 &&
         Device->DataSurface.Virtual &&
-        Device->DataSurface.Size >= NTASI_ISP_IMX958_SETFILE_MIN) {
+        Device->DataSurface.Size >= NTASI_ISP_SETFILE_MIN_SIZE) {
         ULONG setfileSize = 0u;
         st = AppleIspT8142ReadSetfileFromDisk(Device, &setfileSize);
-        if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_IMX958_SETFILE_MIN) {
+        if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_SETFILE_MIN_SIZE) {
             __dsb(_ARM64_BARRIER_SY);
             RtlZeroMemory(blk, 0x18u);
             T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));
@@ -1925,7 +1957,7 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
             else
                 NTASI_ISP_ERR("T8142 setfile load failed 0x%08lx (continuing)", st);
         } else {
-            NTASI_ISP_ERR("T8142 optional setfile not loaded (0x%08lx); stage user-extracted apple-isp-imx958-setfile.bin in System32\\drivers for full color calibration", st);
+            NTASI_ISP_ERR("T8142 optional setfile not loaded (0x%08lx); run tools\\stage-aurora-vendorfw.ps1 to stage aurora-firmware\\apple\\isp_2224_01XX.dat for full color calibration", st);
         }
     }
 

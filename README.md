@@ -71,12 +71,24 @@ tools/driver test all
 ## External firmware and calibration
 
 No proprietary Apple firmware, calibration blobs, Apple compiler outputs, or
-Microsoft WDK/Windows binaries are distributed in this repository. Where
-hardware needs per-machine calibration or vendor firmware, extract it from your
-own macOS installation and place it on the Windows guest:
+Microsoft WDK/Windows binaries are distributed in this repository.
+[`aurora-installer`](https://github.com/aurora-silicon/aurora-installer)
+extracts per-model and per-machine firmware onto `ESP:\vendorfw\firmware.tar`
+and `ESP:\vendorfw\manifest.txt` during installation. On Windows 11, run
+[`tools/stage-aurora-vendorfw.ps1`](tools/stage-aurora-vendorfw.ps1) as
+Administrator to verify SHA-256 digests and stage the tree atomically into
+`C:\Windows\System32\drivers\aurora-firmware\`:
 
-- **J813 Camera ISP color calibration**: `C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin`
-- **J813 AOP Ambient Light calibration**: `C:\Windows\System32\drivers\aop-als-cal.bin`
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
+```
+
+Drivers consume staged `aurora-firmware\` paths automatically (with legacy
+manual fallbacks preserved):
+
+- **J813 Camera ISP color calibration (`AppleIsp`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat` (raw `aurora-installer` setfiles work drop-in; H17 lens-shading fixup runs in-driver)
+- **J813 AOP Ambient Light calibration (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\aop-als-cal.bin`
+- **J813 N1 Wi-Fi/BT FTAB (`AppleCentauriBus`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin` (pass `-ProvisionCentauriHash` to bind `FirmwareSha256`)
 - **J813 ANE live inference harness**: pass `--fixture-dir <dir>` to `ane-test.exe` with your own compiled `.hwx` + aux sections
 
 See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.

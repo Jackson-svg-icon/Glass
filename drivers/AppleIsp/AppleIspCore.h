@@ -463,4 +463,19 @@ uint32_t ntasi_isp_gpio_offset(uint32_t index);
 /* Byte offset of ISP_COPROC_IRQ_MASK_<n>. */
 uint32_t ntasi_isp_irq_mask_offset(uint32_t index);
 
+/* -- H17 / IMX958 setfile validation and lens-shading stride fixup -------- *
+ *
+ * Clean-room implementation matching the public Linux apple-isp driver
+ * (isp_setfile_fixup_h17 in drivers/media/platform/apple/isp/isp-cam.c).
+ * Raw macOS / aurora-installer setfiles (apple/isp_2224_01XX.dat, magic
+ * 0x22240106 big-endian) carry non-zero row strides (2 * width) in lens
+ * shading descriptor records (tags 0xc003, 0xc01b, 0xc01c, 0xc01f, 0xc021)
+ * that H17 firmware expects cleared before CH_SET_FILE_LOAD.
+ */
+#define NTASI_ISP_SETFILE_MAGIC_IMX958 0x22240106u
+#define NTASI_ISP_SETFILE_MIN_SIZE     0x20u
+
+bool ntasi_isp_setfile_is_imx958(const uint8_t *buf, size_t len);
+uint32_t ntasi_isp_setfile_fixup_h17(uint8_t *buf, size_t len);
+
 #endif /* NTASI_APPLE_ISP_CORE_H */

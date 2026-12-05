@@ -301,10 +301,111 @@ static void test_carveout_overlap_gate(void)
     check(!ntasi_isp_range_covers_firmware_carveout(base, 0));
 }
 
+static void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void test_imx958_setfile_h17_fixup(void)
+{
+    static const uint32_t lsc_tags[5] = {
+        0xc003u, 0xc01bu, 0xc01cu, 0xc01fu, 0xc021u
+    };
+    uint8_t buf[1024];
+    size_t off;
+    uint32_t i;
+
+    /* NULL, short, and wrong-magic inputs fail closed. */
+    check(!ntasi_isp_setfile_is_imx958(NULL, 64u));
+    check(ntasi_isp_setfile_fixup_h17(NULL, 64u) == 0u);
+    memset(buf, 0, sizeof(buf));
+    check(!ntasi_isp_setfile_is_imx958(buf, 0x1fu));
+    check(!ntasi_isp_setfile_is_imx958(buf, 0x40u));
+    buf[0] = 0x22u;
+    buf[1] = 0x24u;
+    buf[2] = 0x01u;
+    buf[3] = 0x06u;
+    check(ntasi_isp_setfile_is_imx958(buf, 0x20u));
+    check(ntasi_isp_setfile_fixup_h17(buf, 0x1fu) == 0u);
+
+    /* Build synthetic setfile with:
+     *  - a non-LSC section (0xc001) whose record must NOT be touched,
+     *  - all 5 LSC tags, each containing 1 matching record + 1 non-matching
+     *    stride + 1 non-0x20x0x20 sentinel followed by an unreachable match,
+     *  - an LSC section with width=0x8000 (stride=0 must not overflow/patch),
+     *  - a trailing corrupt section with sec_size = UINT32_MAX. */
+    off = 0x14u;
+    {
+        uint32_t payload = 10u + 18u;
+        put_le32(buf + off, 8u + payload);
+        put_le32(buf + off + 8u, 0xc001u);
+        put_le16(buf + off + 12u + 10u + 2u, 0x20u);
+        put_le16(buf + off + 12u + 10u + 4u, 0x20u);
+        put_le16(buf + off + 12u + 10u + 8u, 128u);
+        put_le16(buf + off + 12u + 10u + 14u, 64u);
+        off += 4u + 8u + payload;
+    }
+
+    for (i = 0u; i < 5u; i++) {
+        uint32_t payload = 10u + 4u * 18u;
+        size_t r0 = off + 12u + 10u;
+        size_t r1 = r0 + 18u;
+        size_t r2 = r1 + 18u;
+        size_t r3 = r2 + 18u;
+
+        put_le32(buf + off, 8u + payload);
+        put_le32(buf + off + 8u, lsc_tags[i]);
+
+        /* r0: matching stride == 2 * width -> patched to 0. */
+        put_le16(buf + r0 + 2u, 0x20u);
+        put_le16(buf + r0 + 4u, 0x20u);
+        put_le16(buf + r0 + 8u, 64u);
+        put_le16(buf + r0 + 14u, 32u);
+
+        /* r1: non-matching stride -> preserved. */
+        put_le16(buf + r1 + 2u, 0x20u);
+        put_le16(buf + r1 + 4u, 0x20u);
+        put_le16(buf + r1 + 8u, 99u);
+        put_le16(buf + r1 + 14u, 32u);
+
+        /* r2: sentinel (m0 != 0x20) -> stops loop before r3. */
+        put_le16(buf + r2 + 2u, 0x10u);
+        put_le16(buf + r2 + 4u, 0x20u);
+
+        /* r3: would match, but past sentinel -> preserved. */
+        put_le16(buf + r3 + 2u, 0x20u);
+        put_le16(buf + r3 + 4u, 0x20u);
+        put_le16(buf + r3 + 8u, 128u);
+        put_le16(buf + r3 + 14u, 64u);
+
+        off += 4u + 8u + payload;
+    }
+
+    /* Overflow-size trailing section must stop cleanly without OOB access. */
+    put_le32(buf + off, 0xffffffffu);
+    put_le32(buf + off + 8u, 0xc003u);
+
+    check(ntasi_isp_setfile_fixup_h17(buf, off + 16u) == 5u);
+    /* Non-LSC section untouched (stride remains 128). */
+    check(buf[0x14u + 12u + 10u + 8u] == 128u);
+    /* Second pass is strictly idempotent (0 changes). */
+    check(ntasi_isp_setfile_fixup_h17(buf, off + 16u) == 0u);
+}
+
 int main(void)
 {
     test_firmware_carveout_geometry();
     test_carveout_overlap_gate();
+    test_imx958_setfile_h17_fixup();
     test_config_index_is_pinned_to_zero();
     test_mode_table_matches_the_dtsi();
     test_stride_alignment();

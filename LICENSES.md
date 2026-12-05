@@ -20,13 +20,17 @@ specific file header.
 ## External runtime firmware and calibration files
 
 Proprietary Apple firmware, per-machine sensor calibration blobs, and Apple
-compiler outputs are never committed to this repository. Drivers that require
-vendor data load user-extracted files from disk at runtime:
+compiler outputs are never committed to this repository. `aurora-installer`
+extracts per-machine/per-model firmware into `ESP:\vendorfw\firmware.tar` +
+`ESP:\vendorfw\manifest.txt`, and `tools/stage-aurora-vendorfw.ps1` verifies
+every SHA-256 digest and stages files into
+`C:\Windows\System32\drivers\aurora-firmware\` at runtime:
 
-- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin` (user-extracted IMX958 setfile from macOS).
-- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData` from macOS).
+- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat` (raw `aurora-installer` IMX958 setfile; in-driver clean-room H17 stride fixup; legacy fallback `apple-isp-imx958-setfile.bin`).
+- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData`; legacy fallback `aop-als-cal.bin`).
+- **Apple N1 Wireless (`AppleCentauriBus`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin` (verified against device-key `FirmwareSha256`; legacy fallback `AppleN1-25G76.ftab`).
 - **Apple ANE test harness (`AppleAne/tools/ane-test.c`)**: user-compiled `.hwx` + aux sections supplied via `--fixture-dir <dir>` at runtime.
-- **Broadcom / Centauri wireless & USB4 Type5**: user-extracted firmware staged outside source control.
+- **Broadcom wireless, MTP trackpad, & USB4 Type5**: user-extracted firmware staged outside source control.
 
 The code-level evidence behind this table is in
 [`docs/prior-art.md`](docs/prior-art.md). This is an engineering policy, not

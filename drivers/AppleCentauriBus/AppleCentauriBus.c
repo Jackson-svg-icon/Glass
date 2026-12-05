@@ -184,16 +184,24 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
 }
 static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     DECLARE_CONST_UNICODE_STRING(name,L"FirmwareSha256");
-    DECLARE_CONST_UNICODE_STRING(path,L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab");
-    WDFKEY key;ULONG length=0,type=0;OBJECT_ATTRIBUTES attributes;HANDLE file=NULL;
-    IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;NTSTATUS status;
+    static const PCWSTR paths[2]={
+        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j813-ftab.bin",
+        L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",
+    };
+    WDFKEY key;ULONG length=0,type=0,i;HANDLE file=NULL;
+    IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;NTSTATUS status=STATUS_OBJECT_NAME_NOT_FOUND;
     status=WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ,WDF_NO_OBJECT_ATTRIBUTES,&key);
     if(!NT_SUCCESS(status))return status;
     status=WdfRegistryQueryValue(key,&name,sizeof(b->FirmwareHash),b->FirmwareHash,&length,&type);WdfRegistryClose(key);
     if(!NT_SUCCESS(status) || type!=REG_BINARY || length!=32)return STATUS_INVALID_IMAGE_HASH;
-    InitializeObjectAttributes(&attributes,(PUNICODE_STRING)&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
-    status=ZwCreateFile(&file,FILE_READ_DATA|SYNCHRONIZE,&attributes,&io,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
-        FILE_OPEN,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT,NULL,0);
+    for(i=0;i<RTL_NUMBER_OF(paths);i++) {
+        UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;
+        RtlInitUnicodeString(&path,paths[i]);
+        InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+        status=ZwCreateFile(&file,FILE_READ_DATA|SYNCHRONIZE,&attributes,&io,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
+            FILE_OPEN,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT,NULL,0);
+        if(NT_SUCCESS(status))break;
+    }
     if(!NT_SUCCESS(status))return status;
     status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);
     if(NT_SUCCESS(status) && (info.EndOfFile.QuadPart<0x30 || info.EndOfFile.QuadPart>64*1024*1024))status=STATUS_INVALID_IMAGE_FORMAT;

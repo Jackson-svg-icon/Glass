@@ -228,3 +228,82 @@ uint32_t ntasi_isp_irq_mask_offset(uint32_t index)
 {
     return NTASI_ISP_COPROC_IRQ_MASK_0 + index * NTASI_ISP_COPROC_IRQ_MASK_STRIDE;
 }
+
+static uint16_t ntasi_isp_get_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+
+static uint32_t ntasi_isp_get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t ntasi_isp_get_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24)
+         | ((uint32_t)p[1] << 16)
+         | ((uint32_t)p[2] << 8)
+         | (uint32_t)p[3];
+}
+
+bool ntasi_isp_setfile_is_imx958(const uint8_t *buf, size_t len)
+{
+    if (buf == NULL || len < NTASI_ISP_SETFILE_MIN_SIZE)
+        return false;
+    return ntasi_isp_get_be32(buf) == NTASI_ISP_SETFILE_MAGIC_IMX958;
+}
+
+static bool ntasi_isp_is_h17_lsc_tag(uint32_t tag)
+{
+    return tag == 0xc003u || tag == 0xc01bu || tag == 0xc01cu ||
+           tag == 0xc01fu || tag == 0xc021u;
+}
+
+uint32_t ntasi_isp_setfile_fixup_h17(uint8_t *buf, size_t len)
+{
+    size_t off = 0x14u;
+    uint32_t patched = 0u;
+
+    if (buf == NULL || len < 0x20u)
+        return 0u;
+
+    while (off + 12u <= len) {
+        uint32_t sec_size = ntasi_isp_get_le32(buf + off);
+        uint32_t tag = ntasi_isp_get_le32(buf + off + 8u);
+        size_t end;
+
+        if (sec_size < 8u || (size_t)sec_size > len - off - 4u)
+            break;
+
+        end = off + 4u + (size_t)sec_size;
+        if (ntasi_isp_is_h17_lsc_tag(tag)) {
+            size_t rec = off + 12u + 10u;
+            uint32_t idx;
+
+            for (idx = 0u; idx < 16u && rec + 18u <= end; idx++, rec += 18u) {
+                uint16_t m0 = ntasi_isp_get_le16(buf + rec + 2u);
+                uint16_t m1 = ntasi_isp_get_le16(buf + rec + 4u);
+                uint16_t stride;
+                uint16_t width;
+
+                if (m0 != 0x20u || m1 != 0x20u)
+                    break;
+
+                stride = ntasi_isp_get_le16(buf + rec + 8u);
+                width = ntasi_isp_get_le16(buf + rec + 14u);
+                if (stride != 0u && (uint32_t)stride == (uint32_t)width * 2u) {
+                    buf[rec + 8u] = 0u;
+                    buf[rec + 9u] = 0u;
+                    patched++;
+                }
+            }
+        }
+        off = end;
+    }
+
+    return patched;
+}

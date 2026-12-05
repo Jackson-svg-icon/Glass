@@ -75,7 +75,10 @@ missing/duplicate ranges fail before firmware or MMIO access. The production
 `tests/e2e/centauri-bus-resources.py`; see the
 [failure model and evidence](../../docs/j813-n1-resource-admission.md).
 
-The fixed firmware path is `\SystemRoot\System32\drivers\AppleN1-25G76.ftab`.
+The driver searches `\SystemRoot\System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin`
+(staged from `aurora-installer`'s `ESP:\vendorfw\firmware.tar` via
+`tools/stage-aurora-vendorfw.ps1`) first and falls back to
+`\SystemRoot\System32\drivers\AppleN1-25G76.ftab`.
 The device key must provide `FirmwareSha256` as a 32-byte REG_BINARY matching
 the authorized image. No firmware, hash default or identity is bundled.
 

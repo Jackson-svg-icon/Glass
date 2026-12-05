@@ -102,14 +102,22 @@ have bounded polling fallbacks.
 ## External calibration setfile (T8142 / IMX958)
 
 Apple ISP sensor calibration setfiles are proprietary firmware data and are not
-redistributed in this repository. For full color calibration on J813 (T8142 /
-IMX958), extract the setfile from your own macOS installation and place it at:
+redistributed in this repository. Run `tools\stage-aurora-vendorfw.ps1` on
+Windows to verify and stage the `ESP:\vendorfw\firmware.tar` bundle created by
+`aurora-installer` into `C:\Windows\System32\drivers\aurora-firmware\`.
+
+`AppleIsp` searches for the IMX958 setfile (magic `0x22240106` BE) in order:
 
 ```text
+C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
+C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
 C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
 ```
 
-If the file is absent, the driver logs an informational notice and continues
+Raw `aurora-installer` / macOS `isp_2224_01XX.dat` files work drop-in: the
+driver applies the clean-room, idempotent H17 lens-shading row-stride fixup
+(`ntasi_isp_setfile_fixup_h17`) before issuing `CH_SET_FILE_LOAD`. If no
+setfile is present, the driver logs an informational notice and continues
 camera bring-up without failing stream initialization.
 
 ## Remaining work

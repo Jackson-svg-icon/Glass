@@ -32,7 +32,9 @@ AddReg = DevicePolicy
 HKR,,DeviceCharacteristics,0x00010001,0x100
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; Provision FirmwareSha256 (32-byte REG_BINARY) from the authorized image.
-; The image must already exist at System32\drivers\AppleN1-25G76.ftab.
+; The driver loads System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin
+; (staged by tools\stage-aurora-vendorfw.ps1 from aurora-installer's vendorfw)
+; and falls back to System32\drivers\AppleN1-25G76.ftab.
 ; There is deliberately no default hash or redistributable firmware here.
 [DriverFiles]
 AppleCentauriBus.sys

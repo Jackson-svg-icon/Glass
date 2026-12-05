@@ -645,13 +645,14 @@ static void AopLoadAdtCalibration(PAOP_DEVICE_CONTEXT Dev)
 
 static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
 {
-    static const PCWSTR paths[2] = {
+    static const PCWSTR paths[3] = {
+        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin"
     };
     uint32_t i;
 
-    for (i = 0; i < 2u; i++) {
+    for (i = 0; i < 3u; i++) {
         UNICODE_STRING uPath;
         OBJECT_ATTRIBUTES oa;
         IO_STATUS_BLOCK iosb;
