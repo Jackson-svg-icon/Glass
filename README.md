@@ -1,103 +1,100 @@
-# Aurora Silicon
+# AuroraSilicon
 
-Experimental Windows-on-Arm drivers, HAL extensions, and bring-up tooling for
-Apple Silicon.
+Open-source Windows-on-Arm kernel drivers, HAL extension (`AicHal`), user-mode
+graphics/media components, and bring-up tooling for Apple Silicon Macs.
 
 > [!WARNING]
-> This is research software. It can crash Windows, corrupt data, or leave a
-> test machine needing recovery. Use disposable installations, verified
-> backups, and a known-good recovery path.
+> This is experimental research software. It can crash Windows, corrupt data,
+> or leave a test machine needing recovery. Use disposable installations,
+> verified backups, and a known-good recovery path.
 
-## Scope and status
+## Scope and targets
 
 Apple Silicon does not expose the standard PC interfaces Windows expects.
-Aurora provides portable hardware cores, Windows drivers, ACPI/firmware
-contracts, and diagnostics for closing that gap.
+AuroraSilicon provides portable hardware cores, Windows 11 ARM64 drivers,
+ACPI/firmware contracts, and diagnostics across the unified stack:
 
-Support is target-specific. Hardware facts belong in `targets/<target>`, Mu
-board packages, or explicit support tables; reusable code should select
-capabilities rather than branch on a board name. A successful build or boot is
-not proof that a driver is safe or complete.
-
-The repository includes hardware-tested components, diagnostic-only drivers,
-and design/host-test scaffolding. Each component README states its own level.
-`drivers/README.md` defines the common status language.
-
-This repository is one part of the boot stack. Matching m1n1, Project Mu,
-ACPI, Windows image, signing, and boot configuration may also be required.
+- **Boot / hypervisor / firmware / graphics companions**:
+  [`aura`](https://github.com/aurora-silicon/aura) (EL2 hypervisor),
+  [`mu`](https://github.com/aurora-silicon/mu) (Project Mu UEFI + ACPI), and
+  [`mesa`](https://github.com/aurora-silicon/mesa) (Borealis Vulkan ICD & `AuroraD3D11`).
+- **Active unified targets**:
+  - **J813** (MacBook Air M5 / `T8142` / G17G) — NVMe, AIC3, Display/DCP + HW cursor, WDDM GPU, Wi-Fi/BT (N1 Centauri), Camera (ISP17a), Neural Engine (MCDM NPU), AVD/AVE video decode/encode, SMC + AOP Sensors, Battery, Keyboard/Trackpad (MTP), Backlight, CPUFreq.
+  - **J516c** (MacBook Pro M3 Max / `T6031` / G15C) — NVMe, AIC3 V2m MSI, 120 Hz ProMotion HDR Display/DCP 27.2, WDDM GPU, Broadcom/Jura Wi-Fi & Bluetooth, MTP input, SMC battery/lid/buttons, CPUFreq PEP.
+  - **J804** (MacBook Neo A18 Pro / `T8152` / G18) — carrier-hosted Windows profile, `m6input`, G18 GPU/scanout, session & QEMU tooling (`targets/j804/`).
+  - **J414s / J714s** — reference manifests and platform profiles (`targets/j414s/`, `targets/j714s/`).
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `drivers/` | Windows drivers and portable hardware cores |
-| `drivers/AicHal/` | Native Apple interrupt-controller HAL extension |
-| `umd/` | D3D11 user-mode display driver work |
-| `gpu/` | AGX/Honeykrisp/DXVK integration |
-| `auroradbg/` | `abg` build, boot, recovery, and guest-control service |
-| `targets/` | Selected-machine manifests and launch contracts |
-| `tools/driver` | Driver build/package/test entry point |
-| `tests/` | Repository-level host contracts |
+| `drivers/` | Windows ARM64 kernel drivers, `AicHal`, and portable hardware cores |
+| `umd/` | D3D11 user-mode display driver components |
+| `gpu/` | Borealis Vulkan / DXVK / vkd3d / G17 probes and test tools |
+| `apps/` | Windows user-mode companion utilities (`AuroraControl`, `AuroraFanControl`, `AuroraFurMarkVK`) |
+| `auroradbg/` | `abg` build, boot, recovery, and guest-control CLI/service |
+| `targets/` | Per-machine manifests, profiles, and launch contracts |
+| `integration/` | Host/hardware integration and differential test harnesses |
+| `tests/` | Repository-level host contracts and kernel-safety checks |
+| `tools/` | Build, signing, packaging, and telemetry decoding tools |
+| `docs/` | Architecture notes and subsystem documentation |
+| `LICENSES/` | Full license texts (`MIT`, `GPL-2.0-only`, `Apache-2.0`) |
 
 ## Build and test
 
-Use the shared driver command where a native recipe exists:
+Run portable host tests (Linux or macOS with `clang` and `python3`):
+
+```sh
+python3 tests/check-kernel-safety.py
+drivers/AppleAgxWddm/tests/run-host-tests.sh
+drivers/AppleDisplay/tests/run-host-tests.sh
+drivers/AppleIsp/tests/run-host-tests.sh
+```
+
+Cross-build ARM64 Windows drivers on macOS by pointing `AURORA_ASAHI_WORKSPACE`
+(or `WDK_ROOT` / `SDK_ROOT`) at your extracted Microsoft WDK/SDK 10.0.26100
+dependencies:
+
+```sh
+AURORA_ASAHI_WORKSPACE=/path/to/asahi-workspace \
+  OUT_DIR=/path/to/out \
+  drivers/AppleAgxWddm/build-macos.sh
+```
+
+Shared driver commands are also available via `tools/driver`:
 
 ```sh
 tools/driver list
-tools/driver build usb-dwc3
-tools/driver test usb-dwc3
-tools/driver package usb-bot
 tools/driver test all
 ```
 
-Drivers without a macOS recipe require Visual Studio 2022, the matching
-Windows SDK/WDK, ARM64 tools, and test signing. HAL-extension signing needs
-credentials and policy that are not distributed here.
+## External firmware and calibration
 
-End-to-end firmware builds and supervised boots use `abg`. Select a target
-explicitly with `AURORADBG_TARGET` or the ignored workspace `.env`; see
-`targets/README.md` and `auroradbg/README.md`.
+No proprietary Apple firmware, calibration blobs, Apple compiler outputs, or
+Microsoft WDK/Windows binaries are distributed in this repository. Where
+hardware needs per-machine calibration or vendor firmware, extract it from your
+own macOS installation and place it on the Windows guest:
 
-## Evidence and bug reports
+- **J813 Camera ISP color calibration**: `C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin`
+- **J813 AOP Ambient Light calibration**: `C:\Windows\System32\drivers\aop-als-cal.bin`
+- **J813 ANE live inference harness**: pass `--fixture-dir <dir>` to `ane-test.exe` with your own compiled `.hwx` + aux sections
 
-Useful reports include:
+See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.
 
-- exact Mac model, SoC, and selected target;
-- Windows build and image type;
-- driver, Mu, and m1n1 commit IDs;
-- package and payload hashes;
-- complete serial/hypervisor/debugger logs; and
-- the last known-good configuration.
+## Provenance, licensing, and contributing
 
-Test one meaningful variable per hardware boot when isolating a failure.
-Photos and symptoms help, but they do not replace logs.
+Acceptable inputs include Asahi/Aurora Linux sources, upstream `aura`/`m1n1`/Mu
+work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware traces from
+project-owned Macs. Leaked source, private Apple documentation, and proprietary
+blobs are never accepted.
 
-## Provenance, licensing, and security
-
-Acceptable inputs include Asahi/Linux sources, upstream m1n1/Mu work, public
-Arm/ACPI/UEFI/WDK documentation, Microsoft public symbols, and traces captured
-from project-owned hardware. Leaked source, private Apple documentation, and
-material of uncertain provenance are not acceptable.
-
-File SPDX headers and the most specific accompanying license control. New
-original work is generally MIT; adapted GPL code remains under its applicable
-terms. Every import must retain source revision, license, attribution, and the
-copy/adaptation/reimplementation method. See `LICENSES.md`.
-
-Test signing, modified boot policy, private HAL interfaces, and direct MMIO
-change the system's security model. Do not use this stack on a machine holding
-irreplaceable or sensitive data. Report suspected vulnerabilities privately
-to the maintainers before publishing details.
-
-Substantial work was produced with LLM assistance. Host tests, traces, review,
-and reproducible builds reduce risk but do not make generated code trustworthy.
+Original contributions in this repository are MIT-licensed by default; per-file
+`SPDX-License-Identifier` headers and [`LICENSE`](LICENSE) /
+[`LICENSES.md`](LICENSES.md) govern each file. See
+[`CONTRIBUTING.md`](CONTRIBUTING.md) before opening issues or pull requests.
 
 ## Project relationship
 
-Aurora is independent experimental work, not an official Asahi Linux or
-NT-for-ASi product. Report Aurora failures here rather than to those projects
-unless an upstream maintainer asks for them.
-
-Thanks to Asahi Linux, NT-for-ASi, m1n1, Project Mu, TianoCore, and everyone
-contributing hardware time, traces, recovery work, reviews, and tests.
+AuroraSilicon is independent experimental work, not an official Asahi Linux or
+NT-for-ASi product. Thanks to Asahi Linux, NT-for-ASi, Project Mu, TianoCore,
+and all contributors testing hardware, traces, and reviews.

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Clean committed ARM64 miniport build with before/after local input binding."""
 import argparse,hashlib,json,os,pathlib,shutil,subprocess,sys
 P=pathlib.Path;H=P(__file__).resolve().parent;R=H.parents[1]
-a=argparse.ArgumentParser();a.add_argument('--out',type=P,required=True);a.add_argument('--workspace',type=P,default=P('/Users/mcruz/Developer/aurora-silicon/asahi-workspace'));a=a.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False)
+a=argparse.ArgumentParser();a.add_argument('--out',type=P,required=True);a.add_argument('--workspace',type=P,default=P('/path/to/aurora-silicon/asahi-workspace'));a=a.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 r={'schema':1,'result':'incomplete','hardware_qualified':False,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=R,text=True).strip(),'source_status':subprocess.check_output(['git','status','--porcelain'],cwd=R,text=True),'scope':'entire driver source tree, selected WDK/SDK include and ARM64 library trees, invoked tool bytes and LLVM implementation libraries before/after build; not complete host runtime attestation'}
 try:

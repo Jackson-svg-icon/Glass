@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: MIT
 """Validated external Apple ACIO Type5 firmware bundle construction."""
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -157,26 +159,23 @@ def extract_type5_bundle(bootkc: Path) -> tuple[bytes, dict[str, str | int]]:
     }
 
 
-# Ordered candidates for an unconfigured `usb4_bootkc`.  Existence only is
-# checked here; the digests are enforced by extract_type5_bundle().
-#
-# Uncompressed images come first deliberately: a restore kernelcache must be
-# decompressed before its blobs are readable, so it is a valid source but not
-# a zero-setup one.
-DEFAULT_BOOTKC_CANDIDATES = (
-    Path("/Users/dj/Developer/Asahi/artifacts/106-t6050-sptm-m1n1-late-host-xnu-wdt-hold.kc"),
-    Path("/Users/dj/Developer/Asahi/artifacts/107-t6050-sptm-first-ap-ml-io-wdt-hold.kc"),
-)
+# Optional environment-configured candidate BootKC paths for an unconfigured
+# `usb4_bootkc`. Existence only is checked here; digests are enforced by
+# extract_type5_bundle().
+DEFAULT_BOOTKC_CANDIDATES: tuple[Path, ...] = ()
 
 
 def discover_bootkc() -> Path | None:
-    """First existing candidate BootKC, or None.
+    """First existing candidate BootKC from AURORA_USB4_BOOTKC or defaults, or None.
 
-    Exists so that an unset `usb4_bootkc` does not silently disable the
-    firmware-load path.  The Type5 ACIO/TMU blobs are byte-identical across
-    the T6050 and T6020 images, so any candidate that validates yields the
-    same bundle.
+    The Type5 ACIO/TMU blobs are byte-identical across T6050 and T6020 images,
+    so any user-provided candidate that validates yields the same bundle.
     """
+    env_kc = os.environ.get("AURORA_USB4_BOOTKC")
+    if env_kc:
+        p = Path(env_kc)
+        if p.is_file():
+            return p
     for candidate in DEFAULT_BOOTKC_CANDIDATES:
         if candidate.is_file():
             return candidate

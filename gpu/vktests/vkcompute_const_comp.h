@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 	// 1116.4.0
 	 #pragma once
 static const uint32_t vkcompute_const_spv[] = {

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Is the compositor actually ALIVE, or is it crash-looping?
 #
 # WHY THIS EXISTS: DXVK writes <proc>_d3d11.log with mode "w", so EVERY restart

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Present-recopy acceptance workflow (SNAPSHOT-FLIP-FAILURES.md, fix (b)).
 
 Builds the actual display bodies of AppleAgxWddmDisplay.c (flip start, per-blt

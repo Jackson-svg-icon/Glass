@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Create-only .23.2 package: corrected ICD, version and exact probe identity only."""
 from pathlib import Path
 import argparse,hashlib,importlib.util,json,re,shlex,shutil,subprocess
 H=Path(__file__).resolve().parent;ROOT=H.parents[1]
-OLDROOT=Path('/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon')
-CRT=Path('/Users/mcruz/.codex/worktrees/j813-native-crt-optin/AuroraSilicon')
+OLDROOT=Path('/path/to/worktree/AuroraSilicon')
+CRT=Path('/path/to/worktree/AuroraSilicon')
 OLD=OLDROOT/'build/native-triton/final-01/package';OLD_SHA='c835c745192170a3a14d7efda793df1477674f1b8fcb8b2e958fdcd8914df543'
-ICD=Path('/Users/mcruz/.codex/worktrees/j813-bridge-adapter-identity/j813-g17-windows/build/adapter-identity/component-01/component-manifest.json')
+ICD=Path('/path/to/worktree/j813-g17-windows/build/adapter-identity/component-01/component-manifest.json')
 ICD_MAN_SHA='55cb7236df4b29cd53e1b10f7fcc6f2a6231d0511ad7a7dda2c6d52610be2f12'
 OLD_ICD='6ed7380a57db59def52ab4603909b9c7f298649ed9584844f083905739494213';NEW_ICD='6a039e7fd089f1e9455af1ed92208490c746c430d6b0c879814158d1d881a1de';NEW_LENGTH=54115328
 MEMBERS=['AppleAgxWddm.sys','AppleAgxNativeTriton.inf','AuroraD3D11Triton.dll','dxvk_d3d11.dll','dxvk_dxgi.dll','vulkan_asahi.dll','dxvk.conf','native-triton-icd.json']

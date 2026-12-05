@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 # Recorder reused from integration/j813-primary-scanout/verify.py native_build.
 import argparse, hashlib, json, os, subprocess, sys
 from pathlib import Path
@@ -55,7 +56,7 @@ sys.exit(r.returncode)
             else: raise AssertionError('unresolved compiler dependency: '+name)
             tool_paths.add(dep);pending.append(dep)
     tools={str(p):digest(p) for p in sorted(tool_paths)}
-    env=os.environ.copy();env.update(ASI_ASAHI_WORKSPACE='/Users/mcruz/Developer/aurora-silicon/asahi-workspace',
+    env=os.environ.copy();env.update(ASI_ASAHI_WORKSPACE='/path/to/aurora-silicon/asahi-workspace',
         OUT_DIR=str(folder/'package'),CLANG_CL=str(w),J813_REAL_CLANG=str(real),J813_RECORD_DIR=str(records))
     r=run(['zsh',script],folder,'build',env);assert r.returncode==0,'native build failed'
     inputs=dict(tools)

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Verify the signed ARM64 AppleMtpHid DriverStore package."""
 
 from __future__ import annotations

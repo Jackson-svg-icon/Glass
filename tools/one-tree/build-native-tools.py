@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """build-native-tools.py: mesa_clc, vtn_bindgen2 and asahi_clc for this Mac, from ONE Mesa commit.
 
 The Windows Vulkan build (gpu/honeykrisp-port/build-windows.sh with MESA_CLC_NATIVE) runs these three

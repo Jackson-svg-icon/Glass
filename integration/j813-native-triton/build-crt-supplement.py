@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Build only the corrected probe; all installed catalog members remain donors."""
 import argparse,hashlib,json,pathlib,re,shlex,subprocess
 H=pathlib.Path(__file__).resolve().parent;ROOT=H.parents[1]
-OLD=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon')
+OLD=pathlib.Path('/path/to/worktree/AuroraSilicon')
 PACKAGE=OLD/'build/native-triton/final-01/package'
 PACKAGE_SHA='c835c745192170a3a14d7efda793df1477674f1b8fcb8b2e958fdcd8914df543'
 def pin(p):

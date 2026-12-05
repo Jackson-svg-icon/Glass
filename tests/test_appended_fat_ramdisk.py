@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Offline tests for the Mu/m1n1 appended FAT-ramdisk contract."""
 
 from __future__ import annotations

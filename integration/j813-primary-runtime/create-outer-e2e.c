@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* R28: a failed measurement fails the DDI create itself and leaves no handle reachable.
  * run-create.py wraps two verbatim pieces of the real tritonCreateResource (the resource setup, tritonResource.c:1851-1866,
  * and the external-memory block, :1876-1928) as outer_create(), with usage/bind/misc given directly (the

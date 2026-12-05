@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Actual standard primary ownership transaction; Windows PFN/CPU maps modeled (since 0.20.3.0 U1b an Mm-level
 model: the real source mappers run on it).
 

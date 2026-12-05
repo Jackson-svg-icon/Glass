@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Modeled runtime callbacks, bridge and backend for the create-path case. Every allocation the user-mode
  * driver requests through pfnAllocateCb, and every flag set it hands the runtime-device bridge, is recorded.
  * Backend textures are linear only when the create asked for TRITON_D3D11_MISC_LINEAR_EXPORT; otherwise

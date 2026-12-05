@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Host-only contracts for the current read-only post-boot harness."""
 
 from __future__ import annotations

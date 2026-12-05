@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Stage E: the FULL unified start with no GPU producer (FULL-NO-PRODUCER-FAILURES.md).
 Actual bodies: AgxwG17BackendStart, AgxwG17ConsumeUnifiedArm, the no-producer
 gate AgxwJ813NoProducerRefuse, the admission core and the lifecycle; OS,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Decode AgxwJ813SnapshotSlotV1 (core/agxw_j813_snapshot_slot.h,
 struct agxw_j813_snapshot_slot_v1) as JSON: which memory the two standard
 snapshot slots took (0.20.3.0 U1a, design r2 B4). requested is the

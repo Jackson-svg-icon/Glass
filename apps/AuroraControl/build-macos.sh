@@ -5,7 +5,7 @@ set -euo pipefail
 
 app_dir=${0:A:h}
 project_dir=${app_dir:h:h}
-toolchains=${TOOLCHAINS:-/Volumes/Untitled/aurora-silicon/j813/build/toolchains}
+toolchains=${TOOLCHAINS:?set TOOLCHAINS}
 cc=${CC:-$toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 out=${OUT_DIR:-$project_dir/build/aurora-control}

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Continuous GDI repaint window: a DEPENDABLE compositing load.
  *
  * The PowerShell/WinForms spinner used before kept exiting on its own, which

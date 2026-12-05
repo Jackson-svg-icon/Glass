@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """AppleDcp is a portable AppleDisplay library, never a second driver."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Present full screen straight to the panel, with no DWM in the path.
  *
  * DWM is a bad first test for the flip path: it decides blt-vs-flip from

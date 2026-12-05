@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Unchanged structural DXBC gate from source-pinned app-local oracle."""
 import struct
 def require(v, reason):

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """GET_TIME case (umd rebuild R27): what Mesa's timestamp consumers return when the kernel's AGXW_ESC_GET_TIME escape
 answers at 1 GHz (after the kernel's S0 fix), at 24 MHz (today's kernel), or fails (today's kernel at 1 GHz).
 
@@ -14,7 +15,7 @@ import argparse, hashlib, json, os, re, shutil, subprocess, sys
 sys.dont_write_bytecode = True
 H = Path(__file__).resolve().parent
 R = H.parents[1]
-MESA = Path('/Volumes/Untitled/aurora-silicon/mesa')
+MESA = Path('/path/to/aurora-silicon/mesa')
 TREES = [('boot153', 'ad6e0e20584e6774cdb8dc1c32c2a8ecb451453a', '3261fa41593333a5cca89d8ba64b358cdb8851e7'),
          ('ship', '1c230ccdc7e4fca40138cdf1b1d7a781589b3aa3', 'HEAD')]
 BODIES = [('src/asahi/lib/agx_device.c', 'static void', 'agx_init_timestamps'),

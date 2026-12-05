@@ -25,7 +25,7 @@ REM script rather than under %TEMP%.
 REM
 REM Why not argv alone: over SSH the whole command line arrives as ONE string
 REM and cmd treats '=' as a token separator, so
-REM   capture-fault.cmd C:\Users\x\AppData\Local\Temp\out.txt
+REM   capture-fault.cmd %TEMP%\out.txt
 REM parses fine but a caller-quoted "OUT=...\out.txt" form does not, and the
 REM %TEMP% default expands to a path that has tripped this already.
 set "OUT=%NTASI_CAPTURE_OUT%"

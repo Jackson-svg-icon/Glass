@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Full byte and lifecycle artifact check; physical runner owns journal/fence/exit gates."""
 import argparse,hashlib,json,pathlib,re,struct
 P=pathlib.Path;ICD='0d280580a3a15cdcf83a9a15911776753b4d833d41a8bc2db123148ddc582d1b';WORDS=65536

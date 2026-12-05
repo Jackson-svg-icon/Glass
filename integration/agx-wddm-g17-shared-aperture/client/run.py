@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Actual shared client workflow under an explicit Vulkan/NT ownership model."""
 import argparse,hashlib,json,os,pathlib,shutil,subprocess
 P=pathlib.Path;H=P(__file__).resolve().parent;R=H.parents[2];V=R/'gpu/vktests'
-a=argparse.ArgumentParser();a.add_argument('--out',type=P,required=True);a.add_argument('--headers',type=P,default=P('/Users/mcruz/Developer/aurora-silicon/toolchains/downloads/dxvk/include/vulkan/include'));a=a.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False)
+a=argparse.ArgumentParser();a.add_argument('--out',type=P,required=True);a.add_argument('--headers',type=P,default=P('/path/to/aurora-silicon/toolchains/downloads/dxvk/include/vulkan/include'));a=a.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 files=[H/'run.py',H/'e2e.c',H.parent/'FAILURE-MODEL.md',V/'vkshared.h',V/'vkshared.c',V/'vksha256.h']+list(a.headers.rglob('*.h'))
 r={'result':'incomplete','hardware_qualified':False,'scope':'actual shared_run body; modeled Vulkan memory/NT reference ownership, no hardware or Windows execution','sources':{str(p):sha(p) for p in files},'commands':[],'mutants':[]}

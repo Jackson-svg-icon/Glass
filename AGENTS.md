@@ -1,19 +1,39 @@
-This project is bring-up of Windows on Arm on Apple Silicon Macs, based on previous work on Asahi Linux.
+# Aurora Silicon assistant policy: AuroraSilicon
 
-`AuroraSilicon` repo contains the drivers & the main AIC HAL extension that allows Windows to talk in terms of Apple's interrupt controller.
+**Org rulebook:** https://github.com/aurora-silicon/agent-guidelines/blob/main/AGENTS.md (binding; this file only adds repo specifics).
 
-It depends on `m1n1` bootloader, forked from Asahi Linux, and Project Mu for UEFI on Apple Silicon. Both are placed adjacent, `../m1n1 ` and `../mu`.
+This is Aurora Silicon's own policy for AI coding assistants working in
+this repository. It is the only assistant instruction file this tree
+carries. Upstream projects' instruction files are never carried here.
 
-Aurora Debug CLI i.e. `abg` is used to manage all the workflows, from building m1n1, mu to booting Windows and debugging it live on a Mac connected over USB-C (must have m1n1 proxy setup already as default boot object).
+AGENTS.md, CLAUDE.md, GEMINI.md and .github/copilot-instructions.md are
+copies of .github/aurora/AGENTS.md. The aurora-agent-policy workflow
+puts them back if anything else replaces them, including an upstream
+merge. To change the policy, edit .github/aurora/AGENTS.md.
 
-`abg` CLI is the entire toolchain for developing Windows drivers for Apple Silicon Macs through iteration & live hardware testing. 
+## Repo specifics
 
-Read `docs/REFERENCE.md` in `auroradbg` for CLI reference for full boot/debugging workflow.
+### Overview
 
-Testing rules:
+`AuroraSilicon` contains the Windows-on-Arm kernel drivers, HAL extension
+(`AicHal`), user-mode display/graphics components, `auroradbg` (`abg`),
+and target manifests/tooling for running Windows 11 on Apple Silicon Macs
+alongside `aura` (EL2 hypervisor), `mu` (Project Mu UEFI), and `mesa`
+(Borealis Vulkan / AuroraD3D11).
 
+### Testing and hygiene
+
+- Use the Context Mode plugin whenever it can reduce low-signal output.
+- Fan independent work out to isolated agents and preserve unrelated worktrees.
 - Never write unit tests after you write code.
-- Highly prefer E2E tests as the sole testing mechanism. Use them to verify complex features work. At the end of E2E tests, produce a verifiable and repeatable artifact.
-- If you must test a system in isolation, first write down all the ways it could fail, then write the code.
-- Preserve existing tests that catch real bugs missed by E2E coverage; establish coverage before removing them.
-- Use the Context Mode Plugin whenever you can to save tokens.
+- Highly prefer E2E tests as the sole testing mechanism. Use them to verify
+  complex features work. At the end of E2E tests, produce a verifiable and
+  repeatable artifact.
+- If you must test a system in isolation, first write down all the ways it
+  could fail, then write the code.
+- Delete low-signal unit tests that would not catch a real bug missed by E2E
+  tests. Preserve tests that provide distinct failure coverage.
+- Never commit proprietary Apple firmware/calibration blobs, Apple compiler
+  outputs, Microsoft WDK/SDK binaries, compiled build outputs (`bin/`, `obj/`,
+  `build/`, `*.sys`, `*.dll`, `*.dylib`, `*.so`), signing keys, or hardcoded
+  local user paths.

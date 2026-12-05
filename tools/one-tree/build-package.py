@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """build-package.py: the ONE build of the J813 combined driver package (design decisions 1 and 2).
 
 From one clean commit of this tree and the commits pinned in tools/one-tree/PINS.json it builds

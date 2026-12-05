@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * NO SEH ON THE DDI PATHS.
  *

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Refuse to retire a working daemon for source that cannot even import.
 
 ABG hot-reloads itself: any change to its own Python source makes the loaded

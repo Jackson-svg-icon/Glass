@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 $ErrorActionPreference='Stop'
 $script:TimeoutRecord='C:\AuroraSilicon\staging\j813-display-timeouts-v7.json'
 function Invoke-PowerCfg([string[]]$Arguments) {

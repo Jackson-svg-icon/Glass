@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Source guards for the asynchronous Windows BTHX transport boundary."""
 
 from __future__ import annotations

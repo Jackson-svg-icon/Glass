@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Capture the EL2 + guest state that identifies WHY interrupt delivery stopped.
 #
 # RUN THIS BEFORE REBOOTING A WEDGED GUEST. The signature is: every CPU parked in

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Actual job/mapper/boot cores; firmware completion and VDM output are modeled.
  * Resize fixtures specify geometry/capacity/placements independently. They do
  * not claim shader execution or correct large-surface raster output. */

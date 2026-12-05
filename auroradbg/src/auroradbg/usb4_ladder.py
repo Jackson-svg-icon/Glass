@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Bounded USB4 / Apple Type5 ACIO phase ladder.
 
 One agent-safe command that walks the left boot port's USB4 bring-up in

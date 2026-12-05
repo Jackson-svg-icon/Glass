@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compare cen_pcie_cycle with the pinned, hardware-proven Linux J813 port cycle.
 
 The Linux file is read from the given kernel tree at the pinned commit (not

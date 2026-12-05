@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * d3dcompute -- execute a real signed DXIL compute shader through the full
  * D3D12 path, headlessly, and verify the numerical result.

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The regression runner must be able to fail (coordinator's ruling, 2026-11-18).
 
 usage: regression-set-selftest.py --out DIR      (DIR must not exist)

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Capture OutputDebugStringA traffic to a file.
  *

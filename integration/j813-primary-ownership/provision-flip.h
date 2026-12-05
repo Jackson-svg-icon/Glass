@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Actual blt flip queue; Windows slot/ref/service effects are modeled here.
  * This workflow makes no D590/physical scanout retirement claim. */
 typedef struct model_flip_slot {AGXW_DISPLAY_ALLOCATION_VIEW View;PHYSICAL_ADDRESS PrimaryAddress;

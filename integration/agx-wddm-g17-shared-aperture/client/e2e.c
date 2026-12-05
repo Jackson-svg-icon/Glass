@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Actual vkshared.h API workflow. Effects below are a strict Vulkan/NT-owner
  * model, not Windows, shader execution, firmware or cache-coherence proof. */
 #define VK_NO_PROTOTYPES

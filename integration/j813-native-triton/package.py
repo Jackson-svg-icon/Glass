@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Create-only native registration package; no guest, registry, catalog or install actions."""
 import argparse, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
-CHAT=Path('/Users/mcruz/Documents/Codex/2026-11-10/users-mcruz-developer-aurora-silicon-j813')
-FREE=Path('/Users/mcruz/.codex/worktrees/j813-bridge-lifecycle/AuroraSilicon/build/lifecycle/j813-runtime-free-candidate-v1')
+CHAT=Path('/path/to/aurora-session')
+FREE=Path('/path/to/worktree/AuroraSilicon/build/lifecycle/j813-runtime-free-candidate-v1')
 KMD=CHAT/'work/cold-compute-deployment/prepare-01'
-ICD=Path('/Users/mcruz/.codex/worktrees/j813-g17-constant-interpolation/j813-g17-windows/build/j813-varying/component-v2')
-APP=Path('/Users/mcruz/.codex/worktrees/j813-d3d11-runtime-client/AuroraSilicon/integration/j813-d3d11-applocal')
-OLD=Path('/Users/mcruz/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware/gpu-g17-render-01/run-79-boot122-cold-stage')
-TC=Path('/Users/mcruz/Developer/aurora-silicon/toolchains/llvm-mingw')
-SDK=Path('/Users/mcruz/Developer/aurora-silicon/asahi-workspace/build/deps/windows-sdk-cpp-26100.6584/package/c/Include/10.0.26100.0/shared')
+ICD=Path('/path/to/worktree/j813-g17-windows/build/j813-varying/component-v2')
+APP=Path('/path/to/worktree/AuroraSilicon/integration/j813-d3d11-applocal')
+OLD=Path('/path/to/worktree/aura-internal/build/windows-hardware/gpu-g17-render-01/run-79-boot122-cold-stage')
+TC=Path('/path/to/aurora-silicon/toolchains/llvm-mingw')
+SDK=Path('/path/to/aurora-silicon/asahi-workspace/build/deps/windows-sdk-cpp-26100.6584/package/c/Include/10.0.26100.0/shared')
 SYS_SHA='84a7bc4bb8a82e7fcb4a0e27b1fe329064cd8de591b5afa820d3daca26401d63'
 INF_SHA='3cba37e11919eed70d987f3b6a816b03ed1a76ece4d2c9257a480f14a4254dc3'
 ICD_SHA='6ed7380a57db59def52ab4603909b9c7f298649ed9584844f083905739494213'

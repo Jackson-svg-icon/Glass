@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Static contracts for the AppleDart catalog and verifier."""
 
 from pathlib import Path

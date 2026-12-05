@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Behavior tests for the NTAS0024 AppleAgxWddm deployment tool."""
 
 import json

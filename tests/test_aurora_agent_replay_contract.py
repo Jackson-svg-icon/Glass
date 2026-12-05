@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Static safety contract for the serial agent deployed by the supervisor."""
 
 from pathlib import Path

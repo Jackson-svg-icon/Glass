@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 import argparse,hashlib,importlib.util,json,os,shutil,subprocess,sys
 from pathlib import Path
 H=Path(__file__).resolve().parent;R=H.parents[1]

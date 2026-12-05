@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Production lifetime boundary with modeled COM/Vulkan/Win32 E2E transport."""
 import argparse,hashlib,importlib.util,json,pathlib,re,subprocess
 HERE=pathlib.Path(__file__).resolve().parent;ROOT=HERE.parents[1]

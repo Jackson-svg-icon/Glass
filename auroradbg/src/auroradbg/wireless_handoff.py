@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Install the pre-Mu BCM wireless PCIe and DART handoff."""
 
 from __future__ import annotations

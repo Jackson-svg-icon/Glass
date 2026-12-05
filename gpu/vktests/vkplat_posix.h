@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * vkplat_posix.h -- the few Win32 names vkcube/vkladder use, for the Linux
  * (AArch64, glibc) build of the same sources.

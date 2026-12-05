@@ -8,7 +8,8 @@
 # been observed to trigger is not evidence -- these cases make each refusal
 # happen on purpose and require the build to abort.
 set -uo pipefail
-cd /Users/dj/Developer/AuroraSilicon/AuroraSilicon
+ROOT=${0:a:h:h:h}
+cd "$ROOT"
 
 BUILDER=tools/build-j414s-readgate-winpe.sh
 CLEAN=integration/hardware/m2-pro/ans-nvme/internal-winpe-readgate.cmd

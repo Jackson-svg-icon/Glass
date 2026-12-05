@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 [CmdletBinding(DefaultParameterSetName = "Controller")]
 param(
     [Parameter(ParameterSetName = "Controller")]

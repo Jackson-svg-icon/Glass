@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Generate, verify and publish the AGX preboot initdata handoff.
 
 Runs inside ``run_guest`` after ``hv.load_raw()`` and before ``hv.start()``.

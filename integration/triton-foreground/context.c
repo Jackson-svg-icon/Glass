@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 static atomic_bool submit_entered,release_submit,cpu_entered,signal_cpu;
 static atomic_uint callback_active,callback_max,submit_calls,destroy_calls;
 static volatile LONG alive=1,flights;

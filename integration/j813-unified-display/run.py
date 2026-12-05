@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Actual Mu admission/compiled AML -> KMD admission -> embedded owner routing.
 No firmware-model GPU/DCP startup and no hardware. Outputs are create-only.
 """

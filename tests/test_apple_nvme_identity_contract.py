@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Source-level contract for the Windows Apple NVMe inquiry identity."""
 
 from __future__ import annotations

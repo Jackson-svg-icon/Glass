@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Shut the guest down and cold boot a named profile, then wait for ssh.
 #
 # Two things bite every time and are handled here:

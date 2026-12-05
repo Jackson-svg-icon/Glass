@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Select which DCP client path the display driver uses on the NEXT boot.
 #
 #   iboot  (0, default) endpoint 0x23 SET_SURFACE, IBOOT_SYNC completion.

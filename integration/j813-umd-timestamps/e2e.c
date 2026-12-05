@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* GET_TIME case (R27). argv[1] = scenario:
  *   s0-1ghz   the kernel after its S0 fix, counter at 1 GHz: the escape answers the counter in nanoseconds;
  *   24mhz     today's kernel on a 24 MHz counter: ticks x 125 / 3 nanoseconds (ntasi_agx_t6020_ticks_to_ns);

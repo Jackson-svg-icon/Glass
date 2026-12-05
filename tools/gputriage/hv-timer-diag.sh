@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Dump m1n1's per-CPU timer-reflection diagnostics from the LIVE hypervisor.
 #
 # WHY: a CLOCK_WATCHDOG_TIMEOUT (0x101) names the stalled CPU in bugcheck

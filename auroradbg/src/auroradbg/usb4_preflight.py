@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Read-only ACIO pre-power sample, executed inside the m1n1 proxyclient.
 
 Strictly non-mutating: no writes, no power-state change, no PHY arming, no

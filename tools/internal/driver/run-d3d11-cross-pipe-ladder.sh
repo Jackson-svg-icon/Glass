@@ -1,4 +1,5 @@
 #!/bin/zsh
+# SPDX-License-Identifier: MIT
 set -euo pipefail
 
 host=j414s

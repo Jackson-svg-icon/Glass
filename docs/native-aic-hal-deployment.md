@@ -30,7 +30,7 @@ System32 DLL when needed.
 Build and sign the hardware candidate, then construct the canary:
 
 ```sh
-AURORA_ASAHI_WORKSPACE=/Users/dj/Developer/Asahi/windows-on-apple-silicon \
+AURORA_ASAHI_WORKSPACE=/path/to/asahi-workspace \
   tools/internal/driver/build-aic2-halext-macos.sh
 tools/sign-aic2-halext-macos.sh
 python3 -m unittest -v tests.test_aic_hal_canary_winpe_contract

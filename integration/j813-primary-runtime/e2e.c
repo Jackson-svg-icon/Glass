@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Ruling 2026-11-17 (design rev2 S4 K16.3): bit 10, AGXW_ALLOC_LINEAR_TIGHT, declares a measured linear standard primary. */
 #define CASE_LINEAR_TIGHT (1u << 10)
 _Static_assert(CASE_LINEAR_TIGHT == AGXW_ALLOC_LINEAR_TIGHT, "the case's bit is the contract's");

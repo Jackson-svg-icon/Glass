@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Replay the production Wi-Fi control utility (status|scan|disconnect) through its
 Windows entry point with bounded Win32 substitutes. No radio, driver or Windows runtime.
 

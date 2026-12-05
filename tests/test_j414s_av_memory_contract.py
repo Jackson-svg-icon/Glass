@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Memory-map contracts for the J414s audio/video bring-up.
 
 The load-bearing question this file answers is the cheapest high-value check in

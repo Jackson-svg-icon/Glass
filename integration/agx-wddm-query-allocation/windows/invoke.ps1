@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 [CmdletBinding()]
 param([switch]$Execute,[string]$Luid,[string]$RunId,[string]$RunDir,[string]$ExpectedKmdSha256)
 $ErrorActionPreference='Stop'

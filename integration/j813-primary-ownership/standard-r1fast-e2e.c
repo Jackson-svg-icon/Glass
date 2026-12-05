@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* 0.20.3.0 U1b cases (design r2 A5: cases 10-15 and 29) on standard-shim.h's Mm-level model. The real
  * AgxwStandardSnapshotSlotPages, AgxwStandardSnapshotFillLocked (the per-present refill),
  * AgxwStandardSnapshotAcquireLocked, AgxwStandardSnapshotCopyLocked and the real source mappers run; only

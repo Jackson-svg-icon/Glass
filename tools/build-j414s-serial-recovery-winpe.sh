@@ -133,7 +133,7 @@ done
 cmp -s "$readback/AuroraRecovery/aurora-winpe-agent.exe" "$agent"
 cmp -s "$readback/AuroraRecovery/auth.key" "$key_input"
 
-WINDOWS_SETUP_TREE=${WINDOWS_SETUP_TREE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/vm/hvf-aic3-driver/iso-tree} \
+WINDOWS_SETUP_TREE=${WINDOWS_SETUP_TREE:?set WINDOWS_SETUP_TREE} \
 WINPE_BOOT_BCD="$boot_bcd" "$project_dir/tools/build-winpe-fat-ramdisk.sh" \
     "$boot_wim" "$ramdisk" >/dev/null
 {

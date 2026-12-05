@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Build the N1 kernel consumers without accessing a target or signing keys."""
 
 from __future__ import annotations

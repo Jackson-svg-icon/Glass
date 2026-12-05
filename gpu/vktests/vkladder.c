@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * vkladder -- the compute readback ladder: one rung per run, one dispatch per
  * submit, each rung's result classified as PASS, WRONG (it ran; the bytes are

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Exercise the D3D11.4 fence path without creating a window or presenting.
  *
  * Triton's direct-scanout path uses exactly this protocol to ensure that the

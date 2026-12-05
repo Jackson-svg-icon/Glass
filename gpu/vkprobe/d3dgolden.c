@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * d3dgolden -- run every compute shader in the DXIL corpus through the full
  * D3D12 path and dump its results, so they can be recorded as golden

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Model boundary for the GET_TIME case (run.py). The real Mesa bodies of d3dkmt_escape, d3dkmt_get_time,
  * agx_get_gpu_timestamp, agx_init_timestamps, agx_gpu_timestamp_to_ns, hk_get_timestamp and Gallium's
  * agx_get_timestamp are injected after this file; the escape ABI (struct agxw_escape_header, AGXW_ESC_GET_TIME,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Diff two agx-probe --paging-diagnostics captures and print rates.
 
 The probe prints one record per line as `SECTION key=value key=a/b ...`.

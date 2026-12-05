@@ -14,7 +14,19 @@ specific file header.
 | Asahi U-Boot | `3b233f59d0b6b57eae5add46a6fa7787ea11388e` | GPL-2.0+ project | Keep U-Boot as a separate firmware artifact; do not copy its implementation into permissive or proprietary components without review. |
 | Linux/Asahi drivers | per future source lock | GPL-2.0 family | Hardware behavior is a reference. Reimplement cleanly when the destination license is incompatible. |
 | Microsoft Windows ISO/WDK | exact Microsoft distribution terms | Proprietary | Do not redistribute Microsoft binaries through this source tree. Record hashes and obtain media/tools from Microsoft. |
-| Asahi `macvdmtool` | `b22ae518be4a8024fa82fd4309ce1510c2025aec` | Apache-2.0 | `auroradbg/native/vdm/apple_hpm_lib.h` is adapted from `AppleHPMLib.h`; `hpm_recover_reboot.cpp` derives the fixed HPM operation from `main.cpp`. Retain `auroradbg/native/vdm/NOTICE`. |
+| Asahi `macvdmtool` | `b22ae518be4a8024fa82fd4309ce1510c2025aec` | Apache-2.0 | `auroradbg/native/vdm/apple_hpm_lib.h` is adapted from `AppleHPMLib.h`; `hpm_recover_reboot.cpp` derives the fixed HPM operation from `main.cpp`. Retain `auroradbg/native/vdm/NOTICE` and `LICENSES/Apache-2.0.txt`. |
+| Asahi `avd-fw` | open-source MIT AVD CM3 firmware (`avd-fw-v5-t2.bin`) | MIT | `drivers/AppleAvd/avd_fw_v5_t2.h` embeds the open-source MIT Cortex-M3 queue firmware (Copyright The Asahi Linux Contributors). Retain MIT notice and `LICENSES/MIT.txt`. |
+
+## External runtime firmware and calibration files
+
+Proprietary Apple firmware, per-machine sensor calibration blobs, and Apple
+compiler outputs are never committed to this repository. Drivers that require
+vendor data load user-extracted files from disk at runtime:
+
+- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin` (user-extracted IMX958 setfile from macOS).
+- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData` from macOS).
+- **Apple ANE test harness (`AppleAne/tools/ane-test.c`)**: user-compiled `.hwx` + aux sections supplied via `--fixture-dir <dir>` at runtime.
+- **Broadcom / Centauri wireless & USB4 Type5**: user-extracted firmware staged outside source control.
 
 The code-level evidence behind this table is in
 [`docs/prior-art.md`](docs/prior-art.md). This is an engineering policy, not

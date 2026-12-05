@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Reserve and authenticate the hidden native-16K AGX backing pool."""
 
 from __future__ import annotations

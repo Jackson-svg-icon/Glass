@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """The interrupt-dependent bring-up phase contract.
 
 KMDF connects a device's interrupts AFTER EvtDevicePrepareHardware and AFTER

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Exercise the real N1 compiler/linker/receipt commands in a retained fixture."""
 
 import argparse

@@ -72,7 +72,7 @@ Toolchain: llvm-mingw at `$(TOOLCHAINS)/llvm-mingw/bin` (default
 mingw-w64 headers. The build prints which one it used.
 
 Host-test inputs (read in place, never copied into the repo): `BUNDLE=`,
-`LINUX_RGBA=` (defaults under `/Volumes/Untitled/aurora-silicon/j813/
+`LINUX_RGBA=` (defaults under `/path/to/aurora-silicon/j813/
 j813-linux/artifacts/gpu/`), and `LINUX_TREE=` for `asahi_drm.h` at
 `e50ba38` (skipped, not failed, when absent). `make host-test TRANSLATE=1`
 also parses the payload with the helper-owned `agxw_g17_translate.c`

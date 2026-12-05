@@ -23,10 +23,10 @@ sources disagree, that is stated rather than filled in.
 
 Sources, all read at the paths below on the build host:
 
-- Asahi Linux kernel: `/Users/dj/Developer/Asahi/repos/linux-asahi`,
+- Asahi Linux kernel: `/path/to/linux`,
   chiefly `drivers/gpu/drm/apple/` and
   `arch/arm64/boot/dts/apple/t602x-die0.dtsi`.
-- m1n1: `/Users/dj/Developer/AuroraSilicon/m1n1`, chiefly
+- m1n1: `/path/to/aurora-silicon/m1n1`, chiefly
   `proxyclient/m1n1/fw/dcp/` and `src/dcp/`.
 - The pinned WDK/SDK 10.0.26100.6584 used by `build-macos.sh`.
 

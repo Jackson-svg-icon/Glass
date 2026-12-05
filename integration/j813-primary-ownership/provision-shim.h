@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Modeled Windows allocation/PFN/locking boundary for actual pool+provision body. */
 #include <assert.h>
 #include <stdbool.h>

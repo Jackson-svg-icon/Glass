@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Existing unified integration: actual startup -> queue/POST ownership -> retained stop.
 OS, GPU/DCP startup/retirement effects modeled; production sequencing/lifecycle/ASC
 stop code compiled. No firmware or Windows claim. Create-only artifact directory.

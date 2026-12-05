@@ -4,7 +4,7 @@ set -euo pipefail
 
 here=${0:A:h}
 project=${here:h:h}
-toolchains=${TOOLCHAINS:-/Users/dj/Toolchains}
+toolchains=${TOOLCHAINS:?set TOOLCHAINS}
 cc=${CC:-$toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 out=${OUT_DIR:-$project/build/winpe-serial-agent}

@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: MIT */
-/* Generated from open-source MIT avd-fw-v5-t2.bin (T8142 / Hibiscus CM3 queue ABI 2). */
+/*
+ * Copyright The Asahi Linux Contributors
+ *
+ * Generated from the open-source MIT-licensed Asahi Linux AVD Cortex-M3
+ * queue firmware (`avd-fw`, target `avd-fw-v5-t2.bin`, T8142 / Hibiscus
+ * CM3 queue ABI 2). See LICENSES/MIT.txt and LICENSES.md for provenance.
+ */
 #pragma once
 #include <stdint.h>
 #define APPLE_AVD_FW_V5_T2_BYTES 73728u

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Fail-closed verifier for an AppleNvme read-only validation build."""
 
 from __future__ import annotations

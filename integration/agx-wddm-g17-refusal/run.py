@@ -43,7 +43,7 @@ KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
 DECODER = ROOT / "integration/agx-wddm-g17-render-start/decode-ddi-journal.py"
 JOB_REPLAY = ROOT / "integration/agx-wddm-g17-job/replay.c"
 BOOT_REPLAY = ROOT / "integration/agx-wddm-g17-boot/replay.c"
-PRIVATE_BUNDLE = Path("/Volumes/Untitled/aurora-silicon/j813/j813-linux/artifacts/gpu/"
+PRIVATE_BUNDLE = Path("/path/to/aurora-silicon/j813/j813-linux/artifacts/gpu/"
                       "m5-25g76-graphics.bin")
 CORE_SOURCES = [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm",
                                                     "bundle", "translate", "refusal", "compute")] + \

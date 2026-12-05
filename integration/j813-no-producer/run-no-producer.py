@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Stage E section C (FULL-NO-PRODUCER-FAILURES.md FP15-FP17, FP19): the
 cases the main full-start workflow lacks.
 

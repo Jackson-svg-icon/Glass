@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Create-path primary kind (R23): drive the real tritonCreateAliasedTexture2D over the swap-chain and
  * shared-texture shapes, with and without the runtime-device bridge, and require that no allocation the
  * user-mode driver requests, and no flag set it hands the bridge, carries DIRECT_SCANOUT or NO_CPU_MAP.

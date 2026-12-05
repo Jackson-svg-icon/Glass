@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Run a Windows binary in the INTERACTIVE desktop session and return its output.
 #
 # WHY THIS EXISTS: ssh lands in its own session with no desktop, and

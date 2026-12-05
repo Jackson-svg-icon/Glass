@@ -14,7 +14,7 @@ python3 integration/agx-wddm-g17-compute-km/run.py --output "$PWD/build/first-co
 python3 integration/agx-wddm-g17-ring/run.py --output "$PWD/build/first-compute/ring-final"
 python3 integration/agx-wddm-g17-job/run.py --output "$PWD/build/first-compute/job-final"
 python3 integration/agx-wddm-g17-compute/run.py --output "$PWD/build/first-compute/compute-final"
-AURORA_ASAHI_WORKSPACE=/Users/mcruz/Developer/aurora-silicon/asahi-workspace \
+AURORA_ASAHI_WORKSPACE=/path/to/aurora-silicon/asahi-workspace \
 BUILD_ROOT="$PWD/build/first-compute/native-final" zsh drivers/AppleAgxWddm/build-macos.sh
 ```
 

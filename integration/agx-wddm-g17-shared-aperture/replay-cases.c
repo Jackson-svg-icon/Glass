@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Complete production DDIs; handle table below is the explicit Dxgkrnl model. */
 struct share { HANDLE allocation, resource; };
 static struct { UINT runtime; HANDLE allocation, open, process; } handles[8];

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Debug",

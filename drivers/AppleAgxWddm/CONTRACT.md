@@ -49,7 +49,7 @@ I am guessing, you know it.
 
 | Input | Version | Path |
 | --- | --- | --- |
-| WDK | 26100.6584 | `/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/deps/wdk-arm64-26100.6584/package/c/Include/10.0.26100.0` |
+| WDK | 26100.6584 | `/path/to/asahi-workspace/build/deps/wdk-arm64-26100.6584/package/c/Include/10.0.26100.0` |
 | Windows SDK | 26100.6584 | `.../windows-sdk-cpp-26100.6584/package/c/Include/10.0.26100.0` |
 | De-facto existing contract | `drivers/AppleAgxGpu/cores/kmd-uapi-core/kmd_uapi.h` (1049 lines) | mirrors Mesa `asahi_drm.h` @ `47c7d2f27d3` |
 

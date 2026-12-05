@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Host boundary model for the create-path primary-kind case (run-create.py).
  * The real tritonCreateAliasedTexture2D, tritonIsDirectScanoutCandidate, tritonAllocateDirectScanout
  * and tritonDxgiToD3dFormat bodies and the file's own declarations are injected by run-create.py.

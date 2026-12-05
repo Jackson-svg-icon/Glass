@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Source-bound constrained Triton build using the unchanged native UMD recipe."""
 import argparse,hashlib,json,os,shlex,subprocess,sys
 from pathlib import Path
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]
-TC=Path('/Users/mcruz/Developer/aurora-silicon/toolchains/llvm-mingw')
-A=Path('/Users/mcruz/Developer/aurora-silicon/asahi-workspace')
-FREE=Path('/Users/mcruz/.codex/worktrees/j813-bridge-lifecycle/AuroraSilicon/build/lifecycle/j813-runtime-free-candidate-v1')
+TC=Path('/path/to/aurora-silicon/toolchains/llvm-mingw')
+A=Path('/path/to/aurora-silicon/asahi-workspace')
+FREE=Path('/path/to/worktree/AuroraSilicon/build/lifecycle/j813-runtime-free-candidate-v1')
 def pin(p):
  b=Path(p).read_bytes();return {'length':len(b),'sha256':hashlib.sha256(b).hexdigest()}
 def write(p,v):

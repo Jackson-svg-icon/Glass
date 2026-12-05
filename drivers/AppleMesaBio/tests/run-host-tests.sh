@@ -44,7 +44,7 @@ fi
 # Skipped rather than failed when the SDK is absent: this repo's toolchain
 # workspace is not a checkout dependency, and a missing SDK is a different
 # problem from a broken transcription.
-asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
+asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 sdk_include=$sdk/Include/10.0.26100.0
 

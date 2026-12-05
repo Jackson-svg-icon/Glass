@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Generate the Windows-modelled KMD translation unit (kmd-tu.c) for the
 present-recopy workflow: the actual flip worker, per-blt flip trigger, surface
 cache, flip start and present completion from km/AppleAgxWddmDisplay.c, with

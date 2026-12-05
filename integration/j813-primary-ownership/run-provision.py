@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Extend primary ownership with actual pool→records→retired reuse workflow."""
 import argparse,hashlib,json,os,subprocess,sys
 from pathlib import Path

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Rebuild the J813 user-mode driver stack from git trees and bind every binary to its inputs.
 
 Builds, each from a `git archive` export into --out (never from a working tree):
@@ -34,21 +35,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = Path(subprocess.check_output(['git', '-C', str(HERE), 'rev-parse', '--show-toplevel'],
                                     text=True).strip())
-TC = Path('/Users/mcruz/Developer/aurora-silicon/toolchains')
-ASAHI = Path('/Users/mcruz/Developer/aurora-silicon/asahi-workspace')
+TC = Path('/path/to/aurora-silicon/toolchains')
+ASAHI = Path('/path/to/aurora-silicon/asahi-workspace')
 WDK = ASAHI / 'build/deps/wdk-arm64-26100.6584/package/c'
 SDK = ASAHI / 'build/deps/windows-sdk-cpp-26100.6584/package/c'
-DXVK_SOURCE = Path('/Volumes/Untitled/aurora-silicon/toolchains/downloads/dxvk')
-PRESERVE = Path('/Volumes/Untitled/aurora-silicon/j813-worktree-preserve-20261117/worktrees')
+DXVK_SOURCE = Path('/path/to/aurora-silicon/toolchains/downloads/dxvk')
+PRESERVE = Path('/path/to/aurora-silicon/j813-worktree-preserve-20261117/worktrees')
 # ripgrep 14.1.1 as shipped inside the Claude Code app (selected by argv[0] = "rg"); the DXVK
 # script uses rg only for checks and for the "DXVK version" manifest line.
-RIPGREP = Path('/Users/mcruz/Library/Application Support/Claude/claude-code/2.1.325/'
+RIPGREP = Path('rg'
                '485fdac4332e/claude.app/Contents/MacOS/claude')
 CLANG = TC / 'llvm-mingw/bin/aarch64-w64-mingw32-clang'
 OBJDUMP = TC / 'llvm-mingw/bin/llvm-objdump'
 READOBJ = TC / 'llvm-mingw/bin/llvm-readobj'
-OTHER_WORKTREES = [Path('/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-unified-takeover'),
-                   Path('/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mesa-fences')]
+OTHER_WORKTREES = [Path('/path/to/aurora-silicon/j813-worktrees/j813-unified-takeover'),
+                   Path('/path/to/aurora-silicon/j813-worktrees/j813-mesa-fences')]
 
 KNOWN_DXVK = {
     'dxvk_d3d11.dll': 'c36b1639bc88c56ee571d7b2dcdd59728e7ec85d352881967ee3dcf0e724dd0e',
@@ -467,10 +468,10 @@ def main():
     builds = {}
     for label, commit, root, ref in [
             ('B-ce611b1', 'ce611b1a330d516dd0b8ac8f4809dfdca1f7ee40',
-             '/Users/mcruz/.codex/worktrees/j813-primary-runtime-umd/AuroraSilicon',
+             '/path/to/worktree/AuroraSilicon',
              PRESERVE / 'j813-primary-runtime-umd/AuroraSilicon/build/primary-runtime/umd-final-01'),
             ('D-ff94438', 'ff944386d658a3d4e383a89bd8e70f9e65aad601',
-             '/Users/mcruz/.codex/worktrees/j813-standard-primary-umd/AuroraSilicon',
+             '/path/to/worktree/AuroraSilicon',
              PRESERVE / 'j813-standard-primary-umd/AuroraSilicon/build/standard-primary-runtime/native-01')]:
         ref_dll = ref / 'native/aurora-umd/AuroraD3D11Triton.dll'
         stamp = pe_stamps(ref_dll.read_bytes())[0]
@@ -483,7 +484,7 @@ def main():
 
     # A: 729a30c. First build at the commit time, then search the link time of 4a5fb596.
     a_commit = '729a30c878504a0261e7b061b80ef49559f42ddf'
-    a_root = '/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon'
+    a_root = '/path/to/worktree/AuroraSilicon'
     a_ct = int(git('show', '-s', '--format=%ct', a_commit))
     a = build_umd(out, 'A-729a30c', a_commit, a_root, a_ct, dxvk)
     builds['A-729a30c'] = a

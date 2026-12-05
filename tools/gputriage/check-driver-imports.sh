@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Fail if the built driver imports a kernel symbol the last known-loading build
 # did not. An unresolvable import fails the WHOLE image at load time --
 # CM_PROB_DRIVER_FAILED_LOAD, Kernel-PnP 0xC000026C -- which looks nothing like

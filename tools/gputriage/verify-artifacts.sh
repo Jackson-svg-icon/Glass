@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # REFUSE to ship a stage whose binaries do not actually contain the code we
 # think we built. Content check, never timestamps.
 #
@@ -61,7 +62,7 @@ if [ $fail -ne 0 ]; then
   echo "verify-artifacts: STALE ARTIFACTS -- refusing to ship." >&2
   echo "  Rebuild the component that owns the missing marker. Note NOTHING" >&2
   echo "  rebuilds transitively in this repo:" >&2
-  echo "    DXVK : DXVK_SOURCE=/Users/dj/toolchains/src/dxvk TOOLCHAINS=~/Toolchains \\" >&2
+  echo "    DXVK : DXVK_SOURCE=/path/to/toolchains/src/dxvk TOOLCHAINS=~/Toolchains \\" >&2
   echo "           zsh gpu/dxvk-port/build-d3d11-windows.sh arm64 umd" >&2
   echo "    ICD  : MESA_SOURCE=/tmp/mesa-pin TOOLCHAINS=~/Toolchains \\" >&2
   echo "           zsh gpu/honeykrisp-port/build-windows.sh arm64 d3dkmt" >&2

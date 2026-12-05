@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Audit actual preprocessed published Triton DDI targets, including setters."""
 import argparse, hashlib, json, pathlib, re, subprocess
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Actual Mu publisher -> AML resources -> actual KMD admission -> embedded
  * backend setter. OS/ADT/registry effects only are modeled; no hardware. */
 #include "shim.h"

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * vkcompute -- run a real SPIR-V compute shader on the GPU, headlessly, and
  * verify the result numerically.

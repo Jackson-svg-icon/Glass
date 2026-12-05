@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Modeled Win32, COM and Vulkan boundary. Actual completion owner, loader
  * constructors/destructors, private exports and UMD wait are appended by runner. */
 #include <atomic>

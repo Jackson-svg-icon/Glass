@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Complete WinPE's Bluetooth COM registrations from a matching Windows donor.
 
 Requires python-hivex. Produces a new SOFTWARE hive; never edits either input.

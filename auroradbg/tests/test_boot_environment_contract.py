@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Every knob ABG hands to the child environment must be READ by something.
 
 The lesson this file encodes: `--usb4-left` was recorded as a landed feature on

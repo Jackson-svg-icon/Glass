@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Every KMDF driver's INF must register the KMDF binding its image requests.
 
 MEASURED, 2026-07-31: AppleBcmWifi sat at CM_PROB_FAILED_ADD (0x1F) with

@@ -27,7 +27,7 @@ import unittest
 import portsc
 
 ABG_STORAGE = pathlib.Path(
-    "/Users/dj/Developer/AuroraSilicon/auroradbg/src/auroradbg/"
+    "/path/to/aurora-silicon/auroradbg/src/auroradbg/"
     "windows_storage.py")
 
 

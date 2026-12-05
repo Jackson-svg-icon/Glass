@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Host-only contract for the minimal appended ANS deployment WinPE lane."""
 
 from pathlib import Path

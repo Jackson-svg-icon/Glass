@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Offline miniport allocation lifecycle E2E; no hardware or Windows execution."""
 import argparse, hashlib, json, os, pathlib, subprocess
 HERE=pathlib.Path(__file__).resolve().parent

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Decode AgxwJ813ResourceWalkV1 (REG_BINARY, driver key), written by the unified
 preflight on every walk of the translated resource list (RESOURCE-WALK-FAILURES.md
 DG1): 'J13W' version 1, 44 bytes. The header is in km/AppleAgxWddmJ813.c

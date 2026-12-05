@@ -41,7 +41,7 @@ source-backed recursion bounds (17/9/4 frames including rejecting leaves),
 
 ```
 python3 -B integration/j813-unified-display/run.py \
-  --mu /Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mu-unified \
+  --mu /path/to/aurora-silicon/j813-worktrees/j813-mu-unified \
   --out build/unified-display/e2e-NEW
 ```
 

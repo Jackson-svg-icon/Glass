@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Exercise the D3D11 stack from USERLAND, with no compositor in the way.
 #
 # WHY: DWM is a poor first test. It chooses blt-vs-flip from adapter caps before
@@ -15,7 +16,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$HERE/d3d11selftest"
 OUT="${AURORA_TRIAGE_OUT:-$(cd "$HERE/../.." && pwd)/build/gputriage}"
-CC="${AURORA_MINGW_CC:-$(ls /Users/dj/toolchains/llvm-mingw-*/bin/aarch64-w64-mingw32-clang 2>/dev/null | head -1)}"
+CC="${AURORA_MINGW_CC:-aarch64-w64-mingw32-clang}"
 secs="${1:-6}"
 excl="${2:-1}"
 # 0 = flip model (default), 1 = legacy bitblt. Flip SUCCEEDS on this adapter,

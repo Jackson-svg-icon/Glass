@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Run a PowerShell script on the Windows guest, quoting-safe.
 #
 # Windows OpenSSH hands the remote command to cmd.exe, which mangles quotes,

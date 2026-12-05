@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Static fail-closed checks for the J414s AppleDart WDF boundary."""
 
 from __future__ import annotations

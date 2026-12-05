@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Static contract for the reproducible AppleDart ARM64 cross-build."""
 
 from pathlib import Path

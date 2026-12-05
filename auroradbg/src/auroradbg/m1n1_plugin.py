@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """run_guest preload: install ABG hardware handoff and managed debugging."""
 
 AURORADBG_NOT_IMPORTABLE = (

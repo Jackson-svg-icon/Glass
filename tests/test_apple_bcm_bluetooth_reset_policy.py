@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Guard the BCM4388 no-FLR restart policy."""
 
 import re

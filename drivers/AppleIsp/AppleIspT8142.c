@@ -9,7 +9,73 @@
  */
 
 #include "AppleIsp.h"
-#include "AppleIspImx958Setfile.h"
+
+/*
+ * Optional per-machine IMX958 ISP calibration setfile extracted by the user
+ * from their own macOS installation (not redistributed in source control).
+ * Placed at C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin.
+ */
+#define NTASI_ISP_IMX958_SETFILE_PATH L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin"
+#define NTASI_ISP_IMX958_SETFILE_MIN  0x20u
+
+static NTSTATUS
+AppleIspT8142ReadSetfileFromDisk(
+    _In_ PNTASI_ISP_DEVICE Device,
+    _Out_ ULONG *OutSize
+    )
+{
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    FILE_STANDARD_INFORMATION fsi;
+    HANDLE hFile = NULL;
+    NTSTATUS st;
+    ULONG fileBytes;
+
+    *OutSize = 0u;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->DataSurface.Virtual || Device->DataSurface.Size < NTASI_ISP_IMX958_SETFILE_MIN)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    RtlInitUnicodeString(&path, NTASI_ISP_IMX958_SETFILE_PATH);
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    st = ZwCreateFile(&hFile,
+                      GENERIC_READ | SYNCHRONIZE,
+                      &oa,
+                      &iosb,
+                      NULL,
+                      FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ,
+                      FILE_OPEN,
+                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                      NULL,
+                      0u);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    RtlZeroMemory(&fsi, sizeof(fsi));
+    st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+    if (!NT_SUCCESS(st)) {
+        ZwClose(hFile);
+        return st;
+    }
+
+    if (fsi.EndOfFile.QuadPart < (LONGLONG)NTASI_ISP_IMX958_SETFILE_MIN ||
+        (ULONGLONG)fsi.EndOfFile.QuadPart > (ULONGLONG)Device->DataSurface.Size) {
+        ZwClose(hFile);
+        return STATUS_INVALID_BUFFER_SIZE;
+    }
+
+    fileBytes = (ULONG)fsi.EndOfFile.QuadPart;
+    st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb,
+                    Device->DataSurface.Virtual, fileBytes, NULL, NULL);
+    ZwClose(hFile);
+    if (!NT_SUCCESS(st) || iosb.Information != fileBytes)
+        return NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
+
+    *OutSize = fileBytes;
+    return STATUS_SUCCESS;
+}
 
 /* ----------------------------------------------------- Hardware Definitions */
 
@@ -1840,24 +1906,27 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     len = ntasi_isp_cmd_flicker_sensor_set(blk, spc, 0u);
     (VOID)AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
 
-    /* 2. Load IMX958 setfile 2224_01XX (H17 fixup pre-applied, INOUT on H17!) */
+    /* 2. Load optional user-extracted IMX958 setfile from disk (INOUT on H17) */
     if (Device->Telemetry.SensorVersion == NTASI_ISP_T8142_SENSOR_IMX958 &&
         Device->DataSurface.Virtual &&
-        Device->DataSurface.Size >= NTASI_ISP_IMX958_SETFILE_SIZE) {
-        RtlCopyMemory(Device->DataSurface.Virtual,
-                      g_AppleIspImx958Setfile,
-                      NTASI_ISP_IMX958_SETFILE_SIZE);
-        __dsb(_ARM64_BARRIER_SY);
-        RtlZeroMemory(blk, 0x18u);
-        T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));
-        T8142Put32(blk + 0x08u, 0u);
-        T8142Put64(blk + 0x0cu, Device->DataSurface.Iova);
-        T8142Put32(blk + 0x14u, NTASI_ISP_IMX958_SETFILE_SIZE);
-        st = AppleIspT8142CommandSend(Device, 0x18u, 0x18u);
-        if (NT_SUCCESS(st))
-            Device->Telemetry.CalibrationLoaded = 1u;
-        else
-            NTASI_ISP_ERR("T8142 setfile load failed 0x%08lx (continuing)", st);
+        Device->DataSurface.Size >= NTASI_ISP_IMX958_SETFILE_MIN) {
+        ULONG setfileSize = 0u;
+        st = AppleIspT8142ReadSetfileFromDisk(Device, &setfileSize);
+        if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_IMX958_SETFILE_MIN) {
+            __dsb(_ARM64_BARRIER_SY);
+            RtlZeroMemory(blk, 0x18u);
+            T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));
+            T8142Put32(blk + 0x08u, 0u);
+            T8142Put64(blk + 0x0cu, Device->DataSurface.Iova);
+            T8142Put32(blk + 0x14u, setfileSize);
+            st = AppleIspT8142CommandSend(Device, 0x18u, 0x18u);
+            if (NT_SUCCESS(st))
+                Device->Telemetry.CalibrationLoaded = 1u;
+            else
+                NTASI_ISP_ERR("T8142 setfile load failed 0x%08lx (continuing)", st);
+        } else {
+            NTASI_ISP_ERR("T8142 optional setfile not loaded (0x%08lx); stage user-extracted apple-isp-imx958-setfile.bin in System32\\drivers for full color calibration", st);
+        }
     }
 
     /* 3. LPDP HS receiver tuning (1, 15) */

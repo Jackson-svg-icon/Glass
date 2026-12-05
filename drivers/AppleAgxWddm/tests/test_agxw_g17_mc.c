@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Host unit test suite for Apple M5 (G17G / V26A428_M5) Concurrent Multi-Channel
  * Runtime (core/agxw_g17_mc.c).

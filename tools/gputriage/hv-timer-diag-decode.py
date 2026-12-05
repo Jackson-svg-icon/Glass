@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Decode `abg hv eval` output for m1n1's native_aic_timer_diag array."""
 import json
 import sys

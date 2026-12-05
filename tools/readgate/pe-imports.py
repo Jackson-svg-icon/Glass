@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """List the DLLs a PE imports, one per line.
 
 WinPE ships no CRT redistributables. A gate binary that pulls in an absent DLL

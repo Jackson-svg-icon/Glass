@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Prove the gate's test suite has teeth.
 
 A suite that passes on the first run and has never been seen to fail is not

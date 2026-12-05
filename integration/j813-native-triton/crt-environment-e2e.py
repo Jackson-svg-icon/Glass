@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Actual environment producer/consumer source with separate modeled OS/CRT views."""
 import argparse, hashlib, json, pathlib, subprocess
 H=pathlib.Path(__file__).resolve().parent
-OLD=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon/integration/j813-native-triton')
-MESA=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-g17-constant-interpolation/j813-g17-windows/src/asahi/lib/agx_d3dkmt_bridge.c')
+OLD=pathlib.Path('/path/to/worktree/AuroraSilicon/integration/j813-native-triton')
+MESA=pathlib.Path('/path/to/worktree/j813-g17-windows/src/asahi/lib/agx_d3dkmt_bridge.c')
 UMD=OLD.parents[1]/'umd/vendor/triton/tritonDDI.c'
 CC=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
 def pin(p):

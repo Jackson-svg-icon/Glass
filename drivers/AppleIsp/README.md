@@ -99,6 +99,19 @@ through `CH_START`, plus the failure status, observed firmware mapping, sensor
 identity, and preset count. Interrupt 569 is optional; all first-light waits
 have bounded polling fallbacks.
 
+## External calibration setfile (T8142 / IMX958)
+
+Apple ISP sensor calibration setfiles are proprietary firmware data and are not
+redistributed in this repository. For full color calibration on J813 (T8142 /
+IMX958), extract the setfile from your own macOS installation and place it at:
+
+```text
+C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
+```
+
+If the file is absent, the driver logs an informational notice and continues
+camera bring-up without failing stream initialization.
+
 ## Remaining work
 
 Everything below is a hardware measurement, not code:

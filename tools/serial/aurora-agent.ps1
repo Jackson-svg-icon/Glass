@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Aurora Silicon serial agent -- Windows end of the host/guest command channel.
 # Transport: \\.\COM1 (AppleSerial on ACPI\APPL8900) -> m1n1 vUART -> host.
 #

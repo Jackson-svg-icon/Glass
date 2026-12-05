@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Stage E section D (cadence, blocker 4): FP20, FP21, FP22 of FULL-NO-PRODUCER-FAILURES.md.
 
 No earlier workflow executes the KMD bodies these items are about (transaction-e2e and full-start-e2e model

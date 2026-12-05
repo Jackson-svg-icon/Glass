@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Validate a sealed J414s app-local D3D11 (DXVK) bundle without executing PE files.
 
 Sibling of gpu/vkd3d-port/validate-runtime-bundle.py, with one extra check that

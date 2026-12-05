@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Delta reader at 22fd4848 (scratch only, not in the repository): C2 through
  * UPDATE's own table resolution. AgxwPrepareTableEntries resolves a valid
  * aperture-segment table pointer through AgxwNormalizeDxgkPteLocked ->

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Precompiled shaders for the DXGI stretch/convert blit (tritonDxgiBltStretch).
  * Source: tritonBlit.hlsl (in-tree); compiled with fxc /T vs_5_0|ps_5_0.
  * Regenerate: fxc /T vs_5_0 /E VSBlit /Vn g_tritonBlitVS /Fh ... tritonBlit.hlsl

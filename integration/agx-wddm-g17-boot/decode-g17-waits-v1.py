@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Decode AgxwG17Waits (REG_BINARY, driver key): struct agxw_g17_waits_record in
 drivers/AppleAgxWddm/core/agxw_g17_boot.h, 'G17W' version 1, 208 bytes, written
 with AgxwG17BootTrace after every G17 boot run. Per wait class (12 slots, 11

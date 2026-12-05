@@ -27,7 +27,7 @@ CORE = ROOT / "drivers/AppleAgxWddm/core"
 KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
 UAT = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
 REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
-DEFAULT_LINUX = "/Users/mcruz/.codex/worktrees/j813-j873-pr-validation/linux"
+DEFAULT_LINUX = "/path/to/worktree/linux"
 M5 = "drivers/gpu/drm/asahi/m5"
 # SHA-256 of `git show e50ba38b:drivers/gpu/drm/asahi/m5/<file>`. The first four
 # are compiled unchanged; drm.rs and the two resources files supply verbatim

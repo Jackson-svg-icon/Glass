@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Dual-port USB4 profile: left USB4 tunnel + right direct USB3.
 
 The user-facing requirement is that Ethernet on the right port works

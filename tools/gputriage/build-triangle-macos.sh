@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Build the windowed D3D11 triangle benchmark for the guest.
 #
 # WHY THIS EXISTS: the copy on the guest silently went stale. It predated the

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """check-libagx-set.py: desk check of a generated libagx/libpoly set against the Mesa commit it is for.
 
   python3 -I -B tools/one-tree/check-libagx-set.py --mesa WORKTREE --commit SHA --generated DIR \

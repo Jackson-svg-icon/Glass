@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Production-core cold owner E2E. Firmware startup is explicitly modeled."""
 import argparse,hashlib,importlib.util,json,os,shutil,subprocess,sys
 from pathlib import Path

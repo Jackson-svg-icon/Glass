@@ -31,7 +31,7 @@ C_SOURCES = [PARAMS_C, CORE / "agxw_profile.c", CONTRACT_C]
 HEADERS = [CORE / "agxw_g17_params.h", CORE / "agxw_contract.h", CORE / "agxw_profile.h"]
 
 LINUX_REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
-DEFAULT_LINUX = "/Volumes/Untitled/aurora-silicon/linux"
+DEFAULT_LINUX = "/path/to/aurora-silicon/linux"
 ASAHI = "drivers/gpu/drm/asahi"
 LINUX_SHA = {  # `git show e50ba38:<path>`, path relative to drivers/gpu/drm/asahi
     "regs.rs": "f65bc726e65ca97743bc22cf49319dac51fe27890eef5912e23593f715fc526d",
@@ -48,7 +48,7 @@ LINUX_SHA = {  # `git show e50ba38:<path>`, path relative to drivers/gpu/drm/asa
 LINUX_UAPI = ("include/uapi/drm/asahi_drm.h",
               "06515e4d1a6b1cbb23eaf45529214221eeb6e131a9a3e597a1ad6e046c0021b2")
 MESA_REVISION = "cd05d39fcacc8d93259e60b5bac3ec418a77aee3"
-DEFAULT_MESA = "/Volumes/Untitled/aurora-silicon/mesa-wt/j813-g17g-agx3c"
+DEFAULT_MESA = "/path/to/aurora-silicon/mesa-wt/j813-g17g-agx3c"
 MESA_SHA = {
     "include/drm-uapi/asahi_drm.h": "8fd7f7204abf846b2ec8b28569a6eaa27f95239c5ae3d4e4947a0577d035d47f",
     "src/asahi/lib/agx_m5_va.h": "e6b0e5ef5115c04614a6c3a01274c6a3b60ac864be1d65436584d8af6f95c4fa",

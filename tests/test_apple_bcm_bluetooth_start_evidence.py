@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """AppleBcmBluetooth must leave evidence that it ran, before it can fail.
 
 MEASURED 2026-08-01. The Bluetooth devnode showed a yellow bang and

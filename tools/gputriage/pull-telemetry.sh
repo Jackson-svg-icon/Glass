@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Pull an AppleDisplay/AGX REG_BINARY telemetry record off the guest and decode
 # it locally with the matching tools/decode-*.py.
 #

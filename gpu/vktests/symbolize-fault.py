@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Resolve a VKFAULT trace from the guest into file:line on the build host.
 
 The target prints `<module>+<RVA>` frames (see vkfault.h) precisely because it

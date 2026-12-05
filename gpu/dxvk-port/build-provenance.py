@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Bind fresh DXVK builds to their inputs and the installed shader compiler."""
 import argparse
 import hashlib

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Retain an offline PCIe reset/drain E2E binary, source snapshot and traces.
 
 The same J813 model also builds the shipped dfeede0 core. That core must fail

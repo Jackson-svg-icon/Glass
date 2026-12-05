@@ -15,7 +15,7 @@ python3 integration/agx-wddm-g17-va/run.py --output build/agx-wddm-g17-va
 ```
 
 Needs `clang`, `rustc` and the local Linux tree (`--linux`, default
-`/Volumes/Untitled/aurora-silicon/linux`; only `git show` is used). Writes
+`/path/to/aurora-silicon/linux`; only `git show` is used). Writes
 `result.json` (the receipt: source hashes, every case class, mutants) and
 `kmd-owned-ranges.txt` (every range the KMD owns in a client device VM, the
 probes sent at it, and how many the KMD refused, the winsys refused and the

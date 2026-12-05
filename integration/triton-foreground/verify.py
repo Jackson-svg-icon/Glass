@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Repeatable offline bridge/lifecycle suite; emits a source-bound aggregate."""
 import argparse,concurrent.futures,hashlib,json,pathlib,subprocess,sys
 HERE=pathlib.Path(__file__).resolve().parent;ROOT=HERE.parents[1]

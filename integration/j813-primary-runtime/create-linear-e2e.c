@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Standard primaries are linear at the contract's pitch (R25). EXPECTED RED until the coordinator's word on the
  * design note (ruling of 2026-11-17 23:20): the user-mode half of the fix is not written yet.
  *

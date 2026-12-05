@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Run the Control/DART implementation against the offline DMA endpoint model."""
 
 import argparse

@@ -17,7 +17,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
-PRIVATE = Path("/Volumes/Untitled/aurora-silicon/j813/j813-linux/artifacts/gpu")
+PRIVATE = Path("/path/to/aurora-silicon/j813/j813-linux/artifacts/gpu")
 DEFAULT_BUNDLE = PRIVATE / "m5-25g76-graphics.bin"
 DEFAULT_RGBA = PRIVATE / "m5-drm-application-triangle-20260912.rgba"
 BUNDLE_SHA256 = "915c3c1e1bf7c679bd95f552a1a6a41d4eba86048a3a746a2d3a2ecbb1aa708c"

@@ -23,9 +23,10 @@
 #      and compared, not assumed from the inputs.
 set -euo pipefail
 
-cd /Users/dj/Developer/AuroraSilicon/AuroraSilicon
 HERE=${0:a:h}
-SP=/private/tmp/claude-501/-Users-dj-Developer-AuroraSilicon/f2fbc98c-fa4a-4273-82d5-2244251fba49/scratchpad
+ROOT=${HERE:h}
+cd "$ROOT"
+SP=${AURORA_SCRATCH_DIR:-$ROOT/build/scratchpad}
 
 IV=${1:?new image version, e.g. v14}
 PV=${2:?base image version to inherit boot.wim from, e.g. v13}

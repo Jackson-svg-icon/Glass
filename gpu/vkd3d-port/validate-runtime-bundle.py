@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Validate a sealed J414s Vulkan/vkd3d runtime bundle without executing PE files."""
 
 from __future__ import annotations

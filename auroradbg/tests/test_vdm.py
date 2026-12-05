@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 import socket
 import struct
 import tempfile

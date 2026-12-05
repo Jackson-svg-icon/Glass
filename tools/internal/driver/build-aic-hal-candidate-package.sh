@@ -5,7 +5,7 @@ set -euo pipefail
 
 script_dir=${0:A:h}
 project_dir=${AURORA_REPO_ROOT:-${script_dir:h:h:h}}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
+asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 candidate=${CANDIDATE_HAL:-$project_dir/build/aic-hal-timer-priority-v1/signed/HalExtAppleInterruptController.dll}
 candidate_sha256=${CANDIDATE_HAL_SHA256:-dde98eab33f81acdecaabe0be9a5a1ebdbf99b28e0ca5784fe43908f96b23655}
 driver_version=${AIC_HAL_DRIVER_VERSION:-08/05/2026,1.0.0.6}

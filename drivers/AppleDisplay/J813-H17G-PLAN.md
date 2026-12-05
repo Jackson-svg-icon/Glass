@@ -95,7 +95,7 @@ What that changes in priority:
 - Failure model: tests/J813-PROBE-FAILURE-MODEL.md. Replay test:
   tests/AppleDisplayJ813CoreTests.c (all injected faults caught).
 - Decoder: tools/decode-apple-display-j813-probe.py (JSON + verdict).
-- Mu: branch codex/j813-dcp-device (worktree ~/.codex/worktrees/j813-dcp-mu/mu,
+- Mu: branch codex/j813-dcp-device (worktree /path/to/worktree/mu,
   from the booted e0e848d): DISP.asl AURA818D/AURA8180, admission
   AuraJ813DisplayDevice.c, PCD PcdAppleJ813DisplayDevice, profile
   internal-storage-windows-n1-gpu-disp (= GPU probe image + AURA8180), check

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Cross-build the explicit J714s profile without changing shared M2 drivers.
 set -euo pipefail
 profile=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

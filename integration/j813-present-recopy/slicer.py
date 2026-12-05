@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Header slicer for the present-recopy workflow.
 
 Compiles real KMD function bodies on the host without the WDK: the driver's

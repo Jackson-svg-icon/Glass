@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Assert that a .cat actually covers the files shipped beside it.
 
 WHY THIS EXISTS

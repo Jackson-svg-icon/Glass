@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The kernel memory model's tests (design decision 5): the REAL paging code of km/AppleAgxWddmPaging.c, copied
 unchanged from a tree, driven through sequences Windows' video memory manager can legally issue, against a
 stand-in for VidMm and for the rest of the kernel (shim.h, model.c); SetRootPageTable and the process mark come

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Boot-critical Windows USB storage policy installed before ``hv.start()``.
 
 The J414s guest has no RAM below 4 GiB.  Windows 26200's ARM64 UASPStor leaves

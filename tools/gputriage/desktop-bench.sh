@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Measure one iteration the same way every time.
 #
 # Two probe captures bracket a known workload, so every number is a delta over

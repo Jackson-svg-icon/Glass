@@ -39,7 +39,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import portsc  # noqa: E402
 
-ABG = "/Users/dj/Developer/AuroraSilicon/auroradbg/.venv/bin/abg"
+ABG = "/path/to/aurora-silicon/auroradbg/.venv/bin/abg"
 
 
 def sample():

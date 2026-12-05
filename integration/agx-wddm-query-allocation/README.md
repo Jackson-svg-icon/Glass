@@ -8,7 +8,7 @@ Run from the repository root, supplying a fresh output path:
 
 ```sh
 python3 integration/agx-wddm-query-allocation/run.py --output /absolute/fresh/replay
-AURORA_ASAHI_WORKSPACE=/Users/mcruz/Developer/aurora-silicon/asahi-workspace \
+AURORA_ASAHI_WORKSPACE=/path/to/aurora-silicon/asahi-workspace \
   OUT_DIR=/absolute/fresh/driver-build zsh drivers/AppleAgxWddm/build-macos.sh
 ```
 

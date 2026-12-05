@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Swap in a new AppleAgxWddm build WITHOUT a reboot: disable the devnode,
 # install + purge, re-enable so PnP rebinds to the new Best Ranked package.
 #

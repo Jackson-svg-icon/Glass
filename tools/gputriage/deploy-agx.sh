@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Install a staged AppleAgxWddm package on the guest and prove it will bind on
 # the NEXT boot. Install -> purge older packages -> verify Best Ranked. It never
 # reboots and never restarts the devnode: that is a separate, explicit step.

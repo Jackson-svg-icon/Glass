@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Offline ARM64 client build; bind actual source/dependencies, compiler and link inputs."""
 import argparse,hashlib,json,os,pathlib,re,shlex,subprocess
 P=pathlib.Path;H=P(__file__).resolve().parent;R=H.parents[2]
-ap=argparse.ArgumentParser();ap.add_argument('--out',type=P,required=True);ap.add_argument('--toolchains',type=P,default=P('/Users/mcruz/Developer/aurora-silicon/toolchains'));a=ap.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False);T=a.toolchains.resolve()/'llvm-mingw';cc=T/'bin/aarch64-w64-mingw32-clang'
+ap=argparse.ArgumentParser();ap.add_argument('--out',type=P,required=True);ap.add_argument('--toolchains',type=P,default=P('/path/to/aurora-silicon/toolchains'));a=ap.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False);T=a.toolchains.resolve()/'llvm-mingw';cc=T/'bin/aarch64-w64-mingw32-clang'
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 env=dict(os.environ)
 for k in ('CCACHE','CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH','COMPILER_PATH'):env.pop(k,None)

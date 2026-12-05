@@ -23,10 +23,10 @@ UAT_CORE    := $(REPO)/drivers/AppleAgxGpu/cores/agx-uat-core
 HK_PATCH    := $(REPO)/gpu/honeykrisp-port/patches/0014-winsys-d3dkmt.patch
 BUILD       ?= build
 
-ARTIFACTS   ?= /Volumes/Untitled/aurora-silicon/j813/j813-linux/artifacts/gpu
+ARTIFACTS   ?= /path/to/aurora-silicon/j813/j813-linux/artifacts/gpu
 BUNDLE      ?= $(ARTIFACTS)/m5-25g76-graphics.bin
 LINUX_RGBA  ?= $(ARTIFACTS)/m5-drm-application-triangle-20260912.rgba
-LINUX_TREE  ?= /Volumes/Untitled/aurora-silicon/j813/j813-linux/linux
+LINUX_TREE  ?= /path/to/aurora-silicon/j813/j813-linux/linux
 LINUX_UAPI_COMMIT ?= e50ba38
 
 TOOLCHAINS  ?= $(HOME)/toolchains
@@ -148,7 +148,7 @@ host-test: $(HOST_DIR)/host_test
 # AgxwEscape. BOOT_TRACE (optional, read in place) adds the params expected for
 # the identity words a J813 boot measured.
 PARAMS_SUITE ?= $(REPO)/integration/agx-wddm-g17-params
-BOOT_TRACE  ?= $(HOME)/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware/gpu-g17-render-01/run-37-boot103-scrub-attempt/run-01/boot-trace.json
+BOOT_TRACE  ?= /path/to/worktree/aura-internal/build/windows-hardware/gpu-g17-render-01/run-37-boot103-scrub-attempt/run-01/boot-trace.json
 PYTHON      ?= python3
 GP_OUT      := $(BUILD)/get-params-e2e
 

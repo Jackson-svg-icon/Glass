@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 import unittest
 
 from auroradbg.introspection import invoke, method_catalog

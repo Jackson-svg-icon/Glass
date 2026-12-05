@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Rebuild vulkan_asahi.dll (Honeykrisp, Mesa) for Windows ARM64 and bind it to its inputs.
 
 Builds, each in a local `git clone --shared` of the on-disk Mesa repository inside --out (R20):
@@ -30,22 +31,22 @@ _spec = importlib.util.spec_from_file_location('umd_rebuild', HERE / 'rebuild.py
 rb = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rb)
 
-MESA_REPO = Path('/Volumes/Untitled/aurora-silicon/mesa')
-PIN = Path('/Volumes/Untitled/aurora-silicon/hk-build/libagx-pin-694afb7')
+MESA_REPO = Path('/path/to/aurora-silicon/mesa')
+PIN = Path('/path/to/aurora-silicon/hk-build/libagx-pin-694afb7')
 PIN_SUMS_SHA = 'd904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f'
 AS_DIRS = ['gpu/honeykrisp-port', 'drivers/AppleAgxGpu/cores', 'drivers/AppleAgxWddm/core']
 REF_M0 = (rb.PRESERVE / 'j813-primary-runtime-mesa/j813-g17-windows/build/primary-runtime/component-v1')
-REF_M0_ROOT = '/Users/mcruz/.codex/worktrees/j813-unified-display/AuroraSilicon'
+REF_M0_ROOT = '/path/to/worktree/AuroraSilicon'
 BOOT153_ICD = ('6a039e7fd089f1e9455af1ed92208490c746c430d6b0c879814158d1d881a1de', 54115328)
 # 6a039e7f was built after Mesa ad6e0e20 was committed (clean tree asserted by its builder) and before
 # AuroraSilicon f5624ec, whose package_adapter.py names its hash, was committed.
 M1_WINDOW_FROM = ('mesa', 'ad6e0e20584e6774cdb8dc1c32c2a8ecb451453a')
 M1_WINDOW_TO = ('as', 'f5624eca48981f96dc070a53fdc354d472d1bc85')
 # The roots each reference build's debug info named (from its native-build.json / builder script).
-M0_ROOTS = ('/Users/mcruz/.codex/worktrees/j813-primary-runtime-mesa/j813-g17-windows', REF_M0_ROOT,
+M0_ROOTS = ('/path/to/worktree/j813-g17-windows', REF_M0_ROOT,
             'build/primary-runtime/windows-native-01')
-M1_ROOTS = ('/Users/mcruz/.codex/worktrees/j813-bridge-adapter-identity/j813-g17-windows',
-            '/Users/mcruz/.codex/worktrees/j813-bridge-lifecycle/AuroraSilicon', 'build/adapter-identity/windows-native-01')
+M1_ROOTS = ('/path/to/worktree/j813-g17-windows',
+            '/path/to/worktree/AuroraSilicon', 'build/adapter-identity/windows-native-01')
 
 
 def mesa_git(*args, cwd=MESA_REPO):
@@ -231,7 +232,7 @@ def main():
         fences = mesa_git('rev-parse', 'codex/j813-mesa-fences')
         m2 = build_mesa(out, 'M2-fences', fences, head, {},
                         int(mesa_git('show', '-s', '--format=%ct', fences)),
-                        ('/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mesa-fences', str(rb.REPO),
+                        ('/path/to/aurora-silicon/j813-worktrees/j813-mesa-fences', str(rb.REPO),
                          'build/rebuild/windows-native-01'))
         m2['mesa_branch'] = 'codex/j813-mesa-fences'
         if 'M0-f98855c' in builds and builds['M0-f98855c'].get('build_dir') and m2.get('build_dir'):

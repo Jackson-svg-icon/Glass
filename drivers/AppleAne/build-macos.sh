@@ -119,8 +119,10 @@ EXPORTS
 CreateFileA
 DeviceIoControl
 CloseHandle
+GetFileSizeEx
 GetLastError
 GetStdHandle
+ReadFile
 WriteFile
 GetProcessHeap
 HeapAlloc

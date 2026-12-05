@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Create-path primary kind (umd rebuild R23): the real tritonCreateAliasedTexture2D, tritonIsDirectScanoutCandidate,
 tritonAllocateDirectScanout and tritonDxgiToD3dFormat bodies, compiled against modeled runtime callbacks, bridge and
 backend (create-shim.h, create-model.h) and driven over swap-chain and shared shapes (create-e2e.c).

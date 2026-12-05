@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Independent fail-closed oracle for the exact package and captured run."""
 import argparse,hashlib,json,pathlib,re,sys
 NAMES=['owned','invalid_zero','invalid_allones','foreign_device','owned_after_refusals','stale']

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Wrap a flat FAT ramdisk image in a GPT disk so Mu can boot it.
 
 `BootRamdiskHelperDxe` registers the appended image with `RamDiskDxe` and then

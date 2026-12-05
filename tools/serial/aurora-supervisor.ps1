@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Aurora Silicon serial agent supervisor.
 #
 # Keeps the agent alive across crashes, self-updates and requested restarts, so

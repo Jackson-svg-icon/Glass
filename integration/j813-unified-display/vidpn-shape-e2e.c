@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* J813 unified VidPN target shape (option Y; sibling X'): VIDPN-SHAPE-FAILURES.md.
  * Actual bodies (vidpn-shape.inc, extracted by vidpn-shape-run.py from drivers/AppleDisplay/AppleDisplay.c):
  * the explicit signal fill, the J813 DMM block (its predicate, the sample fill and the

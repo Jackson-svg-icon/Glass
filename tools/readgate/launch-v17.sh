@@ -32,10 +32,10 @@ set -euo pipefail
 # found -- which failed the launch closed, correctly, but for a reason that
 # had nothing to do with the daemon.
 HERE=${0:a:h}
-cd /Users/dj/Developer/AuroraSilicon
+ROOT=${HERE:h:h}
+cd "${ROOT:h}"
 
-ABG=auroradbg/.venv/bin/abg
-ROOT=/Users/dj/Developer/AuroraSilicon/AuroraSilicon
+ABG=${ABG:-$ROOT/auroradbg/.venv/bin/abg}
 
 M1N1=$ROOT/build/m1n1-unified/aeda1dad3c5bb5b4ae4cb18176496431af5e6c57/artifacts
 MU=$ROOT/build/m2-pro/internal-storage/fbd8fc9f0c82048f665b8e7145cb1b89f07dd0f4/artifacts

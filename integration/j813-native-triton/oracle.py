@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Native transcript/bytes oracle; authentic transport, journal and restoration stay external."""
 import argparse, hashlib, json, re, struct
 from pathlib import Path

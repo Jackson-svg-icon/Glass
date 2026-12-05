@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 <#
   Aurora headless WinDbg agent.
 

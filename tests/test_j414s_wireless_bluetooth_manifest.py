@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The Bluetooth half of the device-manifest contract, with the C code as oracle.
 
 MEASURED 2026-07-31, and the reason this file exists: AppleBcmBluetooth failed

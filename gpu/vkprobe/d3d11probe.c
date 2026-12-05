@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * d3d11probe -- prove D3D11 actually executes on the AGX GPU through an
  * app-local DXVK, headlessly, with numerically verified readback.

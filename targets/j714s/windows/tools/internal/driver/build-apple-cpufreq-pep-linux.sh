@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=${AURORA_REPO_ROOT:-$(CDPATH= cd -- "$root/../../.." && pwd)}

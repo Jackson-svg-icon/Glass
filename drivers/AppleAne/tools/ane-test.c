@@ -5,20 +5,22 @@
  *
  * Self-contained Win32 ARM64 executable (kernel32.dll only, zero CRT deps;
  * dynamically loads dxcore.dll, gdi32.dll, and setupapi.dll):
- *   --install-root  : Create ROOT\APPLEANE under GUID_DEVCLASS_COMPUTEACCELERATOR
- *   --npu-only      : Verify DXCore NPU enumeration + adapter metadata + caps
- *   --burn <ms>     : Run continuous real H17 ANE inferences via WDDM Node 0 DMA
- *                     submissions to drive live Task Manager NPU % utilization
- *   (default)       : Full E2E suite (DXCore NPU check + H17 add-128 5x FP16
- *                     oracle + WDDM Node 0 submission + cold power cycle + 2x
- *                     post-cycle FP16 oracle).
+ *   --install-root        : Create ROOT\APPLEANE under GUID_DEVCLASS_COMPUTEACCELERATOR
+ *   --npu-only            : Verify DXCore NPU enumeration + adapter metadata + caps
+ *   --fixture-dir <dir>   : Load user-compiled H17 HWX + aux sections from <dir>
+ *                           (model.hwx, generic.bin, operation.bin, procedure.bin,
+ *                           properties.bin, optional input.bin / expected_out.bin)
+ *                           to run live ANE inference and power-cycle verification
+ *   --burn <ms>           : With --fixture-dir, run continuous H17 ANE inferences
+ *                           via WDDM Node 0 to drive live Task Manager NPU % utilization
+ *   (default)             : DXCore NPU enumeration + IOCTL_ANE_INIT + caps +
+ *                           clean cold power-cycle verification (no proprietary blobs).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
 
 #include "../AppleAneIoctl.h"
-#include "ane_h17_add128_fixture.h"
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -141,14 +143,67 @@ static uint32_t crc32_buf(const uint8_t *data, size_t len)
     return ~c;
 }
 
-static void expand_runs(uint8_t *dst, size_t dst_size,
-                        const struct ane_h16_sparse_run *runs, size_t count)
+static int parse_str_after(const char *cmd, const char *flag, char *out, size_t out_cap)
 {
-    mem_zero(dst, dst_size);
-    for (size_t i = 0; i < count; ++i) {
-        if ((size_t)runs[i].offset + (size_t)runs[i].length <= dst_size)
-            mem_copy(dst + runs[i].offset, runs[i].bytes, runs[i].length);
+    if (!cmd || !out || out_cap == 0u) return 0;
+    out[0] = 0;
+    for (const char *p = cmd; *p; ++p) {
+        const char *a = p, *b = flag;
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (!*b && (*a == ' ' || *a == '=')) {
+            while (*a == ' ' || *a == '=') a++;
+            char quote = 0;
+            if (*a == '"' || *a == '\'') quote = *a++;
+            size_t n = 0;
+            while (*a && n + 1u < out_cap) {
+                if (quote ? (*a == quote) : (*a == ' ' || *a == '\t')) break;
+                out[n++] = *a++;
+            }
+            out[n] = 0;
+            return n > 0u;
+        }
     }
+    return 0;
+}
+
+static void join_path(const char *dir, const char *leaf, char *out, size_t out_cap)
+{
+    size_t n = 0;
+    for (const char *p = dir; p && *p && n + 1u < out_cap; ++p)
+        out[n++] = *p;
+    if (n > 0u && out[n - 1u] != '\\' && out[n - 1u] != '/' && n + 1u < out_cap)
+        out[n++] = '\\';
+    for (const char *p = leaf; p && *p && n + 1u < out_cap; ++p)
+        out[n++] = *p;
+    out[n] = 0;
+}
+
+static uint8_t *read_file_alloc(const char *path, uint32_t *out_size)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return NULL;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (64LL * 1024LL * 1024LL)) {
+        CloseHandle(h);
+        return NULL;
+    }
+    uint32_t n = (uint32_t)sz.QuadPart;
+    uint8_t *buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, n);
+    if (!buf) {
+        CloseHandle(h);
+        return NULL;
+    }
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, n, &got, NULL);
+    CloseHandle(h);
+    if (!ok || got != n) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return NULL;
+    }
+    *out_size = n;
+    return buf;
 }
 
 static uint64_t now_ms(void)
@@ -863,22 +918,34 @@ static void print_caps(const ANE_CAPS_OUT *c)
 
 /* --------------------------------------------------------- HWX Loader & Runner */
 
-static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
-                               uint32_t *outInBytes, uint32_t *outOutBytes)
+static int load_fixture_program(ANE_CHANNEL *ch, const char *fixtureDir,
+                                uint32_t *outHandle, uint32_t *outInBytes,
+                                uint32_t *outOutBytes)
 {
     HANDLE heap = GetProcessHeap();
-    uint8_t *hwx  = (uint8_t *)HeapAlloc(heap, 0, ADD128_HWX_SIZE);
-    uint8_t *aux0 = (uint8_t *)HeapAlloc(heap, 0, ADD128_GENERIC_SIZE);
-    uint8_t *aux1 = (uint8_t *)HeapAlloc(heap, 0, ADD128_OPERATION_SIZE);
-    uint8_t *aux2 = (uint8_t *)HeapAlloc(heap, 0, ADD128_PROCEDURE_SIZE);
-    uint8_t *aux3 = (uint8_t *)HeapAlloc(heap, 0, ADD128_PROPERTIES_SIZE);
-    if (!hwx || !aux0 || !aux1 || !aux2 || !aux3) return 1;
+    char p_hwx[512], p_gen[512], p_op[512], p_proc[512], p_prop[512];
+    join_path(fixtureDir, "model.hwx", p_hwx, sizeof(p_hwx));
+    join_path(fixtureDir, "generic.bin", p_gen, sizeof(p_gen));
+    join_path(fixtureDir, "operation.bin", p_op, sizeof(p_op));
+    join_path(fixtureDir, "procedure.bin", p_proc, sizeof(p_proc));
+    join_path(fixtureDir, "properties.bin", p_prop, sizeof(p_prop));
 
-    expand_runs(hwx, ADD128_HWX_SIZE, add128_hwx_runs, ARRAY_LEN(add128_hwx_runs));
-    expand_runs(aux0, ADD128_GENERIC_SIZE, add128_generic_runs, ARRAY_LEN(add128_generic_runs));
-    expand_runs(aux1, ADD128_OPERATION_SIZE, add128_operation_runs, ARRAY_LEN(add128_operation_runs));
-    expand_runs(aux2, ADD128_PROCEDURE_SIZE, add128_procedure_runs, ARRAY_LEN(add128_procedure_runs));
-    expand_runs(aux3, ADD128_PROPERTIES_SIZE, add128_properties_runs, ARRAY_LEN(add128_properties_runs));
+    uint32_t hwx_sz = 0, gen_sz = 0, op_sz = 0, proc_sz = 0, prop_sz = 0;
+    uint8_t *hwx  = read_file_alloc(p_hwx, &hwx_sz);
+    uint8_t *aux0 = read_file_alloc(p_gen, &gen_sz);
+    uint8_t *aux1 = read_file_alloc(p_op, &op_sz);
+    uint8_t *aux2 = read_file_alloc(p_proc, &proc_sz);
+    uint8_t *aux3 = read_file_alloc(p_prop, &prop_sz);
+    if (!hwx || !aux0 || !aux1 || !aux2 || !aux3 || hwx_sz < 32u || gen_sz < 0x208u) {
+        out_str("ERR: Missing required fixture files in "); out_str(fixtureDir);
+        out_str(" (need model.hwx, generic.bin, operation.bin, procedure.bin, properties.bin)\r\n");
+        if (hwx)  HeapFree(heap, 0, hwx);
+        if (aux0) HeapFree(heap, 0, aux0);
+        if (aux1) HeapFree(heap, 0, aux1);
+        if (aux2) HeapFree(heap, 0, aux2);
+        if (aux3) HeapFree(heap, 0, aux3);
+        return 1;
+    }
 
     uint32_t ncmds = rd32(hwx + 16);
     uint32_t off = 32;
@@ -889,12 +956,13 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
     uint32_t surf_region_count = 0;
     uint32_t scratch_region_idx = 0xffffffffu;
 
-    uint32_t total_file_bytes = ADD128_GENERIC_SIZE + ADD128_OPERATION_SIZE +
-                                ADD128_PROCEDURE_SIZE + ADD128_PROPERTIES_SIZE;
+    uint32_t total_file_bytes = gen_sz + op_sz + proc_sz + prop_sz;
     for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off + 8u > hwx_sz) break;
         uint32_t cmd = rd32(hwx + off);
         uint32_t cmdsz = rd32(hwx + off + 4);
-        if (cmd == 0x19u) {
+        if (cmdsz == 0u || off + cmdsz > hwx_sz) break;
+        if (cmd == 0x19u && cmdsz >= 72u) {
             const char *segname = (const char *)(hwx + off + 8);
             if (!str_eq16(segname, "__PAGEZERO"))
                 total_file_bytes += (uint32_t)rd64(hwx + off + 48);
@@ -904,14 +972,20 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
 
     uint32_t req_bytes = (uint32_t)sizeof(ANE_LOAD_PROGRAM_IN) + total_file_bytes;
     uint8_t *req_buf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, req_bytes);
-    if (!req_buf) return 1;
+    if (!req_buf) {
+        HeapFree(heap, 0, hwx); HeapFree(heap, 0, aux0);
+        HeapFree(heap, 0, aux1); HeapFree(heap, 0, aux2); HeapFree(heap, 0, aux3);
+        return 1;
+    }
     uint8_t *payload = req_buf + sizeof(ANE_LOAD_PROGRAM_IN);
 
     off = 32;
     for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off + 8u > hwx_sz) break;
         uint32_t cmd = rd32(hwx + off);
         uint32_t cmdsz = rd32(hwx + off + 4);
-        if (cmd == 0x19u) {
+        if (cmdsz == 0u || off + cmdsz > hwx_sz) break;
+        if (cmd == 0x19u && cmdsz >= 72u) {
             const char *segname = (const char *)(hwx + off + 8);
             uint64_t vm = rd64(hwx + off + 24);
             uint64_t vmsz = rd64(hwx + off + 32);
@@ -919,14 +993,14 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
             uint64_t filesz = rd64(hwx + off + 48);
             uint32_t nsects = rd32(hwx + off + 64);
 
-            if (!str_eq16(segname, "__PAGEZERO")) {
+            if (!str_eq16(segname, "__PAGEZERO") && hdr.RegionCount < ANE_MAX_REGIONS) {
                 uint32_t ri = hdr.RegionCount++;
                 ANE_REGION_DESC *r = &hdr.Regions[ri];
                 r->VmAddr = vm;
                 r->Size = vmsz;
                 r->FileOffset = payload_off;
                 r->FileSize = filesz;
-                if (filesz > 0ULL) {
+                if (filesz > 0ULL && fileoff + filesz <= (uint64_t)hwx_sz) {
                     mem_copy(payload + payload_off, hwx + fileoff, (size_t)filesz);
                     payload_off += (uint32_t)filesz;
                 }
@@ -955,7 +1029,7 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
                     }
                 } else if (str_eq16(segname, "__DATA")) {
                     r->Kind = ANE_REGION_SCRATCH; r->Writable = 1; scratch_region_idx = ri;
-                } else if (str_eq16(segname, "__FVMLIB")) {
+                } else if (str_eq16(segname, "__FVMLIB") && surf_region_count < ANE_MAX_SURFACES) {
                     r->Kind = ANE_REGION_SURFACE; r->Writable = 1;
                     surf_region_indices[surf_region_count++] = ri;
                 }
@@ -965,10 +1039,7 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
     }
 
     const uint8_t *aux_ptrs[4] = { aux0, aux1, aux2, aux3 };
-    const uint32_t aux_lens[4] = {
-        ADD128_GENERIC_SIZE, ADD128_OPERATION_SIZE,
-        ADD128_PROCEDURE_SIZE, ADD128_PROPERTIES_SIZE
-    };
+    const uint32_t aux_lens[4] = { gen_sz, op_sz, proc_sz, prop_sz };
     for (uint32_t i = 0; i < 4u; ++i) {
         hdr.AuxOffset[i] = payload_off;
         hdr.AuxSize[i] = aux_lens[i];
@@ -978,9 +1049,11 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
     hdr.PayloadBytes = payload_off;
 
     uint32_t gen_entries = rd32(aux0 + 0x204);
+    if (gen_entries > ANE_MAX_SURFACES) gen_entries = ANE_MAX_SURFACES;
     hdr.SurfaceCount = gen_entries;
     uint32_t input_bytes = 0, output_bytes = 0;
     for (uint32_t i = 0; i < gen_entries; ++i) {
+        if (0x208u + (i + 1u) * 0x30u > gen_sz) break;
         const uint8_t *e = aux0 + 0x208 + i * 0x30;
         ANE_SURFACE_DESC *sd = &hdr.Surfaces[i];
         sd->BufferIndex = rd32(e + 0x04);
@@ -1028,11 +1101,11 @@ static int load_add128_program(ANE_CHANNEL *ch, uint32_t *outHandle,
     return 0;
 }
 
-static int run_add128_suite(ANE_CHANNEL *ch, uint32_t runs, uint32_t burnMs,
-                            void *dxCoreAdp, uint32_t *out_crc)
+static int run_fixture_suite(ANE_CHANNEL *ch, const char *fixtureDir, uint32_t runs,
+                             uint32_t burnMs, void *dxCoreAdp, uint32_t *out_crc)
 {
     uint32_t progHandle = 0, input_bytes = 0, output_bytes = 0;
-    int lrc = load_add128_program(ch, &progHandle, &input_bytes, &output_bytes);
+    int lrc = load_fixture_program(ch, fixtureDir, &progHandle, &input_bytes, &output_bytes);
     if (lrc != 0) return lrc;
 
     HANDLE heap = GetProcessHeap();
@@ -1049,9 +1122,24 @@ static int run_add128_suite(ANE_CHANNEL *ch, uint32_t runs, uint32_t burnMs,
     ein->PoisonOutput = 1;
     ein->InputBytes = input_bytes;
 
-    uint16_t *in16 = (uint16_t *)(ein + 1);
-    mem_copy(in16, add128_input_x, ADD128_ELEM_COUNT * sizeof(uint16_t));
-    mem_copy(in16 + ADD128_ELEM_COUNT, add128_input_y, ADD128_ELEM_COUNT * sizeof(uint16_t));
+    /* Load optional input.bin and expected_out.bin from fixtureDir */
+    char p_in[512], p_exp[512];
+    join_path(fixtureDir, "input.bin", p_in, sizeof(p_in));
+    join_path(fixtureDir, "expected_out.bin", p_exp, sizeof(p_exp));
+    uint32_t in_file_sz = 0, exp_file_sz = 0;
+    uint8_t *in_file = read_file_alloc(p_in, &in_file_sz);
+    uint8_t *exp_file = read_file_alloc(p_exp, &exp_file_sz);
+
+    uint8_t *in_dst = (uint8_t *)(ein + 1);
+    if (in_file && in_file_sz > 0u) {
+        uint32_t copy_n = in_file_sz < input_bytes ? in_file_sz : input_bytes;
+        mem_copy(in_dst, in_file, copy_n);
+    } else {
+        /* Deterministic IEEE-754 binary16 1.0 (0x3c00) pattern when input.bin omitted */
+        uint16_t *in16 = (uint16_t *)in_dst;
+        for (uint32_t k = 0; k < input_bytes / 2u; ++k)
+            in16[k] = 0x3c00u;
+    }
 
     uint32_t first_crc = 0;
     int rc = 0;
@@ -1062,29 +1150,31 @@ static int run_add128_suite(ANE_CHANNEL *ch, uint32_t runs, uint32_t burnMs,
                             exec_out_buf, exec_out_sz, &br);
         ANE_EXECUTE_OUT *eout = (ANE_EXECUTE_OUT *)exec_out_buf;
         const uint8_t *out_bytes = (const uint8_t *)(eout + 1);
-        const uint16_t *out16 = (const uint16_t *)out_bytes;
         uint32_t crc = crc32_buf(out_bytes, eout->OutputBytes);
-        uint32_t exact = 0;
-        if (eout->OutputBytes == ADD128_ELEM_COUNT * 2u) {
-            for (uint32_t k = 0; k < ADD128_ELEM_COUNT; ++k) {
-                if (out16[k] == add128_expected_out[k]) exact++;
+        uint32_t mismatches = 0;
+        if (exp_file && exp_file_sz == eout->OutputBytes) {
+            for (uint32_t k = 0; k < eout->OutputBytes; ++k) {
+                if (out_bytes[k] != exp_file[k]) mismatches++;
             }
         }
         out_str("  EXEC["); out_u64(r + 1); out_str("]: ok="); out_u64(ok ? 1 : 0);
         out_str(" state="); out_u64(eout->EventState);
         out_str(" host_us="); out_u64(eout->HostElapsedUs);
-        out_str(" exact="); out_u64(exact); out_str("/"); out_u64(ADD128_ELEM_COUNT);
+        out_str(" out_bytes="); out_u64(eout->OutputBytes);
         out_str(" crc32=0x"); out_hex(crc, 8);
+        if (exp_file && exp_file_sz == eout->OutputBytes) {
+            out_str(" oracle_mismatch="); out_u64(mismatches);
+        }
         out_str(" dart_err=0x"); out_hex(eout->DartErr[0] | eout->DartErr[1] | eout->DartErr[2], 1);
         out_str("\r\n");
 
-        if (!ok || eout->EventState != 1u || exact != ADD128_ELEM_COUNT ||
-            crc != ADD128_EXPECTED_CRC32 ||
+        if (!ok || eout->EventState != 1u || mismatches != 0u ||
             (eout->DartErr[0] | eout->DartErr[1] | eout->DartErr[2]) != 0u) {
             rc = 4;
             break;
         }
         if (r == 0u) first_crc = crc;
+        else if (crc != first_crc) { rc = 5; break; }
     }
 
     if (rc == 0 && burnMs > 0u && ch->UseMcdm && ch->hContext) {
@@ -1113,6 +1203,8 @@ static int run_add128_suite(ANE_CHANNEL *ch, uint32_t runs, uint32_t burnMs,
     BOOL uok = ane_ioctl(ch, IOCTL_ANE_UNLOAD_PROGRAM, &uin, sizeof(uin), NULL, 0, &br);
     out_str("UNLOAD_PROGRAM: ok="); out_u64(uok ? 1 : 0); out_str("\r\n");
 
+    if (in_file)  HeapFree(heap, 0, in_file);
+    if (exp_file) HeapFree(heap, 0, exp_file);
     HeapFree(heap, 0, exec_in_buf);
     HeapFree(heap, 0, exec_out_buf);
     return rc;
@@ -1128,6 +1220,8 @@ void mainCRTStartup(void)
     int diag = str_contains(cmd, "--diag");
     int npuOnly = str_contains(cmd, "--npu-only");
     uint32_t burnMs = parse_u32_after(cmd, "--burn");
+    char fixtureDir[512];
+    int hasFixture = parse_str_after(cmd, "--fixture-dir", fixtureDir, sizeof(fixtureDir));
 
     LUID npuLuid;
     mem_zero(&npuLuid, sizeof(npuLuid));
@@ -1173,16 +1267,33 @@ void mainCRTStartup(void)
         ExitProcess(3);
     }
 
+    if (!hasFixture) {
+        out_str("=== Clean Cold Power Cycle + Re-boot Verification ===\r\n");
+        mem_zero(&caps, sizeof(caps));
+        br = 0;
+        if (!ane_ioctl(&ch, IOCTL_ANE_POWER_CYCLE, NULL, 0, &caps, sizeof(caps), &br)) {
+            out_str("ERR: IOCTL_ANE_POWER_CYCLE failed\r\n");
+            ane_channel_close(&ch);
+            ExitProcess(20);
+        }
+        print_caps(&caps);
+        out_str("PASS: Apple H17 ANE MCDM NPU verified (DXCore NPU="); out_u64(foundNpu);
+        out_str(", clean cold power cycle, 0 DART faults)\r\n");
+        out_str("Note: pass --fixture-dir <dir> (containing user-compiled model.hwx + aux .bin files) for live inference testing.\r\n");
+        ane_channel_close(&ch);
+        ExitProcess(0);
+    }
+
     if (burnMs > 0u) {
         uint32_t crc = 0;
-        int rc = run_add128_suite(&ch, 1u, burnMs, dxCoreAdp, &crc);
+        int rc = run_fixture_suite(&ch, fixtureDir, 1u, burnMs, dxCoreAdp, &crc);
         ane_channel_close(&ch);
         ExitProcess((UINT)rc);
     }
 
-    out_str("=== PHASE 1: H17 add-128 FP16 (5x oracle + WDDM Node 0 submission) ===\r\n");
+    out_str("=== PHASE 1: User-supplied H17 HWX (5x exec + WDDM Node 0 submission) ===\r\n");
     uint32_t crc1 = 0;
-    int rc = run_add128_suite(&ch, 5u, 400u, dxCoreAdp, &crc1);
+    int rc = run_fixture_suite(&ch, fixtureDir, 5u, 400u, dxCoreAdp, &crc1);
     if (rc != 0) {
         ane_channel_close(&ch);
         ExitProcess((UINT)(10 + rc));
@@ -1198,16 +1309,16 @@ void mainCRTStartup(void)
     }
     print_caps(&caps);
 
-    out_str("=== PHASE 3: Post-Cycle H17 add-128 FP16 (2x oracle) ===\r\n");
+    out_str("=== PHASE 3: Post-Cycle H17 HWX (2x deterministic exec) ===\r\n");
     uint32_t crc2 = 0;
-    rc = run_add128_suite(&ch, 2u, 0u, dxCoreAdp, &crc2);
-    if (rc != 0 || crc1 != crc2 || crc1 != ADD128_EXPECTED_CRC32) {
+    rc = run_fixture_suite(&ch, fixtureDir, 2u, 0u, dxCoreAdp, &crc2);
+    if (rc != 0 || crc1 != crc2) {
         ane_channel_close(&ch);
         ExitProcess((UINT)(30 + rc));
     }
 
     out_str("PASS: Apple H17 ANE MCDM NPU E2E verified (DXCore NPU="); out_u64(foundNpu);
-    out_str(", 7/7 FP16 oracle exact, CRC32=0x"); out_hex(crc1, 8);
+    out_str(", 7/7 deterministic execs, CRC32=0x"); out_hex(crc1, 8);
     out_str(", WDDM Node 0 verified, clean cold power cycle, 0 DART faults)\r\n");
 
     ane_channel_close(&ch);

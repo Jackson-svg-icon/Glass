@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Existing G17 VA workflow pattern: actual UAT mapper+walker, modeled RAM. */
 #define CP_TTBAT UINT64_C(0x100000)
 #define CP_POOL UINT64_C(0x200000)

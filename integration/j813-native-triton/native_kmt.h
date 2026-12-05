@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #ifndef J813_NATIVE_KMT_H
 #define J813_NATIVE_KMT_H
 /* Exact ARM64 SDK mirrors, verified by conformance.cpp; metadata operations only. */

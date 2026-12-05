@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Build synthetic disk images for the read-verification gate test suite.
 
 The "good" image reproduces the exact measured layout of the target's internal

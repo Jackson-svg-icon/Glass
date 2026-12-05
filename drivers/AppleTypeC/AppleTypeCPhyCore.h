@@ -56,7 +56,7 @@
  * Register offsets, field masks, the mode x orientation table and the DP link
  * rate descriptors are transcribed from the Asahi Linux ATCPHY driver
  * drivers/phy/apple/atc.c at commit 030248d39b40 (checkout
- * /Users/dj/Developer/Asahi/repos/linux-asahi), with per-fact atc.c:LINE
+ * /path/to/linux), with per-fact atc.c:LINE
  * citations. The display crossbar model is transcribed from
  * drivers/mux/apple-display-crossbar.c at the same commit. Both are
  * GPL-2.0-or-later / BSD-2-Clause dual-licensed upstream; only factual

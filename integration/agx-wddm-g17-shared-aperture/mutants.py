@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Whole-production ARM64 DDI replay must reject the actual two policy omissions."""
 import argparse,hashlib,json,pathlib,shutil,subprocess,sys
 P=pathlib.Path;H=P(__file__).resolve().parent;R=H.parents[1]

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * vkfault.h -- turn a silent Windows access violation into a symbolizable
  * module+RVA stack trace, with no debugger, no symbols and no dump file on the

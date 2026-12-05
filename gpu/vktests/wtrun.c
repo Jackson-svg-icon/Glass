@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * wtrun -- run one program with its stdout and stderr on write-through files.
  *

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 import argparse,hashlib,importlib.util,json,pathlib,re,shutil
 P=pathlib.Path;H=P(__file__).resolve().parent;s=importlib.util.spec_from_file_location('oracle',H/'oracle.py');o=importlib.util.module_from_spec(s);s.loader.exec_module(o)
 a=argparse.ArgumentParser();a.add_argument('--model',type=P,required=True);a.add_argument('--out',type=P,required=True);a=a.parse_args();O=a.out.resolve();O.mkdir(parents=True,exist_ok=False);sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();checks=[]

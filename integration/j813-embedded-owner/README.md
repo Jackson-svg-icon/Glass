@@ -22,8 +22,8 @@ No extra public API or shared device-layout change is needed.
 Run with the existing pinned project Python:
 
 ```
-/Volumes/Untitled/aurora-silicon/m1n1/.venv/bin/python3 integration/j813-embedded-owner/run.py --out build/embedded-owner/e2e-new
-/Volumes/Untitled/aurora-silicon/m1n1/.venv/bin/python3 integration/j813-unified-display/build.py --out build/embedded-owner/native-new
+/path/to/aurora-silicon/m1n1/.venv/bin/python3 integration/j813-embedded-owner/run.py --out build/embedded-owner/e2e-new
+/path/to/aurora-silicon/m1n1/.venv/bin/python3 integration/j813-unified-display/build.py --out build/embedded-owner/native-new
 ```
 
 The actual-source workflow compiles the real resource validator, setter,
@@ -85,7 +85,7 @@ claim still remains permanently retained after platform entry; full firmware
 de-adoption/storage removal remains outside this follow-up.
 
 ```
-/Volumes/Untitled/aurora-silicon/m1n1/.venv/bin/python3 integration/j813-embedded-owner/quiesce-run.py build/embedded-owner/quiesce-new
+/path/to/aurora-silicon/m1n1/.venv/bin/python3 integration/j813-embedded-owner/quiesce-run.py build/embedded-owner/quiesce-new
 ```
 
 This executes six full-panel scenarios through the actual session/DART/protocol

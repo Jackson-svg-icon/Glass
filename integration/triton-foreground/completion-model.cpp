@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 namespace dxvk {
 // Members carrying ownership preserve the production declaration order. Other
 // Vulkan discovery/configuration/backend work is represented by fault stages.

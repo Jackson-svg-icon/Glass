@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Apple M5 (G17G / HAL300-SKSM) Concurrent Multi-Channel Firmware Runtime.
  *

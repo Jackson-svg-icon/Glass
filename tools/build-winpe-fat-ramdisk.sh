@@ -5,7 +5,7 @@ set -euo pipefail
 
 script_dir=${0:A:h}
 project_dir=${script_dir:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
+asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 setup_tree=${WINDOWS_SETUP_TREE:-$asahi_root/build/vm/hvf-aic3-driver/iso-tree}
 boot_bcd=${WINPE_BOOT_BCD:-$setup_tree/efi/microsoft/boot/bcd}
 slack_mib=${WINPE_FAT_SLACK_MIB:-128}

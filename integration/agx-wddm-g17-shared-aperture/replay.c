@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Reuse exact production-DDI bring-up and kernel/firmware model. */
 #define REPLAY_BASELINE 1
 #define AgxwReplayMain UnusedPagingReplayMain

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Source-bound primary reopen/import/map/destroy lifecycle; OS and backend effects are modeled."""
 from pathlib import Path
 import argparse,hashlib,importlib.util,json,os,re,shutil,subprocess,sys

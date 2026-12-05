@@ -30,7 +30,7 @@ Each line: the failure, then the check that must catch it.
   produced by a DXVK build on this host may feed build-macos.sh's patch gates; never a hand-written one.
 - R11 A build needs the network (git submodules, meson wraps, package caches). Builds run with downloads disabled; a missing input
   stops that part with the exact missing path.
-- R12 A build writes into another worktree (Mesa source, ~/.codex/worktrees) or the takeover worktree. Build directories live in the
+- R12 A build writes into another worktree (Mesa source, external worktrees) or the takeover worktree. Build directories live in the
   scratch folder; git status of every touched worktree is recorded before and after.
 - R13 Mesa from the wrong commit. Record the commit; calibrate the method against the preserved f98855c build 8ecacae4… before
   trusting a build of the fences tip.

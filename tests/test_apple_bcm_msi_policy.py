@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Static contract for the physical BCM4388 endpoint MSI policy."""
 
 from __future__ import annotations

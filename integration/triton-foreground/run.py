@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Source-bound foreground lifecycle E2E; OS and COM boundary are modeled."""
 import argparse,hashlib,importlib.util,json,os,pathlib,subprocess
 HERE=pathlib.Path(__file__).resolve().parent;ROOT=HERE.parents[1]

@@ -16,7 +16,7 @@ Run with the pinned Mesa checkout and a new output directory:
 
 ```sh
 python3 integration/j813-primary-runtime/run.py \
-  --mesa /Users/mcruz/.codex/worktrees/j813-primary-runtime-mesa/j813-g17-windows \
+  --mesa /path/to/worktree/j813-g17-windows \
   --out /absolute/new/e2e-directory
 ```
 

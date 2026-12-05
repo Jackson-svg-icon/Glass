@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Prepare/check exact SHA256 catalog membership; never signs or contacts Windows."""
 import argparse, hashlib, json, subprocess
 from pathlib import Path

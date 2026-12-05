@@ -1,6 +1,6 @@
 # G17 shared direct aperture replay
 
-Run `python3 integration/agx-wddm-g17-shared-aperture/run.py --workspace /Users/mcruz/Developer/aurora-silicon/asahi-workspace --output build/shared-aperture/replay-01`.
+Run `python3 integration/agx-wddm-g17-shared-aperture/run.py --workspace /path/to/aurora-silicon/asahi-workspace --output build/shared-aperture/replay-01`.
 
 Compiles the complete production miniport at ARM64 /O2 using installed WDK/SDK. Reuses the existing paging replay's identity-mapped kernel and firmware-session model verbatim. All allocation/open/query/close/destroy and page-table updates execute real production DDIs. Handle-data callbacks model Dxgkrnl ownership; source bytes and UAT tables are real host-model RAM. There is no Windows NT handle manager, physical GPU work, cache-coherence, firmware fence or eviction qualification in this replay. Physical producer/consumer acceptance is separate. `result.json` binds every driver/harness/header input and executable/journal artifact.
 
@@ -21,8 +21,8 @@ The output directory must not already exist. A controller must impose a bounded 
 Reproducible offline commands (fresh output paths):
 
 ```
-python3 integration/agx-wddm-g17-shared-aperture/run.py --workspace /Users/mcruz/Developer/aurora-silicon/asahi-workspace --output build/shared-aperture/replay-final
-python3 integration/agx-wddm-g17-shared-aperture/mutants.py --workspace /Users/mcruz/Developer/aurora-silicon/asahi-workspace --out build/shared-aperture/mutants-final
+python3 integration/agx-wddm-g17-shared-aperture/run.py --workspace /path/to/aurora-silicon/asahi-workspace --output build/shared-aperture/replay-final
+python3 integration/agx-wddm-g17-shared-aperture/mutants.py --workspace /path/to/aurora-silicon/asahi-workspace --out build/shared-aperture/mutants-final
 python3 integration/agx-wddm-g17-shared-aperture/client/run.py --out build/shared-aperture/client-model-final
 python3 integration/agx-wddm-g17-shared-aperture/client/run-oracle.py --model build/shared-aperture/client-model-final --out build/shared-aperture/client-oracle-final
 python3 integration/agx-wddm-g17-shared-aperture/native.py --out build/shared-aperture/native-final

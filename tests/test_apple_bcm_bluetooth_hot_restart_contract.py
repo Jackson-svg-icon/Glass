@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 import pathlib
 import re
 import unittest

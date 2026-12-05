@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Static keyword/signature cross-check over ABG's own call sites.
 
 This catches what neither parsing nor importing can.  A call site that passes a

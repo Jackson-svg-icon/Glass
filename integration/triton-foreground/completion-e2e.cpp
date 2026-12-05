@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 static void check(bool ok,const char *s){assert(ok);std::printf("PASS %s\n",s);checks++;}
 static void one_failure(Fault f,unsigned id){owner_id=id;fault=f;runtime_dead[id]=false;unsigned before=signals[id];HANDLE completion=nullptr;FakeDevice *d=nullptr,*c=nullptr;HRESULT hr=npt_d3d11_create_device_internal(nullptr,1,nullptr,0,nullptr,0,0,&d,nullptr,&c,&completion);assert(hr<0&&!d&&!c);npt_d3d11_wait_backend_completion(&completion);check(signals[id]==before+1&&!completion&&!physical[id]&&!logical[id],"failed creation completes once after physical/logical cleanup");runtime_dead[id]=true;}
 struct Created {FakeDevice *d=nullptr,*c=nullptr;HANDLE completion=nullptr;};

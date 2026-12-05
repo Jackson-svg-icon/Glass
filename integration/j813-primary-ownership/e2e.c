@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #include "actual.h"
 static unsigned checks;
 #define CHECK(x,n) do{if(!(x)){fprintf(stderr,"FAIL %s line%d\n",n,__LINE__);exit(1);}printf("PASS %s\n",n);checks++;}while(0)

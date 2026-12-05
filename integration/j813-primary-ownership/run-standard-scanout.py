@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Stage E, blocker 1: a CPU-written standard primary through Present, the
 snapshot copy, a v3 Map/flip in the DCP model, D590 retire and snapshot reuse.
 

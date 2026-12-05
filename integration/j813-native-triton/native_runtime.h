@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #ifndef J813_NATIVE_RUNTIME_H
 #define J813_NATIVE_RUNTIME_H
 #define AURORA_GPU_BRIDGE_API

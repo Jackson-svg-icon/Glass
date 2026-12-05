@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Prove, against the built image, that AppleSdHost.sys reads its aperture
 32 bits at a time.
 

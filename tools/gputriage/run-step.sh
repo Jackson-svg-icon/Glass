@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Run a build/deploy/boot step, GATE ON ITS EXIT STATUS, and never hide a failure.
 #
 # WHY THIS EXISTS: the recurring failure mode in this project is not a broken

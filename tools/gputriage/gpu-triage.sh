@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # One-shot "the screen is black again" triage for the AppleAgxWddm display path.
 #
 # Walks the display bring-up chain in causal order and names the FIRST broken

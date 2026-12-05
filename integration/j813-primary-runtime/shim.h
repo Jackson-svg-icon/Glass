@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Host OS/COM boundary model. Real DDI/import/pool bodies are injected by run.py. */
 #include <assert.h>
 #include <errno.h>

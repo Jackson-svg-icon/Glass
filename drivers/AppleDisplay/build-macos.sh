@@ -8,7 +8,7 @@ set -euo pipefail
 
 driver=${0:A:h}
 project_dir=${driver:h:h}
-asahi_root=${ASI_ASAHI_WORKSPACE:-${NTASI_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}}
+asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-${NTASI_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}}}
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}

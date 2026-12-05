@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Build the real ARM64 probe and repeatable offline lifecycle/oracle artifact."""
 import argparse,copy,hashlib,importlib.util,json,os,pathlib,re,shutil,subprocess,sys
 HERE=pathlib.Path(__file__).resolve().parent
@@ -6,8 +7,8 @@ ROOT=HERE.parents[2]
 BASE='efe923febb08a83824bbd178eaf49e825abef005'
 CORE=ROOT/'drivers/AppleAgxWddm/core';KM=ROOT/'drivers/AppleAgxWddm/km'
 KMT=ROOT/'gpu/g17-triangle-client/src'
-TOOLS=pathlib.Path('/Users/mcruz/Developer/aurora-silicon/toolchains/llvm-mingw/bin')
-SDK=pathlib.Path('/Users/mcruz/Developer/aurora-silicon/asahi-workspace/build/deps/windows-sdk-cpp-26100.6584/package/c/Include/10.0.26100.0/shared')
+TOOLS=pathlib.Path('/path/to/aurora-silicon/toolchains/llvm-mingw/bin')
+SDK=pathlib.Path('/path/to/aurora-silicon/asahi-workspace/build/deps/windows-sdk-cpp-26100.6584/package/c/Include/10.0.26100.0/shared')
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def load(name,p):
     s=importlib.util.spec_from_file_location(name,p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m

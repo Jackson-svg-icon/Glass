@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Actual producer/contract/lease/miniport bodies; modeled OS and firmware I/O."""
 import argparse, hashlib, json, os, re, subprocess, sys
 from pathlib import Path

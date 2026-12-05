@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """J813 unified VidPN target shape: VIDPN-SHAPE-FAILURES.md (option Y; the X' sibling commit carries its own copy).
 
 Extracts the ACTUAL bodies from drivers/AppleDisplay/AppleDisplay.c (the explicit signal fill, the J813 DMM block
@@ -24,14 +25,14 @@ R = pathlib.Path(__file__).resolve().parents[2]
 H = pathlib.Path(__file__).resolve().parent
 D = R / 'drivers/AppleDisplay'
 CORE = R / 'drivers/AppleAgxWddm/core'
-W = pathlib.Path('/Users/mcruz/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware')
+W = pathlib.Path('/path/to/worktree/aura-internal/build/windows-hardware')
 BOOT74 = W / 'display-j813-session-07/monitor-query-74-01/response.txt'
 # The EDID Windows received for the J813's panel on boot 74 (BasicDisplay's monitor MONITOR\APP1414, "Apple Panel"),
 # copied from BOOT74's edid_b64 so the run is repeatable; when the receipt is present the runner checks it still says so.
 EDID_B64 = ('AP///////wAGEBQUAAAAAAAhAQSVHhR4Au6Ro1RMmSYPUFQAAAABAQEBAQEBAQEBAQEBAQEBcWgAUKCAGGAYIDYALsQQAAAeAAAA/ABB'
             'cHBsZSBQYW5lbAogAAAAEAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAIY=')
-WDK = pathlib.Path('/Volumes/Untitled/aurora-silicon/asahi-workspace/build/deps/wdk-arm64-26100.6584/package/c')
-SDK = pathlib.Path('/Volumes/Untitled/aurora-silicon/asahi-workspace/build/deps/windows-sdk-cpp-26100.6584/package/c')
+WDK = pathlib.Path('/path/to/aurora-silicon/asahi-workspace/build/deps/wdk-arm64-26100.6584/package/c')
+SDK = pathlib.Path('/path/to/aurora-silicon/asahi-workspace/build/deps/windows-sdk-cpp-26100.6584/package/c')
 CLANG_CL = pathlib.Path('/opt/homebrew/opt/llvm/bin/clang-cl')
 
 FUNCS = ['AppleDisplayGcdUlong', 'AppleDisplayFillSignalInfo',

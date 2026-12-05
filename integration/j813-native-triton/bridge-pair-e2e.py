@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Narrow complete-capture cardinality cases; original native evidence is read-only."""
 import argparse,importlib.util,json,pathlib,shutil,sys
 H=pathlib.Path(__file__).resolve().parent
-OLD=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon/build/native-triton/final-01')
-ACTUAL=pathlib.Path('/Users/mcruz/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware/gpu-g17-render-01/run-170-boot134-native-triton-runtime-r2/oracle-input')
+OLD=pathlib.Path('/path/to/worktree/AuroraSilicon/build/native-triton/final-01')
+ACTUAL=pathlib.Path('/path/to/worktree/aura-internal/build/windows-hardware/gpu-g17-render-01/run-170-boot134-native-triton-runtime-r2/oracle-input')
 def main():
  ap=argparse.ArgumentParser();ap.add_argument('--out',required=True,type=pathlib.Path);a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=False)
  import materialize_bridge_pair as producer

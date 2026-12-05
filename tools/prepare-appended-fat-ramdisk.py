@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Validate a FAT image and emit the NTASI Mu appended-ramdisk header."""
 
 from __future__ import annotations

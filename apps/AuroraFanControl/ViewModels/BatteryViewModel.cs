@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 using System;
 using AuroraFanControl.Services;
 using CommunityToolkit.Mvvm.ComponentModel;

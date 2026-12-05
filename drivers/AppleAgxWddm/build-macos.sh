@@ -19,7 +19,7 @@ set -euo pipefail
 
 driver_dir=${0:A:h}
 project_dir=${driver_dir:h:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}}
+asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}}
 out=${OUT_DIR:-${BUILD_ROOT:-$project_dir/build}/apple-agx-wddm}
 
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}

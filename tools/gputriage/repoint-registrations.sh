@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Point every AppleAgxWddm registration at the package that is actually installed.
 #
 # WHY THIS EXISTS: pnputil installs a new package into a NEW DriverStore

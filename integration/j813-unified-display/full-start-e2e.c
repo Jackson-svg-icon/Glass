@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Stage E: the FULL unified start with no GPU producer (FULL-NO-PRODUCER-
  * FAILURES.md). Actual bodies: AgxwG17BackendStart (unified), the no-producer
  * gate AgxwJ813NoProducerRefuse, the admission core agxw_j813_admission.c and

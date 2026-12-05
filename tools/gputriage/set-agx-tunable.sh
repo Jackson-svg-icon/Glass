@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Read or write one AppleAgxWddm driver-key DWORD tunable.
 #
 # The knobs live on the PLUGPLAY_REGKEY_DRIVER key -- the Class\{GUID}\NNNN

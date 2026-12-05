@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Build (if needed), deploy and run the AppleAgxWddm diagnostics probe.
 #
 # THE TRAP THIS EXISTS TO PREVENT: the miniport only returns the big

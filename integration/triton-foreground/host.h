@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Host model of Windows synchronization and the backend COM boundary.
  * The guard and selected DDI bodies are included verbatim by run.py. */
 #define _XOPEN_SOURCE 700

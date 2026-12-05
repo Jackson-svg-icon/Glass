@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Actual KMD transaction/lifecycle/ASC stop bodies. OS/DDI and firmware effects
  * are modeled; lower queue and DCP protocols retain their existing E2E proofs. */
 #include <assert.h>

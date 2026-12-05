@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 <# Install the headless Aurora WinDbg control agent in a Windows debugger VM. #>
 [CmdletBinding()]
 param(

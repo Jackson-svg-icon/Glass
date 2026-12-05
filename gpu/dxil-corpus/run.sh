@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # gpu/dxil-corpus/run.sh -- compile all 8 corpus shaders through dxil2agx and
 # print a reproducible PASS/FAIL score with instruction counts.
 #

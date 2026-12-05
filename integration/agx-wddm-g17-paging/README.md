@@ -17,7 +17,7 @@ Offline E2E for the J813 G17 render adapter's paging path:
 See `drivers/AppleAgxWddm/FAILURE-MODES-singlepage.md`.
 
 ```
-AURORA_ASAHI_WORKSPACE=/Volumes/Untitled/aurora-silicon/asahi-workspace \
+AURORA_ASAHI_WORKSPACE=/path/to/aurora-silicon/asahi-workspace \
   python3 integration/agx-wddm-g17-paging/run.py --output build/g17-paging
 ```
 

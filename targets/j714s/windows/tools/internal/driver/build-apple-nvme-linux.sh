@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 set -euo pipefail
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 deps=${WINDOWS_DEPS_ROOT:-$project_dir/build/deps}

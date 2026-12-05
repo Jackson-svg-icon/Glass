@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Whole offline build/package/capture workflow; Windows/COM boundary is modeled."""
 import argparse, copy, hashlib, importlib.util, json, shutil, struct, subprocess, sys
 from pathlib import Path

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>

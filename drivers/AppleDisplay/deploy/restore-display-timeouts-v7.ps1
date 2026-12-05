@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 try {
  . ($PSScriptRoot+'\display-timeouts-v7.ps1')

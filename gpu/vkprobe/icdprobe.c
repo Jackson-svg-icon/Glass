@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * icdprobe -- minimal headless Vulkan ICD-entry-point probe.
  *

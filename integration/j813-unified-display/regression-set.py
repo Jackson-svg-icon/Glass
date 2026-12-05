@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The unified (AURA8171) driver's offline regression set: every workflow that gates a build of this branch.
 
 usage: regression-set.py <prefix> [name ...]
@@ -36,10 +37,10 @@ from pathlib import Path
 
 W = Path(__file__).resolve().parents[2]
 I = W / "integration"
-MU = "/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mu-unified"
-MESA = "/Users/mcruz/.codex/worktrees/j813-primary-write-ownership/j813-g17-windows"
-ASAHI = "/Volumes/Untitled/aurora-silicon/asahi-workspace"
-M1N1 = "/Volumes/Untitled/aurora-silicon/m1n1"  # the host gate's named input commit lives here (read only)
+MU = "/path/to/aurora-silicon/j813-worktrees/j813-mu-unified"
+MESA = "/path/to/worktree/j813-g17-windows"
+ASAHI = "/path/to/aurora-silicon/asahi-workspace"
+M1N1 = "/path/to/aurora-silicon/m1n1"  # the host gate's named input commit lives here (read only)
 
 
 def flows(o):

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Run every host-side test and workflow that covers the user-mode driver and its runtime, from this branch,
 with explicit inputs, and write one record (host-tests-result.json) with each command, exit code, verdict,
 counts and hashed logs/receipts. Writes only under --out. No Windows, GPU or network.

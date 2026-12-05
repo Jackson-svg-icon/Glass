@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Create a strict two-consumer derivative of the frozen native capture oracle."""
 import argparse,hashlib,json,pathlib
-OLD=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon/build/native-triton/final-01/package')
+OLD=pathlib.Path('/path/to/worktree/AuroraSilicon/build/native-triton/final-01/package')
 SHA='c835c745192170a3a14d7efda793df1477674f1b8fcb8b2e958fdcd8914df543'
 def pin(p):
  b=pathlib.Path(p).read_bytes();return {'sha256':hashlib.sha256(b).hexdigest(),'length':len(b)}

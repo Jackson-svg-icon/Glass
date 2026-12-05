@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Decode AppleDisplayJ813CrashlogV1 (the J813 DCP's RTKit crashlog, copied
 read-only by AppleDisplay: arm 'D13L' or capture-on-crash), or a raw crashlog
 region read from the hypervisor.

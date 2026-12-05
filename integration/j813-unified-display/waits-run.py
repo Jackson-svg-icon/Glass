@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Stage B group 3: the KMD stop/teardown drains measured in time.
 Extracts the actual wait wrappers and drain bodies from the KMD sources,
 compiles them with the WDK-free wait core against a modeled interrupt clock

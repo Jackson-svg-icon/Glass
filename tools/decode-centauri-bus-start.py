@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Decode AppleCentauriBus's AppleCentauriBusStartV1 record (12 LE ULONGs).
 
 Input is the hex string a guest probe prints for the REG_BINARY value.

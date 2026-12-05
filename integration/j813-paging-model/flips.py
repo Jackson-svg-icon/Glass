@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """The fifth program, flips (item 178-flips): the REAL flip DDIs of km/AppleAgxWddmDisplay.c compiled on the host.
 
 Called by run.py (build_and_run). The bodies are copied from the file's text by name, unchanged; the driver types

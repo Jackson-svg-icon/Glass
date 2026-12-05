@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Reject unsafe ARM64 frames and direct call chains in the linked KMD."""
 
 import argparse

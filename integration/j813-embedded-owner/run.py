@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Extract actual claim/remove workflow; OS cleanup modeled, never hardware."""
 import argparse, hashlib, json, pathlib, re, subprocess
 R=pathlib.Path(__file__).resolve().parents[2]

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 import hashlib,json,pathlib,subprocess,sys,importlib.util
 R=pathlib.Path(__file__).resolve().parents[2];H=pathlib.Path(__file__).resolve().parent;D=R/'drivers/AppleDisplay'
 def pin(p):

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 from pathlib import Path
 import hashlib,json,os,subprocess,sys,time,shutil,re
-M=Path('/Users/mcruz/.codex/worktrees/j813-primary-runtime-mesa/j813-g17-windows')
-A=Path('/Users/mcruz/.codex/worktrees/j813-unified-display/AuroraSilicon')
+M=Path('/path/to/worktree/j813-g17-windows')
+A=Path('/path/to/worktree/AuroraSilicon')
 R=Path(__file__).resolve().parents[2]
-T=Path('/Users/mcruz/Developer/aurora-silicon/toolchains')
-P=Path('/Volumes/Untitled/aurora-silicon/hk-build/libagx-pin-694afb7')
+T=Path('/path/to/aurora-silicon/toolchains')
+P=Path('/path/to/aurora-silicon/hk-build/libagx-pin-694afb7')
 B=M/'build/primary-runtime';O=B/'component-v1';O.mkdir(parents=True)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 def ent(p):return dict(sha256=sha(p),bytes=p.stat().st_size)

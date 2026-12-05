@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * d3dprobe -- headless Direct3D probe for DXVK / vkd3d-proton validation.
  *

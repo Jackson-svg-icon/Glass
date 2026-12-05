@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Explicit runtime/backend effects: no Windows, Vulkan dispatch or GPU is executed. */
 #define AIL_PAGESIZE 16384u
 #define simple_mtx_lock(x) ((void)(x))

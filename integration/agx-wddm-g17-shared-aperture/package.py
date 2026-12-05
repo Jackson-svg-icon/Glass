@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Freeze unsigned .24 + actual NT shared-memory client and offline evidence."""
 import argparse,hashlib,json,pathlib,shutil,subprocess
 P=pathlib.Path;H=P(__file__).resolve().parent;R=H.parents[1];sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()

@@ -34,7 +34,7 @@ Run the source-body workflow with:
 
 ```
 python3 -I -B integration/j813-primary-ownership/run.py \
-  --mesa /Users/mcruz/.codex/worktrees/j813-primary-write-ownership/j813-g17-windows \
+  --mesa /path/to/worktree/j813-g17-windows \
   --out build/primary-ownership/e2e-final-01
 ```
 

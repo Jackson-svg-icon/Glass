@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Verify saved boot117 evidence only. No live request or source mutation."""
 import argparse,base64,gzip,hashlib,json
 from pathlib import Path

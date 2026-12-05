@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Produce the signed AppleAgxWddm.cat by running MakeCat ON THE GUEST.
 #
 # MakeCat is a Windows tool. The packaging pipeline normally runs it inside a

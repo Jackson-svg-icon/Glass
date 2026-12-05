@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Execution tests for the hot-reload import guard.
 
 Every "does the guard actually catch it?" test here breaks a real copy of the

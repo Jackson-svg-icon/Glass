@@ -44,7 +44,7 @@ else
     root=$harness
 fi
 tree=$(CDPATH= cd -- "$root/../.." && pwd)
-linux=${LINUX_TREE:-/Volumes/Untitled/aurora-silicon/linux}
+linux=${LINUX_TREE:?set LINUX_TREE}
 if [ -n "${1:-}" ]; then
     mkdir -p "$1"
     listing=$(ls -A "$1") # an assignment, so a failing ls stops the run
@@ -235,7 +235,7 @@ grep -q 'PrivateDriverDataSize == ASI_J813_BURST_IO_SIZE' "$root/AppleDisplay.c"
     fail "escape gate missing"
 
 # 5. The driver as the tree builds it.
-ASI_ASAHI_WORKSPACE=${ASI_ASAHI_WORKSPACE:-/Volumes/Untitled/aurora-silicon/asahi-workspace} \
+ASI_ASAHI_WORKSPACE=${ASI_ASAHI_WORKSPACE:?set ASI_ASAHI_WORKSPACE} \
     OUT_DIR="$out/build" zsh "$root/build-macos.sh" >"$out/build.log" 2>&1 ||
     { tail -20 "$out/build.log" >&2; fail "driver build"; }
 sys=$out/build/AppleDisplay.sys

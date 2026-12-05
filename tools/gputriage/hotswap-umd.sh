@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Swap the USER-MODE graphics stack without a reboot, and without touching the
 # devnode: stage the DLLs to a scratch dir, repoint the user-mode registrations
 # at it, then restart the compositor so it reloads them.

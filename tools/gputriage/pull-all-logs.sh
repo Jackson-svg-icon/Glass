@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Pull EVERY guest-side log to the host and summarise the failures in one place.
 #
 # WHY THIS EXISTS: the failures that actually broke the desktop were never in the

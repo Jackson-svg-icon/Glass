@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Actual selected DDI bodies + guard execute above this boundary.
  * Backend COM/Vulkan and outer construction/destruction are modeled explicitly. */
 static unsigned checks;

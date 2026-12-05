@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Does a SCANOUT-SHAPED surface actually receive GPU writes?
  *

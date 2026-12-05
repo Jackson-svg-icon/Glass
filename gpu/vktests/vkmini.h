@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * vkmini.h -- the subset of the Vulkan ABI these probes need, declared locally.
  *

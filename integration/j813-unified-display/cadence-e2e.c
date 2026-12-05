@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Stage E section D (cadence): FP20, FP21, FP22 of FULL-NO-PRODUCER-FAILURES.md.
  * Actual bodies (cadence-kmd.inc, extracted by cadence-run.py from km/AppleAgxWddmDisplay.c and
  * km/AppleAgxWddm.h): AgxwStartDisplayFlip, AgxwGetScanLine, the vsync timer callback and worker,

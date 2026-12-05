@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Does D3D11 RESOURCE SHARING work on this adapter?
  *

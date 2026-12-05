@@ -57,7 +57,7 @@ JOB_RUN = ROOT / "integration/agx-wddm-g17-job/run.py"
 TREE = ROOT  # the driver sources; --tree points it at an export (use_tree)
 
 LINUX_REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
-DEFAULT_LINUX = "/Volumes/Untitled/aurora-silicon/linux"
+DEFAULT_LINUX = "/path/to/aurora-silicon/linux"
 ASAHI = "drivers/gpu/drm/asahi"
 LINUX_SHA = {
     "pgtable.rs": "ca3557b9a1c8c421b131fb7cb8a252ad510f8d1648208164ec6e9ea730e4c7ab",

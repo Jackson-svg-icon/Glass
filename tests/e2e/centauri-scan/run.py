@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Real ARM64 WDK scan TLV -> production ACI/events -> WDK indications replay."""
 
 import argparse, hashlib, json, os, pathlib, shutil, struct, subprocess

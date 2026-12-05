@@ -4,7 +4,7 @@ set -euo pipefail
 
 script_dir=${0:A:h}
 project_dir=${script_dir:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
+asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 wdk_cert_dir=${WDK_CERT_DIR:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates}
 input=${INPUT_DLL:-$project_dir/build/qemu-aic2/package/HalExtAppleInterruptController.dll}
 output=${OUTPUT_DLL:-$project_dir/build/aic-hal-live-winpe-canary/HalExtAppleInterruptController-test-signed.dll}

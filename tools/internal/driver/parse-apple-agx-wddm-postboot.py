@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Fail-closed parser for the read-only AppleAgxWddm post-boot harness."""
 
 from __future__ import annotations

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Execute the read-verification gate against synthetic disks.
 
 Each case asserts BOTH the exit code AND the specific check that must have

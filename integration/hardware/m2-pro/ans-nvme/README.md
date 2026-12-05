@@ -8,7 +8,7 @@ The base WIM must contain WinPE PowerShell, WMI, and Storage cmdlets because
 the BCD repair uses `SetQualifiedPartitionDeviceElement` and verifies the
 measured GPT disk and partition GUIDs before writing anything. The currently
 archived common WIM at
-`/Users/dj/Developer/apple_silicon_nt_drivers/build/winpe/common/...` does not
+`/path/to/AuroraSilicon/build/winpe/common/...` does not
 contain PowerShell and is intentionally rejected.
 
 Build a host-only image from a suitable trusted base and sealed internal-boot

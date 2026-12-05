@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Run the disposable real-runtime AllocateCb donor/adopter probe in the
 # interactive Windows session and correlate its UMD verdict with KMD counters.
 # No rendering, submission, presentation, or scanout is performed.

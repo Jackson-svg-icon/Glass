@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """New client-only v2 package; retain exact frozen v1 KMD build provenance."""
 from pathlib import Path as P
 import argparse,hashlib,json,shutil,subprocess

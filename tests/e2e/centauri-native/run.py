@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Native-connect replay: real ARM64 WDK TLV library + production WiFiCx owner,
 adapter/datapath and radio code under QEMU, driven by fake WiFiCx requests and
 NetAdapterCx rings on one side and a scripted N1 firmware model on the other."""

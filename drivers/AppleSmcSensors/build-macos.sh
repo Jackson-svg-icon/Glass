@@ -6,7 +6,7 @@ set -euo pipefail
 
 driver=${0:A:h}
 project_dir=${driver:h:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-/Volumes/Untitled/aurora-silicon/common/asahi-workspace}
+asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 certs=${CERTS_ROOT:-$wdk/tools/certificates}

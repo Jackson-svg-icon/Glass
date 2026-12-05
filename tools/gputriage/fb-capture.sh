@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Capture the live DCP scanout buffer through m1n1's hypervisor and say what is
 # actually in it. Read-only: it touches neither guest nor DCP state.
 #

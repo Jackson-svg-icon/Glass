@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Actual CreateDevice admission prefix; WinAPI and continuation are modeled."""
 import argparse, hashlib, json, subprocess
 from pathlib import Path

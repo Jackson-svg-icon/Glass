@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The unified preflight's RAM-overlap rule (actual AgxwJ813RamOverlap) on a
 guest physical memory map, for the six G17 regions. Without --map: two
 constructed maps (one with holes at the six regions: admit; one whose RAM
