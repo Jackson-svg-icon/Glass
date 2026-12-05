@@ -616,8 +616,8 @@ static void test_interrupt_handoff_exactly_once(void)
           "ISR invalidates completion TCB exactly once");
     check(!fixture->controller.io.deferred.valid,
           "poller drains per-queue deferred completion slot");
-    check(fixture->synchronizations == synchronizations + 1u,
-          "poller takes deferred state through synchronization hook");
+    check(fixture->synchronizations == synchronizations + 2u,
+          "SQ doorbell and deferred completion handoff use synchronization hook");
 }
 
 static void test_failure_paths(void)

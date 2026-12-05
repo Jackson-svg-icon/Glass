@@ -718,6 +718,122 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
     return (SIZE_T)target;
 }
 
+/* Pure UMA dedicated VRAM reporting size for Segment 2 (reporting-only,
+ * PopulatedFromSystemMemory=0, CpuVisible=0, zero physical RAM reserved).
+ * Windows Settings -> System -> About (AboutSettingsHandlers.dll) skips any
+ * DXGI adapter with DedicatedVideoMemory == 0 and displays "No dedicated VRAM
+ * / No GPU installed", and legacy games/tools expect non-zero VRAM. Default
+ * 512 MiB; override via driver-key DWORD AgxwUmaDedicatedVramMb (0 disables). */
+static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
+    const UINT64 kMinBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMaxBytes = UINT64_C(4096) * 1024u * 1024u;
+    ULONG overrideMb = 0u;
+
+    if (PhysicalDeviceObject != NULL &&
+        AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwUmaDedicatedVramMb",
+                               &overrideMb)) {
+        UINT64 req;
+        if (overrideMb == 0u)
+            return 0u;
+        req = (UINT64)overrideMb * 1024u * 1024u;
+        req &= ~((UINT64)AGXW_WDDM_LARGE_PAGE_SIZE - 1u);
+        if (req < kMinBytes)
+            req = kMinBytes;
+        if (req > kMaxBytes)
+            req = kMaxBytes;
+        return (SIZE_T)req;
+    }
+    return (SIZE_T)kDefaultBytes;
+}
+
+static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
+                                        _In_ PCWSTR Name,
+                                        _In_ PCWSTR Value)
+{
+    UNICODE_STRING valueName;
+    SIZE_T chars = 0u;
+    ULONG byteLen;
+
+    if (Name == NULL || Value == NULL)
+        return;
+    while (Value[chars] != L'\0' && chars < 255u)
+        chars++;
+    byteLen = (ULONG)((chars + 1u) * sizeof(WCHAR));
+    RtlInitUnicodeString(&valueName, Name);
+    (VOID)ZwSetValueKey(Key, &valueName, 0, REG_BINARY, (PVOID)Value, byteLen);
+}
+
+/* Populate standard WDDM HardwareInformation.* values in the adapter driver
+ * key (Control\Video\{GUID}\0000) so KMTQAITYPE_ADAPTERREGISTRYINFO, dxdiag,
+ * Win32_VideoController, and system-info utilities receive real GPU identity
+ * and VRAM metadata. */
+static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
+{
+    HANDLE key = NULL;
+    PCWSTR adapterString = L"Apple Silicon AGX GPU";
+    PCWSTR chipType = L"Apple Silicon AGX";
+    ULONGLONG reportedBytes = 0u;
+    ULONG memorySize32 = 0u;
+    UNICODE_STRING valueName;
+    uint32_t profileId;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+
+    profileId = (Adapter->HardwareProfile != NULL)
+        ? Adapter->HardwareProfile->id
+        : AGXW_PROFILE_G14;
+    if (profileId == AGXW_PROFILE_J813) {
+        adapterString = L"Apple M5 GPU";
+        chipType = L"Apple M5 (G17G)";
+    } else if (profileId == AGXW_PROFILE_J516C) {
+        adapterString = L"Apple M3 Max GPU";
+        chipType = L"Apple M3 Max (G15C)";
+    }
+
+    if (AgxwG17LocalPoolReady(Adapter)) {
+        reportedBytes = Adapter->BackingPoolPartition.vidmm_local_size;
+    } else if (!AgxwUsesG17Backend(Adapter) &&
+               Adapter->BackingPoolPartition.vidmm_local_size != 0u) {
+        reportedBytes = Adapter->BackingPoolPartition.vidmm_local_size;
+    } else if (Adapter->UmaDedicatedVramSize != 0u) {
+        reportedBytes = (ULONGLONG)Adapter->UmaDedicatedVramSize;
+    } else {
+        reportedBytes = (ULONGLONG)Adapter->ApertureSegmentSize;
+    }
+    memorySize32 = (reportedBytes > 0x7FFFF000ULL)
+        ? 0x7FFFF000u
+        : (ULONG)reportedBytes;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                            PLUGPLAY_REGKEY_DRIVER,
+                                            KEY_SET_VALUE, &key)) ||
+        key == NULL)
+        return;
+
+    AgxwWriteHardwareInfoString(key, L"HardwareInformation.AdapterString",
+                                adapterString);
+    AgxwWriteHardwareInfoString(key, L"HardwareInformation.ChipType",
+                                chipType);
+    AgxwWriteHardwareInfoString(key, L"HardwareInformation.DacType",
+                                L"Integrated RAMDAC");
+    AgxwWriteHardwareInfoString(key, L"HardwareInformation.BiosString",
+                                L"Aurora Mu UEFI");
+
+    RtlInitUnicodeString(&valueName, L"HardwareInformation.MemorySize");
+    (VOID)ZwSetValueKey(key, &valueName, 0, REG_BINARY,
+                        &memorySize32, (ULONG)sizeof(memorySize32));
+
+    RtlInitUnicodeString(&valueName, L"HardwareInformation.qwMemorySize");
+    (VOID)ZwSetValueKey(key, &valueName, 0, REG_QWORD,
+                        &reportedBytes, (ULONG)sizeof(reportedBytes));
+
+    (VOID)ZwClose(key);
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
                               PVOID *MiniportDeviceContext)
@@ -754,6 +870,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
      * (clamped [1 GiB, 12 GiB]) from the first capability query. */
     adapter->ApertureSegmentSize =
         AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
+    adapter->UmaDedicatedVramSize =
+        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject);
     /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
      * capture materially perturbs DWM timing and is not correctness state. */
     adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
@@ -1679,6 +1797,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * the lift the first JOB_OPEN can happen, so the prewarm runs. */
     if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
+    AgxwPublishHardwareInformation(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;
     return STATUS_SUCCESS;
@@ -2248,6 +2367,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         }
         *NumberOfVideoPresentSources = displaySources;
         *NumberOfChildren = displayChildren;
+        AgxwPublishHardwareInformation(adapter);
         adapter->Probe.start_completed = 1;
         agxw_full_start_result_capture(
             &fullStartResult, (int32_t)AGXW_HW_OK,

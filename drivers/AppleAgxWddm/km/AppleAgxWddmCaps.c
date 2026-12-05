@@ -486,8 +486,12 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     {
         BOOLEAN g17 = AgxwUsesG17Backend(Adapter);
         BOOLEAN g17Local = AgxwG17LocalPoolReady(Adapter);
+        BOOLEAN g17UmaReportedLocal =
+            (g17 && !g17Local && Adapter->UmaDedicatedVramSize != 0u);
 
-        segmentCount = (g17 && !g17Local) ? 1u : AGXW_SEGMENT_COUNT;
+        segmentCount = (g17 && !g17Local && !g17UmaReportedLocal)
+            ? 1u
+            : AGXW_SEGMENT_COUNT;
         if (out->NbSegment == 0u) {
             out->NbSegment = segmentCount;
             return STATUS_SUCCESS;
@@ -535,17 +539,44 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
         seg->Flags.Use64KBPages = 1;
         seg->Size = Adapter->ApertureSegmentSize;
         seg->CommitLimit = Adapter->ApertureSegmentSize;
-        if (segmentCount == 1u) {
-            /* 0.49.1.0: Pure 1-segment UMA (zero static VRAM carveout).
-             * WDDM 2.x VidMm requires at least one LocalBudgetGroup segment;
-             * classifying the sole unified aperture as LocalBudgetGroup gives
-             * DXGI/games the full dynamic ~7.5 GiB UMA budget and avoids
-             * dxgmms2 divide-by-zero (0x7E/0xC0000094) when querying LOCAL. */
+        if (segmentCount == 1u || g17UmaReportedLocal) {
+            /* Pure Dynamic UMA (zero static firmware VRAM carveout).
+             * Classify the unified aperture as LocalBudgetGroup so DXGI/games
+             * retain the full dynamic ~50%-RAM UMA budget. When
+             * UmaDedicatedVramSize != 0, also publish a reporting-only local
+             * memory Segment 2 (Aperture=0, CpuVisible=0,
+             * PopulatedFromSystemMemory=0, LocalBudgetGroup=1): dxgmms2 skips
+             * physical RAM allocation, keeps the dynamic UMA local budget group
+             * (HasNonLocalBudgetGroup remains 0), and reports non-zero
+             * DedicatedVideoMemory so Windows Settings -> System -> About,
+             * dxdiag, and DXGI apps recognize the GPU. All allocations remain
+             * restricted to Segment 1 while !AgxwG17LocalPoolReady(Adapter). */
             seg->Flags.LocalBudgetGroup = 1;
             seg->Flags.NonLocalBudgetGroup = 0;
             /* No scanout on the render-only adapter (Basic Display keeps it);
-             * unified J813 still owns scanout even in 1-segment Pure UMA. */
+             * unified J813/J516c still owns scanout in Pure UMA. */
             seg->Flags.DirectFlip = AgxwIsJ813UnifiedOwner(Adapter) ? 1 : 0;
+            if (g17UmaReportedLocal) {
+                local = (DXGK_SEGMENTDESCRIPTOR4 *)(
+                    suppliedDescriptors +
+                    ((AGXW_SEGMENT_LOCAL - 1u) * suppliedStride));
+                RtlZeroMemory(local, sizeof(*local));
+                local->Flags.Aperture = 0;
+                local->Flags.CpuVisible = 0;
+                local->Flags.PopulatedFromSystemMemory = 0;
+                local->Flags.Use64KBPages = 1;
+                local->Flags.DirectFlip = 0;
+                local->Flags.LocalBudgetGroup = 1;
+                local->Flags.NonLocalBudgetGroup = 0;
+                local->BaseAddress.QuadPart = 0;
+                local->CpuTranslatedAddress.QuadPart = 0;
+                local->Size = Adapter->UmaDedicatedVramSize;
+                local->CommitLimit = 0u;
+                AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
+                                     AGXW_G17_REASON_OK, STATUS_SUCCESS, 2u,
+                                     segmentCount | ((ULONGLONG)local->Size << 8));
+                return STATUS_SUCCESS;
+            }
             AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
                                  AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
                                  segmentCount | ((ULONGLONG)seg->Size << 8));

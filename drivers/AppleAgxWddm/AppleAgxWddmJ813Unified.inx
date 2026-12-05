@@ -69,6 +69,10 @@ HKR,,VulkanDriverName,%REG_SZ%,"%13%\j813-icd.json"
 ; Disabled in production installs to avoid synchronous NTFS logging from dwm.exe:
 ; HKR,,AgxwFirstDrawLog,%REG_SZ%,"C:\ProgramData\AuroraFirstDraw\triton-umd.log"
 HKR,,AgxwJ813SnapshotSlotCache,%REG_DWORD%,1
+HKR,,HardwareInformation.AdapterString,%REG_SZ%,"Apple M5 GPU"
+HKR,,HardwareInformation.ChipType,%REG_SZ%,"Apple M5 (G17G)"
+HKR,,HardwareInformation.DacType,%REG_SZ%,"Integrated RAMDAC"
+HKR,,HardwareInformation.BiosString,%REG_SZ%,"Aurora Mu UEFI"
 
 [AppleAgxWddmJ813Unified_Device.NT.Services]
 AddService = AppleAgxUnifiedJ813, 0x00000002, AppleAgxWddmJ813Unified_Service_Inst

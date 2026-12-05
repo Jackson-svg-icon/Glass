@@ -2,19 +2,29 @@
 ;
 ; AppleAne.inx - Apple M5 (T8142 / J813) H17 Neural Engine MCDM NPU Driver
 ;
-; Registers under Class=ComputeAccelerator ({f01a9d53-3ff6-48d2-9f97-c8a7004be10c})
-; with DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU ({D46140C4-ADD7-451B-9E56-06FE8C3B58ED})
-; so Windows 11 DXCore and Task Manager recognize and display the Apple Neural
-; Engine natively as an NPU.
+; Uses custom Class=ComputeAcceleratorA ({a7c4e812-3ff6-48d2-9f97-c8a7004be10c})
+; with DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU ({D46140C4-ADD7-451B-9E56-06FE8C3B58ED}):
+; - Windows dxgkrnl.sys recognizes MCDM ComputeOnly devices by an 18-character
+;   class-name prefix match ("ComputeAccelerator") inside a 40-byte buffer
+;   (19 WCHARs + NUL = 40 bytes), so DXCore and Task Manager display NPU 0 natively.
+; - Using a distinct ClassGuid avoids HWiNFO ARM64 v8.60's null-pointer crash
+;   when probing non-QCOM devices under GUID_DEVCLASS_COMPUTEACCELERATOR.
 
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = ComputeAccelerator
-ClassGuid   = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Class       = ComputeAcceleratorA
+ClassGuid   = {a7c4e812-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
-DriverVer   = 12/04/2026,0.2.2.0
+DriverVer   = 12/05/2026,0.2.4.0
 CatalogFile = AppleAne.cat
 PnpLockdown = 1
+
+[ClassInstall32]
+AddReg = AppleAne_Class_AddReg
+
+[AppleAne_Class_AddReg]
+HKR,,,,%ClassName%
+HKR,,Icon,,-5
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -59,6 +69,7 @@ ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\AppleAne.sys
 
 [Strings]
+ClassName           = "Neural processors"
 ProviderName        = "Aurora Silicon"
 ManufacturerName    = "Aurora Silicon"
 DiskName            = "Aurora Silicon Apple Neural Engine Driver Disk"

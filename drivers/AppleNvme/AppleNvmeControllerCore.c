@@ -507,15 +507,18 @@ int ntasi_ans_controller_execute(
     dma_write_barrier(controller);
 
     service(controller);
-    if (controller->hw->submission_mode ==
-        NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
-        write32(controller, ntasi_ans_sq_db_off(queue->admin), tag);
-    } else {
-        queue->submission_tail++;
-        if (queue->submission_tail == queue->depth)
-            queue->submission_tail = 0;
-        write32(controller, ntasi_ans_conventional_sq_db_off(queue->admin),
-                queue->submission_tail);
+    {
+        struct io_sq_doorbell_context db_ctx;
+
+        db_ctx.controller = controller;
+        db_ctx.queue = queue;
+        db_ctx.tag = tag;
+        if (controller->ops.synchronize != NULL) {
+            (void)controller->ops.synchronize(
+                controller->opaque, sq_doorbell_write_synchronized, &db_ctx);
+        } else {
+            (void)sq_doorbell_write_synchronized(&db_ctx);
+        }
     }
     service(controller);
 
