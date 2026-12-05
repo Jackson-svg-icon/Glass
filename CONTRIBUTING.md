@@ -1,6 +1,6 @@
-# Contributing to AuroraSilicon
+# Contributing to Borealis
 
-Search [existing issues](https://github.com/aurora-silicon/AuroraSilicon/issues)
+Search [existing issues](https://github.com/aurora-silicon/Borealis/issues)
 before opening a new bug report or pull request.
 
 ## Code, provenance, and licensing standards
@@ -38,7 +38,7 @@ Include:
 - Mac model, board (`j813`, `j516c`, `j804`, `j414s`, `j714s`), and SoC
   (`T8142`, `T6031`, `T8152`, etc.);
 - Windows 11 ARM64 build number;
-- exact commit SHAs for `AuroraSilicon`, `aura`, `mu`, and `mesa`;
+- exact commit SHAs for `Borealis`, `aura`, `mu`, and `mesa`;
 - relevant trimmed serial / hypervisor / driver telemetry output; and
 - what was tested (`pass`, `fail`, or `not tested`).
 
