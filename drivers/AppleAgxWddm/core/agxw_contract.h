@@ -3374,6 +3374,7 @@ struct agxw_alloc_private {
  * 20-bit width, 20-bit height, and a 16-bit D3DDDIFORMAT wire value.
  */
 #define AGXW_STANDARD_DESC_TAG UINT64_C(0xa7)
+#define AGXW_STANDARD_DESC_BUFFER_TAG UINT64_C(0xa8)
 #define AGXW_STANDARD_DESC_DIM_MASK UINT32_C(0x000fffff)
 #define AGXW_STANDARD_DESC_FORMAT_MASK UINT32_C(0x0000ffff)
 
@@ -3658,9 +3659,11 @@ int agxw_handle_is_plausible(uint32_t handle);
 #define AGXW_UMD_INDEX_DX11 2u
 #define AGXW_UMD_INDEX_DX12 3u
 
-/* Bitmask of KMTUMDVERSION indices the miniport registers the D3D UMD at. */
+/* Bitmask of KMTUMDVERSION indices the miniport registers D3D UMDs at
+ * (DX10=1, DX11=2 -> AuroraD3D11, DX12=3 -> AuroraD3D12). */
 #define AGXW_UMD_REGISTERED_INDEX_MASK                                        \
-    ((1u << AGXW_UMD_INDEX_DX10) | (1u << AGXW_UMD_INDEX_DX11))
+    ((1u << AGXW_UMD_INDEX_DX10) | (1u << AGXW_UMD_INDEX_DX11) |              \
+     (1u << AGXW_UMD_INDEX_DX12))
 
 /* Memory segments (CONTRACT.md SS5.3). Segment 1 remains the system-memory
  * aperture. Segment 2 is a disjoint firmware-reserved AGBP range whose VidMm
