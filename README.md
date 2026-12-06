@@ -1,45 +1,98 @@
 # Borealis
 
-Open-source Windows 11 ARM64 kernel drivers, HAL extension (`AicHal`), user-mode
-graphics/media components, and bring-up tooling for Apple Silicon Macs — part of
-the [Aurora Silicon](https://github.com/aurora-silicon) project.
+**Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), user-mode graphics/media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Borealis/tree/unified-windows)
+[![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-compatibility)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing--where-help-is-needed)
+
+[Branch Map](#multi-repo-stack--branch-map) · [Highlights & Benchmarks](#highlights--benchmarks) · [Architecture](#architecture) · [Hardware Compatibility](#hardware-compatibility) · [External Firmware](#external-firmware-and-calibration) · [Quick Start](#quick-start-build-and-test) · [Repository Layout](#repository-layout) · [Contributing](#contributing--where-help-is-needed)
 
 > [!WARNING]
 > Borealis is experimental research software. It requires Windows Test Signing
 > (`bcdedit /set testsigning on`) and can crash Windows, corrupt data, or leave
-> a test machine needing recovery. Use disposable installations, verified
+> a test machine needing recovery. Always use disposable installations, verified
 > backups, and a known-good recovery path.
 
 ---
 
-## Architecture Overview
+## Multi-Repo Stack & Branch Map
 
-Apple Silicon Macs do not expose standard PC/SBSA ACPI, PCIe, or GPU interfaces.
-Borealis provides the Windows 11 ARM64 driver layer on top of four companion
-Aurora Silicon repositories:
+> [!IMPORTANT]
+> **For contributors & coding agents:** All active Windows-on-Apple-Silicon work
+> across the Aurora Silicon organization lives on the **`unified-windows`**
+> branch. Legacy per-board branches (`j813-windows`, `j516c-windows`,
+> `j804-windows`) have been merged into `unified-windows` and retired.
+>
+> Do **not** inspect `aura`'s `main` or `mesa`'s `aurora-wip` when working on
+> Windows — those branches track the Linux stack.
 
-```text
-Apple iBoot (macOS 1TR / custom boot object)
-  └── aura (EL2 hypervisor, hardware handoff, development proxy)
-        └── mu (Project Mu UEFI firmware, ACPI / CSRT / MADT / SMBIOS)
-              └── Windows 11 ARM64
-                    ├── Borealis Kernel Drivers & HAL (this repo, MIT)
-                    │     ├── AicHal (AIC2/AIC3 HAL extension)
-                    │     ├── AppleAgxWddm (unified WDDM render + DCP display)
-                    │     ├── AppleNvme, AppleMtpHid, AppleCpuFreqPep, AppleTso
-                    │     ├── Wireless (AppleCentauri* / AppleBcm*), Camera (AppleIsp)
-                    │     └── SMC, AOP Sensors, ANE, AVD/AVE, USB-C/USB4, SDHost
-                    ├── Borealis User-Mode (umd/, apps/, gpu/)
-                    │     └── AuroraD3D11Triton, AuroraVideoEncMft, AuroraControl/FanControl
-                    └── mesa (vulkan_asahi.dll, native ARM64X AuroraD3D12.dll, AuroraD3D11, OpenGL)
+| Repository | Windows Branch | Role in the Stack |
+| :--- | :--- | :--- |
+| [`aurora-silicon/Borealis`](https://github.com/aurora-silicon/Borealis/tree/unified-windows) *(this repo)* | **`unified-windows`** *(default)* | Windows 11 ARM64 kernel drivers, `AicHal`, Borealis UMDs, companion apps, and host test suites |
+| [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader, Windows hypervisor (NV2 / vGIC / handoff), and USB development proxy |
+| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware and per-Mac ACPI / CSRT / MADT / SMBIOS publication |
+| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL UMDs |
+| [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows & Linux |
+
+Clone the complete Windows stack on the exact matching branches:
+
+```sh
+git clone -b unified-windows https://github.com/aurora-silicon/Borealis.git
+git clone -b unified-windows https://github.com/aurora-silicon/aura.git
+git clone -b unified-windows https://github.com/aurora-silicon/mu.git
+git clone -b unified-windows https://github.com/aurora-silicon/mesa.git
+git clone -b main            https://github.com/aurora-silicon/aurora-installer.git
 ```
 
-| Companion Repository | Role |
-| :--- | :--- |
-| [`aura`](https://github.com/aurora-silicon/aura) | EL2 bootloader, hypervisor, and development proxy (replaces deprecated `m1n1`) |
-| [`mu`](https://github.com/aurora-silicon/mu) | Project Mu UEFI firmware and per-Mac ACPI / CSRT / MADT publication |
-| [`mesa`](https://github.com/aurora-silicon/mesa) | Borealis Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL UMDs |
-| [`aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows & Linux |
+---
+
+## Highlights & Benchmarks
+
+- **Native 3D Graphics & Display:** Full WDDM kernel driver (`AppleAgxWddm`) paired with Mesa's native ARM64X Direct3D 12 (`AuroraD3D12.dll` for both native ARM64 and x64/ARM64EC Prism apps), Direct3D 11 (`AuroraD3D11`), and Vulkan 1.4 (`vulkan_asahi.dll`) — including hardware-accelerated DWM, AppContainer UWP/WinUI3 apps (Start Menu, Store, Settings), hardware cursor, and **120 Hz ProMotion HDR** on M3 Max.
+- **Daily-Driver Platform Stack:** Async internal NVMe (`AppleNvme`), Wi-Fi & Bluetooth (`AppleCentauri*` N1 and `AppleBcm*` Jura), FaceTime HD Camera (`AppleIsp` + Media Foundation), Neural Engine (`AppleAne` MCDM/DXCore), Battery, Keyboard Backlight, Multi-touch Trackpad (`AppleMtpHid`), SMC/AOP WinRT Sensors & Fan Control, Dynamic CPU DVFS + Thermal Ladder (`AppleCpuFreqPep`), and Hardware TSO (`AppleTso`).
+- **MIT-Licensed & Testable Without a Mac or WDK:** All Borealis drivers are MIT-licensed. **43 portable C11 host test suites** build and run with `-Wall -Wextra -Wpedantic -Werror` and ASan/UBSan directly on Linux or macOS (`tools/driver test all`).
+
+### Verified Windows 11 ARM64 Benchmarks (Geekbench 7)
+
+| Mac Model | Board / SoC | Geekbench 7 CPU (SC / MC) | Geekbench 7 GPU (Vulkan) |
+| :--- | :--- | :--- | :--- |
+| **MacBook Pro 16" (M3 Max, 16C / G15C)** | `j516c` / `T6031` | **2,348 SC / 22,349 MC** (`90.5%` of macOS, `9.52×` scaling) — [result](https://browser.geekbench.com/v7/cpu/1038053) | **72,860** — [result](https://browser.geekbench.com/v7/gpu/475434) |
+| **MacBook Air 13" (M5, 10C / G17G)** | `j813` / `T8142` | **2,958 SC / 11,907 MC** — [result](https://browser.geekbench.com/v7/cpu/1038891) | **33,231** — [result](https://browser.geekbench.com/v7/gpu/475641) |
+
+---
+
+## Architecture
+
+Apple Silicon Macs do not expose standard PC/SBSA ACPI, PCIe, or GPU interfaces.
+Borealis sits at the Windows 11 ARM64 OS boundary on top of `aura`, `mu`, and `mesa`:
+
+```mermaid
+flowchart TB
+    iboot["Apple iBoot (1TR custom boot object)"]
+    aura["aura (unified-windows) — EL2 Hypervisor, NV2 / vGIC, Hardware Handoff, USB Proxy"]
+    mu["mu (unified-windows) — Project Mu UEFI, Per-Mac ACPI / CSRT / MADT / SMBIOS"]
+    win["Windows 11 ARM64 Kernel & User Mode"]
+
+    subgraph borealis["Borealis (unified-windows, MIT)"]
+        hal["AicHal · AppleCpuFreqPep · AppleTso"]
+        gfx["AppleAgxWddm (Unified WDDM Render + DCP Display)"]
+        io["AppleNvme · AppleMtpHid · AppleIsp · AppleAne · AppleAvd / AppleAve"]
+        net["Wireless (AppleCentauri* / AppleBcm*) · SMC / AOP Sensors · USB-C / USB4 · SDHost"]
+        um["umd/ (AuroraD3D11Triton) · apps/ (AuroraControl, AuroraFanControl)"]
+    end
+
+    mesa["mesa (unified-windows) — AuroraD3D12.dll (ARM64X), AuroraD3D11, vulkan_asahi.dll, OpenGL"]
+
+    iboot --> aura --> mu --> win
+    win --- hal
+    win --- gfx
+    win --- io
+    win --- net
+    win --- um
+    gfx <--> mesa
+```
 
 ---
 
@@ -51,15 +104,15 @@ Apple iBoot (macOS 1TR / custom boot object)
 `❌` Not yet supported ·
 `—` Not applicable
 
-### Supported Macs at a glance
+### Supported Macs at a Glance
 
 | Mac Model | Board | SoC / GPU | Boot Stack | Current State |
 | :--- | :--- | :--- | :--- | :--- |
-| **MacBook Air 13" (M5)** | `j813` | `T8142` / G17G | [`aura`](https://github.com/aurora-silicon/aura) EL2 + [`mu`](https://github.com/aurora-silicon/mu) | **Primary target** — native D3D12/D3D11/Vulkan GPU desktop, NVMe, N1 Wi-Fi/BT, Camera, NPU, Sensors |
-| **MacBook Pro 16" (M3 Max)** | `j516c` | `T6031` / G15C | [`aura`](https://github.com/aurora-silicon/aura) EL2 + [`mu`](https://github.com/aurora-silicon/mu) | **Primary target** — 120 Hz ProMotion HDR native D3D12/D3D11/Vulkan GPU desktop, NVMe, Jura Wi-Fi/BT, Sensors/Fans, parity stack |
-| **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18 | [`aura`](https://github.com/aurora-silicon/aura) EL2 carrier + [`mu`](https://github.com/aurora-silicon/mu) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — GPU-composited DWM, NVMe/RAM AHCI, input |
-| **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Aura / SPTM + [`mu`](https://github.com/aurora-silicon/mu) | **Bring-up profile** ([`targets/j714s/`](targets/j714s/windows/README.md)) |
-| **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | [`aura`](https://github.com/aurora-silicon/aura) + [`mu`](https://github.com/aurora-silicon/mu) | **Reference target** ([`targets/j414s/`](targets/j414s/)) |
+| **MacBook Air 13" (M5)** | `j813` | `T8142` / G17G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Primary target** — native D3D12/D3D11/Vulkan GPU desktop, NVMe, N1 Wi-Fi/BT, Camera, NPU, Sensors |
+| **MacBook Pro 16" (M3 Max)** | `j516c` | `T6031` / G15C | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Primary target** — 120 Hz ProMotion HDR native D3D12/D3D11/Vulkan desktop, NVMe, Jura Wi-Fi/BT, Sensors/Fans |
+| **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18 | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) carrier + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — GPU-composited DWM, NVMe/RAM AHCI, input |
+| **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Aura / SPTM + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Bring-up profile** ([`targets/j714s/`](targets/j714s/windows/README.md)) |
+| **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Reference target** ([`targets/j414s/`](targets/j414s/)) |
 
 > [!NOTE]
 > Sibling Macs on the same SoC (for example M5 Air 15" `j815`, M5 Pro/Max
@@ -147,61 +200,35 @@ See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.
 
 ---
 
-## Repository Layout
-
-| Path | Purpose |
-| :--- | :--- |
-| `drivers/` | Windows ARM64 kernel drivers, `AicHal`, and portable hardware cores |
-| `common/` | Shared cross-driver portable libraries (for example `common/adt/` Apple Device Tree walker) |
-| `include/` | Shared public IOCTL and cross-driver ABI headers (for example `include/aurora/apple_tso_ioctl.h`) |
-| `umd/` | Borealis D3D11 UMD (`AuroraD3D11Triton` + vendored MIT Triton frontend) and UMD build scripts |
-| `gpu/` | Windows build overlays/patches (`honeykrisp-port`, `dxvk-port`, `vkd3d-port`, `vulkan-loader-port`), probes (`vkprobe`, `vktests`, `dxil-corpus`, `g17-triangle-client`) |
-| `apps/` | Windows companion utilities (`AuroraControl`, `AuroraFanControl` [.NET 10], `AuroraFurMarkVK`) |
-| `auroradbg/` | `abg` build, boot, recovery, and guest-control CLI/service |
-| `targets/` | Per-machine manifests and target profiles (`j414s`, `j714s`, `j804`; note `j813`/`j516c` boot/ACPI profiles live in `aura` and `mu`) |
-| `integration/` | Host/hardware integration and differential test harnesses |
-| `tests/` | Repository-level host contracts, platform test runner, and kernel-safety checks |
-| `tools/` | Driver CLI (`tools/driver`), signing, packaging, firmware staging, and telemetry decoders |
-| `docs/` | Architecture notes and subsystem documentation |
-| `LICENSES/` | Full license texts (`MIT.txt`, `GPL-2.0-only.txt`, `Apache-2.0.txt`) |
-
----
-
 ## Quick Start: Build and Test
 
-### 1. Host Prerequisites
+### 1. Prerequisites
 
-- **Portable host tests (Linux or macOS):** `cc` / `clang` (with ASan/UBSan support), `python3` (`>= 3.10`), and `git`.
-- **ARM64 Windows driver cross-build (macOS):** Homebrew `llvm` (`clang-cl`, `llvm-readobj`, `llvm-objdump`) + `lld` (`lld-link`), `zsh`, `osslsigncode` (for test-signing packages), and Microsoft **WDK + Windows SDK `10.0.26100.6584`** NuGet packages extracted locally (containing `Include/10.0.26100.0/` and `Lib/10.0.26100.0/km/ARM64/`).
+- **Portable host tests (Linux or macOS):** `cc` / `clang` (with ASan/UBSan), `python3` (`>= 3.10`), and `git`.
+- **ARM64 Windows driver cross-build (macOS):** Homebrew `llvm` (`clang-cl`, `llvm-readobj`, `llvm-objdump`) + `lld` (`lld-link`), `zsh`, `osslsigncode` (for test-signing), and Microsoft **WDK + Windows SDK `10.0.26100.6584`** NuGet packages extracted locally (`Include/10.0.26100.0/` and `Lib/10.0.26100.0/km/ARM64/`).
 - **Optional companion apps:** `.NET 10 SDK` for `apps/AuroraFanControl`.
 
-### 2. Run Portable Host Tests (No WDK or Hardware Required)
+### 2. Run Portable Host Tests (No WDK or Mac Hardware Required)
 
 ```sh
+# Kernel safety lint (HVCI / NX-pool & legacy-API bans)
 python3 tests/check-kernel-safety.py
+
+# Full platform host test suite (43 driver test suites with ASan/UBSan)
+tools/driver list
+tools/driver test all
+
+# Or run individual driver gates directly
 drivers/AppleAgxWddm/tests/run-host-tests.sh
 drivers/AppleDisplay/tests/run-host-tests.sh
 drivers/AppleIsp/tests/run-host-tests.sh
 ```
 
-Or run the entire platform host test suite through `tools/driver`:
-
-```sh
-tools/driver list
-tools/driver test all
-```
-
-> [!NOTE]
-> `tests/check-kernel-safety.py` enforces HVCI / NX-pool and legacy-API bans
-> across the active WDDM/display/wireless/storage/core driver set; each driver's
-> `tests/run-host-tests.sh` also runs C11 `-Wall -Wextra -Wpedantic -Werror` and
-> ASan/UBSan checks on its portable cores.
-
 ### 3. Cross-Build ARM64 Windows Drivers on macOS
 
-Set either `WDK_ROOT` + `SDK_ROOT` (+ optional `SDK_LIB_ROOT`) directly, or
-`AURORA_ASAHI_WORKSPACE` if using the standard `build/deps/*-26100.6584/package/c`
-layout:
+Pass `WDK_ROOT`, `SDK_ROOT`, and `SDK_LIB_ROOT` directly (or set
+`AURORA_ASAHI_WORKSPACE` if using the `build/deps/*-26100.6584/package/c`
+workspace layout):
 
 ```sh
 WDK_ROOT=/path/to/wdk-arm64-26100.6584/package/c \
@@ -211,36 +238,63 @@ OUT_DIR=/path/to/out \
   drivers/AppleAgxWddm/build-macos.sh
 ```
 
-To install built drivers on a Windows 11 ARM64 test machine, enable Windows Test
-Signing (`bcdedit /set testsigning on`), trust your local test signing
-certificate in `LocalMachine\Root` and `LocalMachine\TrustedPublisher`, and
-stage drivers via `pnputil /add-driver <driver>.inf /install`.
+To install built drivers on a Windows 11 ARM64 test machine, enable Test Signing
+(`bcdedit /set testsigning on`), trust your local test signing certificate in
+`LocalMachine\Root` and `LocalMachine\TrustedPublisher`, and install packages
+with `pnputil /add-driver <driver>.inf /install`.
 
 ---
 
-## Security, Provenance, Licensing, and Contributing
+## Repository Layout
 
-- **Security:** Report kernel-driver or firmware-parsing vulnerabilities
-  privately via GitHub Security Advisories — see [`SECURITY.md`](SECURITY.md).
-- **Provenance:** Acceptable inputs include Asahi/Aurora Linux sources, upstream
-  `aura`/Mu/Mesa work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware
-  traces from project-owned Macs. Leaked source, private Apple documentation,
-  internal binaries, and proprietary blobs are never accepted.
-- **Licensing:** All Borealis drivers and original contributions are licensed
-  under the **MIT License** (with select files dual-licensed `GPL-2.0-only OR
-  MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT, and Apache-2.0 for
-  `auroradbg/native/vdm`). Per-file `SPDX-License-Identifier` headers and
-  [`LICENSE`](LICENSE) / [`LICENSES.md`](LICENSES.md) govern each file.
-- **Contributing:** Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening
-  issues or pull requests.
+| Path | Purpose |
+| :--- | :--- |
+| [`drivers/`](drivers/) | 60 Windows ARM64 kernel drivers, `AicHal`, and portable C11 hardware cores (`core/` & `tests/`) |
+| [`common/`](common/) | Shared cross-driver portable libraries (for example `common/adt/` Apple Device Tree walker) |
+| [`include/`](include/) | Shared public IOCTL and cross-driver ABI headers (for example `include/aurora/apple_tso_ioctl.h`) |
+| [`umd/`](umd/) | Borealis D3D11 UMD (`AuroraD3D11Triton` + vendored MIT Triton frontend) and UMD build scripts |
+| [`gpu/`](gpu/) | Windows build overlays/patches (`honeykrisp-port`, `dxvk-port`, `vkd3d-port`, `vulkan-loader-port`), probes (`vkprobe`, `vktests`, `dxil-corpus`) |
+| [`apps/`](apps/) | Windows companion utilities (`AuroraControl`, `AuroraFanControl` [.NET 10], `AuroraFurMarkVK`) |
+| [`auroradbg/`](auroradbg/) | `abg` build, boot, recovery, and guest-control CLI/service |
+| [`targets/`](targets/) | Per-machine manifests and target profiles (`j414s`, `j714s`, `j804`; `j813`/`j516c` boot/ACPI profiles live in `aura`/`mu` on `unified-windows`) |
+| [`integration/`](integration/) | Host/hardware integration and differential test harnesses |
+| [`tests/`](tests/) | Repository-level host contracts, platform test runner (`run-platform-host-tests.sh`), and `check-kernel-safety.py` |
+| [`tools/`](tools/) | Unified driver CLI (`tools/driver`), signing, packaging, firmware staging, and telemetry decoders |
+| [`docs/`](docs/) | Architecture notes and subsystem documentation |
+| [`LICENSES/`](LICENSES/) | Full license texts (`MIT.txt`, `GPL-2.0-only.txt`, `Apache-2.0.txt`) |
 
-## Project Relationship & Trademarks
+---
 
-Borealis (Aurora Silicon) is independent experimental work, not an official
-Asahi Linux or NT-for-ASi product, and is not affiliated with, endorsed by, or
-sponsored by Apple Inc. or Microsoft Corporation. Apple, Mac, MacBook Air,
-MacBook Pro, Apple Silicon, ProMotion, and FaceTime are trademarks of Apple
-Inc. Windows, Direct3D, and DirectX are trademarks of Microsoft Corporation.
+## Contributing & Where Help Is Needed
 
-Thanks to Asahi Linux, NT-for-ASi, Aura, Project Mu, TianoCore, Mesa, and all
-contributors testing hardware, traces, and reviews.
+**Pull requests are welcome!** Target **`unified-windows`** on `Borealis` (and
+`unified-windows` on `aura`, `mu`, and `mesa` when submitting cross-repo
+changes).
+
+### High-Impact Areas Looking for Contributors
+
+| Area | Entry Points | Hardware / WDK Needed? |
+| :--- | :--- | :--- |
+| **Audio (Speakers & Microphones)** | [`drivers/AppleMcaAudio/`](drivers/AppleMcaAudio/), [`drivers/AppleAopAudio/`](drivers/AppleAopAudio/) | Bring-up on `j813` / `j516c` (T6020 cores already in-tree) |
+| **USB-C / USB4 Hot-Plug & DP Alt-Mode** | [`drivers/AppleTypeC/`](drivers/AppleTypeC/), [`drivers/AppleUsb4/`](drivers/AppleUsb4/) | Portable cores testable on host; hardware bring-up on `j516c` / `j813` |
+| **Hardware Video Decode / Encode MFT** | [`drivers/AppleAvd/`](drivers/AppleAvd/), [`drivers/AppleAve/`](drivers/AppleAve/) | Media Foundation transform & DXVA wiring on `j813` / `j516c` |
+| **Sleep / Hibernate (Modern Standby)** | `AppleCpuFreqPep`, `AuroraPlatformPower`, `aura` / `mu` | Power-state transitions across EL2, ACPI, and KMDs |
+| **New Mac Model Profiles** | [`targets/`](targets/), `mu` `unified-windows`, `aura` `unified-windows` | Sibling SoC models (`j815`, `j514c`/`j514m`, `j714s`, `j804`, M1/M4) |
+| **Portable Core Hardening & Host Tests** | `drivers/*/tests/run-host-tests.sh`, `tests/` | **No Mac or WDK required** — runs on any Linux/macOS host |
+
+### Before Opening a Pull Request
+
+1. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and ensure every new source file carries `SPDX-License-Identifier: MIT` (no proprietary Apple binaries, macOS symbols, personal paths, or leaked code).
+2. Run `python3 tests/check-kernel-safety.py` and `tools/driver test all` (or your affected driver's `tests/run-host-tests.sh`).
+3. Include **`Tested:`** and **`Risk: two-way`** (or **`Risk: one-way`**) lines in your PR description — these are checked automatically by CI.
+
+---
+
+## Security, Provenance, Licensing, & Trademarks
+
+- **Security:** Report kernel-driver or firmware-parsing vulnerabilities privately via GitHub Security Advisories — see [`SECURITY.md`](SECURITY.md).
+- **Licensing:** All Borealis drivers and original contributions are licensed under the **MIT License** (with select files dual-licensed `GPL-2.0-only OR MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT, and Apache-2.0 for `auroradbg/native/vdm`). Per-file `SPDX-License-Identifier` headers and [`LICENSE`](LICENSE) / [`LICENSES.md`](LICENSES.md) govern each file.
+- **Provenance:** Acceptable inputs include Asahi/Aurora Linux sources, upstream `aura`/Mu/Mesa work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware traces from project-owned Macs. Leaked source, private Apple documentation, internal binaries, and proprietary blobs are never accepted.
+- **Project Relationship & Trademarks:** Borealis (Aurora Silicon) is independent experimental work, not an official Asahi Linux or NT-for-ASi product, and is not affiliated with, endorsed by, or sponsored by Apple Inc. or Microsoft Corporation. Apple, Mac, MacBook Air, MacBook Pro, Apple Silicon, ProMotion, and FaceTime are trademarks of Apple Inc. Windows, Direct3D, and DirectX are trademarks of Microsoft Corporation.
+
+Thanks to Asahi Linux, NT-for-ASi, Aura, Project Mu, TianoCore, Mesa, and all contributors testing hardware, traces, and reviews.
