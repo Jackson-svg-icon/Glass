@@ -4091,7 +4091,8 @@ VOID AgxwPagingChangeEndLocked(
     AGXW_UNUSED(Va);
     if (Changed == 0u || !AgxwUsesAgx3Backend(Adapter))
         return;
-    AgxwBumpUatMutationGenerationLocked(Adapter);
+    if (Process == NULL)
+        AgxwBumpUatMutationGenerationLocked(Adapter);
     AgxwG17RenderNotePteChangeLocked(Adapter, Process);
     /* Item 50 (H2):
      * - Process == NULL (multi-owner un-naming, system, COPY): flush active

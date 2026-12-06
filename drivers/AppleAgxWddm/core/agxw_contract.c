@@ -336,9 +336,19 @@ int agxw_standard_desc_pack(uint32_t width, uint32_t height, uint32_t format,
                             uint64_t *out_descriptor)
 {
     if (out_descriptor == NULL || width == 0 || height == 0 ||
-        width > AGXW_STANDARD_DESC_DIM_MASK ||
-        height > AGXW_STANDARD_DESC_DIM_MASK ||
         format > AGXW_STANDARD_DESC_FORMAT_MASK) {
+        return -1;
+    }
+
+    if (format == 0 && height == 1 && width > AGXW_STANDARD_DESC_DIM_MASK) {
+        /* D3D12 cross-adapter byte-buffer heap (D3DDDIFMT_UNKNOWN, >= 1 MiB). */
+        *out_descriptor =
+            (AGXW_STANDARD_DESC_BUFFER_TAG << 56) | (uint64_t)width;
+        return 0;
+    }
+
+    if (width > AGXW_STANDARD_DESC_DIM_MASK ||
+        height > AGXW_STANDARD_DESC_DIM_MASK) {
         return -1;
     }
 
@@ -353,14 +363,31 @@ int agxw_standard_desc_pack(uint32_t width, uint32_t height, uint32_t format,
 int agxw_standard_desc_unpack(uint64_t descriptor, uint32_t *out_width,
                               uint32_t *out_height, uint32_t *out_format)
 {
+    const uint64_t tag = descriptor >> 56;
+    if (tag == AGXW_STANDARD_DESC_BUFFER_TAG) {
+        const uint64_t payload = descriptor & UINT64_C(0x00ffffffffffffff);
+        if (payload == 0 || payload > UINT32_MAX) {
+            return -1;
+        }
+        if (out_width != NULL) {
+            *out_width = (uint32_t)payload;
+        }
+        if (out_height != NULL) {
+            *out_height = 1u;
+        }
+        if (out_format != NULL) {
+            *out_format = 0u;
+        }
+        return 0;
+    }
+
     const uint32_t width = (uint32_t)(descriptor & AGXW_STANDARD_DESC_DIM_MASK);
     const uint32_t height =
         (uint32_t)((descriptor >> 20) & AGXW_STANDARD_DESC_DIM_MASK);
     const uint32_t format =
         (uint32_t)((descriptor >> 40) & AGXW_STANDARD_DESC_FORMAT_MASK);
 
-    if ((descriptor >> 56) != AGXW_STANDARD_DESC_TAG || width == 0 ||
-        height == 0) {
+    if (tag != AGXW_STANDARD_DESC_TAG || width == 0 || height == 0) {
         return -1;
     }
     if (out_width != NULL) {

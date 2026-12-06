@@ -40,19 +40,18 @@
 #define G15_VM_END ((UINT64_C(1) << 42) - UINT64_C(0x8000))
 
 #define G15_QUEUE_CAP 256u
-#define G15_UNITS 2u
+#define G15_UNITS 4u    /* Depth-4 hardware render pipelining (shared PB + UMA) */
 #define G15_CP_UNITS 8u /* Depth-8 hardware compute pipelining (independent of G17 depth-16) */
 
-/* PB configuration: 64 MiB heap = 512 blocks of 128 KiB (4 x 32 KiB pages),
- * partitioned equally across the G15_UNITS render units (32 MiB = 256 blocks each)
- * so depth-2 pipelined render passes never alias PB blocks concurrently. */
+/* Shared PB configuration: 64 MiB heap = 512 blocks of 128 KiB (4 x 32 KiB pages),
+ * managed by one single parameter_id=0 PB manager across all pipelined render slots
+ * (matching macOS/Linux AGX; TA allocates blocks into per-slot scene/scene_list and
+ * FS_FINALIZE returns them cleanly to the shared freelist). */
 #define G15_PB_PAGE_BYTES UINT64_C(0x8000)
 #define G15_PB_PAGES_PER_BLOCK 4u
 #define G15_PB_BLOCK_BYTES UINT64_C(0x20000)
 #define G15_PB_BLOCKS 512u
-#define G15_PB_BLOCKS_PER_UNIT (G15_PB_BLOCKS / G15_UNITS)
 #define G15_PB_HEAP_CHUNKS 16u /* 16 x 4 MiB = 64 MiB */
-#define G15_PB_CHUNKS_PER_UNIT (G15_PB_HEAP_CHUNKS / G15_UNITS)
 #define G15_PB_MAX_BLOCKS 2048u
 #define G15_PB_MAX_PAGES 8192u
 #define G15_PB_K 4096u
@@ -64,8 +63,10 @@
 #define G15_TPC_BYTES (G15_TPC_CHUNKS * CHUNK_4M)
 #define G15_TILEMAP_CHUNKS 2u
 #define G15_TILEMAP_BYTES (G15_TILEMAP_CHUNKS * CHUNK_4M)
-#define G15_UMA_POOL_CHUNKS 8u /* Render: 8 x 4 MiB = 32 MiB (8192 pages) */
-#define G15_UMA_STATE_BYTES 0x20000u
+/* Shared render UMA allocator (slot 33): 16 x 4 MiB = 64 MiB (16384 seeded 4 KiB pages),
+ * serving all depth-4 pipelined render passes without slot-number collision. */
+#define G15_R_UMA_POOL_CHUNKS 16u
+#define G15_R_UMA_STATE_BYTES 0x40000u
 /* T6031 G15C (40 cores, 4 clusters): large compute workgroups (>576 threads) draw
  * pages from the compute UMA freelist. 32 MiB (8192 pages) exhausts on the 11th
  * concurrent >576-thread workgroup and stalls hardware (malik-na/linux-aurora#69,
@@ -84,17 +85,17 @@
 #define VA_CAUX(k) (VA_CSLOT_BASE(k) + UINT64_C(0x010000))
 #define VA_CCTX(k) (VA_CSLOT_BASE(k) + UINT64_C(0x020000))
 
-#define VA_RBASE(k) (UINT64_C(0x7010000000) + (uint64_t)(k) * UINT64_C(0x08000000))
-#define VA_RPOOL(k, i) (VA_RBASE(k) + (uint64_t)(i) * CHUNK_4M)
-#define VA_RSTATE(k) (VA_RBASE(k) + UINT64_C(0x02000000))
-#define VA_RLIST(k) (VA_RBASE(k) + UINT64_C(0x02020000))
-#define VA_RAUX(k) (VA_RBASE(k) + UINT64_C(0x02030000))
+#define VA_RPOOL_BASE UINT64_C(0x7010000000)
+#define VA_RPOOL(i) (VA_RPOOL_BASE + (uint64_t)(i) * CHUNK_4M)
+#define VA_RSTATE (VA_RPOOL_BASE + UINT64_C(0x04000000))
+#define VA_RLIST (VA_RPOOL_BASE + UINT64_C(0x04100000))
+#define VA_RAUX(k) (VA_RPOOL_BASE + UINT64_C(0x04200000) + (uint64_t)(k) * UINT64_C(0x10000))
 
 #define VA_PB_HEAP(i) (UINT64_C(0x70c0000000) + (uint64_t)(i) * CHUNK_4M)
 #define VA_CP_WORK(k) (UINT64_C(0x70e0100000) + (uint64_t)(k) * UINT64_C(0x10000))
 #define VA_TA_WORK(k) (UINT64_C(0x70e0040000) + (uint64_t)(k) * UINT64_C(0x10000))
 #define VA_FS_WORK(k) (UINT64_C(0x70e0080000) + (uint64_t)(k) * UINT64_C(0x10000))
-#define VA_PB_PAGES(k) (UINT64_C(0x1074000000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_PB_PAGES UINT64_C(0x1074000000)
 #define VA_SCENE_LIST(k) (UINT64_C(0x1074040000) + (uint64_t)(k) * UINT64_C(0x10000))
 
 #define VA_TPC(k, i) \
@@ -108,7 +109,6 @@
 #define VA_PRE2(k) (UINT64_C(0x10060b0000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
 #define VA_HEAP_META(k) (UINT64_C(0x1006140000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
 #define VA_SCENE_USER(k) (UINT64_C(0x1006158000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
-#define VA_FS_SCRATCH(k) (UINT64_C(0x1006178000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
 
 /* Work & sequence sizes (26B123). */
 #define TA_WORK_SIZE 0x940u
@@ -142,6 +142,7 @@
 #define CP_FINALIZE_OFF 0x258u
 
 #define SCENE_SIZE 0x4000u
+#define SCENE_COPY_BYTES 0x700u /* Active scene header + initbm/barrier + timestamps (0..0x640) */
 #define BARRIER_SIZE 0x40u
 #define INITBM_SIZE 0x20u
 #define QINFO_SIZE 0x24c0u
@@ -248,24 +249,10 @@ struct g15_inflight_compute {
 };
 
 struct g15_render_unit {
-    /* UMA allocator */
-    struct agxw_g17_job_object pool[G15_UMA_POOL_CHUNKS];
-    struct agxw_g17_job_object state;
-    struct agxw_g17_job_object list;
+    /* Per-pass inline UMA aux & PB scene list */
     struct agxw_g17_job_object aux;
     struct agxw_g17_job_object scene_list;
     uint64_t aux_fw;
-    struct g15_kobj descriptor;
-    struct g15_kobj submitted_obj;
-    uint64_t uma_submitted;
-    uint8_t uma_exposed;
-
-    /* PB epoch for slot k (parameter_id = k) */
-    struct agxw_g17_job_object pb_pages;
-    uint64_t pb_pages_fw;
-    struct g15_kobj pb_records; /* +0x000 mgr, +0x100 ctl, +0x200 cnt, +0x300 misc, +0x400 initbm */
-    struct g15_kobj pb_blocks;
-    uint8_t pb_exposed;
 
     /* Pass slot */
     struct agxw_g17_job_object tpc[G15_TPC_CHUNKS];
@@ -274,7 +261,6 @@ struct g15_render_unit {
     struct agxw_g17_job_object pre[3];
     struct agxw_g17_job_object heap_meta;
     struct agxw_g17_job_object scene_user;
-    struct agxw_g17_job_object fs_scratch;
     struct agxw_g17_job_object ta_work_user;
     struct agxw_g17_job_object fs_work_user;
     uint64_t tpc_fw;
@@ -285,10 +271,12 @@ struct g15_render_unit {
     struct g15_kobj fs_seq;
     struct g15_kobj scene;
     struct g15_kobj own_barrier;
+    struct g15_kobj prev_barrier;
     uint64_t tpc_dirty;
     uint64_t tilemap_dirty;
     uint32_t last_gen;
-    uint32_t pad_ru;
+    uint8_t clean;
+    uint8_t pad_ru[3];
 };
 
 struct g15_geometry {
@@ -334,8 +322,24 @@ struct agxw_g15_job_state {
     struct g15_queue q_fs;
     struct g15_queue q_cp;
 
-    /* Shared 64 MiB PB heap (16 x 4 MiB client objects, partitioned 8 chunks per render unit) */
+    /* Shared 64 MiB PB heap & single PB manager (parameter_id = 0, initbm once) */
     struct agxw_g17_job_object pb_heap[G15_PB_HEAP_CHUNKS];
+    struct agxw_g17_job_object pb_pages;
+    uint64_t pb_pages_fw;
+    struct g15_kobj pb_records; /* +0x000 mgr, +0x100 ctl, +0x200 cnt, +0x300 misc, +0x400 initbm */
+    struct g15_kobj pb_blocks;
+    uint8_t pb_exposed;
+    uint8_t pad_pb[7];
+
+    /* Shared 64 MiB render UMA allocator (slot 33, 16384 seeded pages) */
+    struct agxw_g17_job_object r_pool[G15_R_UMA_POOL_CHUNKS];
+    struct agxw_g17_job_object r_state;
+    struct agxw_g17_job_object r_list;
+    struct g15_kobj r_descriptor;
+    struct g15_kobj r_submitted_obj;
+    uint64_t r_uma_submitted;
+    uint8_t r_uma_exposed;
+    uint8_t pad_r_uma[7];
 
     /* Shared 128 MiB compute UMA allocator (slot 1, 32768 seeded pages) */
     struct agxw_g17_job_object cp_pool[G15_CP_UMA_POOL_CHUNKS];
@@ -347,7 +351,7 @@ struct agxw_g15_job_state {
     uint8_t cp_exposed;
     uint8_t pad_cp_uma[7];
 
-    /* Pipelined compute work slots (depth 8) and alternating render units */
+    /* Pipelined compute work slots (depth 8) and pipelined render pass slots (depth 4) */
     struct g15_compute_unit compute[G15_CP_UNITS];
     struct g15_render_unit render[G15_UNITS];
 
@@ -375,18 +379,18 @@ struct agxw_g15_job_state {
     struct agxw_g17_render_command last_render;
     struct agxw_g17_compute_command last_compute;
 
-    /* Flat census of all user-VM objects (<= 148, within AGXW_G17_JOB_MAX_USER_OBJECTS) */
+    /* Flat census of all user-VM objects (<= 165, within AGXW_G17_JOB_MAX_USER_OBJECTS) */
     struct agxw_g17_job_object *all_objects[AGXW_G17_JOB_MAX_USER_OBJECTS];
     uint32_t all_object_count;
 
-    /* Heap-resident scratch buffers (never on kernel stack) */
+    /* Cached host-RAM scratch buffers (never on kernel stack, never uncached WC) */
     uint8_t scratch_ta_work[TA_WORK_SIZE];
     uint8_t scratch_ta_seq[TA_SEQ_SIZE];
     uint8_t scratch_fs_work[FS_WORK_SIZE];
     uint8_t scratch_fs_seq[FS_SEQ_SIZE];
     uint8_t scratch_cp_work[CP_WORK_SIZE];
     uint8_t scratch_cp_seq[CP_SEQ_SIZE];
-    uint8_t scratch_scene[SCENE_SIZE];
+    uint8_t scratch_scene[SCENE_COPY_BYTES];
     uint8_t scratch_old_desc[CP_DESCRIPTOR_SIZE];
 };
 
@@ -828,12 +832,12 @@ static void encode_uma_manager(uint8_t *out, uint64_t self_va, uint32_t slot, ui
     put32(out, 0x94u, 2u);
 }
 
-static void init_pb_epoch(struct g15_render_unit *ru, uint32_t k, uint64_t heap_gva)
+static void init_pb_shared(struct agxw_g15_job_state *gs, uint64_t heap_gva)
 {
-    uint8_t *pages_cpu = ru->pb_pages.memory.cpu;
-    uint8_t *blocks_cpu = ru->pb_blocks.mem.cpu;
-    uint8_t *rec = ru->pb_records.mem.cpu;
-    uint64_t rec_va = ru->pb_records.va;
+    uint8_t *pages_cpu = gs->pb_pages.memory.cpu;
+    uint8_t *blocks_cpu = gs->pb_blocks.mem.cpu;
+    uint8_t *rec = gs->pb_records.mem.cpu;
+    uint64_t rec_va = gs->pb_records.va;
     uint32_t num_pages = G15_PB_BLOCKS * G15_PB_PAGES_PER_BLOCK;
 
     memset(pages_cpu, 0, G15_PB_PAGE_LIST_SIZE);
@@ -860,18 +864,18 @@ static void init_pb_epoch(struct g15_render_unit *ru, uint32_t k, uint64_t heap_
 
     /* J516c 26B123 pb_manager verified directly in gfx-text.elf (0x21d1c & 0x2fbc4). */
     put32(rec, 0x00u, 0u);
-    put32(rec, 0x08u, k);
-    put32(rec, 0x0cu, k);
+    put32(rec, 0x08u, 0u); /* slot = 0 (single shared PB manager) */
+    put32(rec, 0x0cu, 0u); /* parameter_id = 0 */
     put32(rec, 0x10u, 0u);
     put32(rec, 0x14u, 0u);
-    put64(rec, 0x1cu, ru->pb_pages_fw);
-    put64(rec, 0x24u, ru->pb_pages.va);
+    put64(rec, 0x1cu, gs->pb_pages_fw);
+    put64(rec, 0x24u, gs->pb_pages.va);
     put32(rec, 0x2cu, G15_PB_PAGE_LIST_SIZE);
     put32(rec, 0x30u, num_pages);
     put32(rec, 0x34u, G15_PB_K);
     put32(rec, 0x38u, 0u);
     put32(rec, 0x3cu, 0u);
-    put64(rec, 0x40u, ru->pb_blocks.va);
+    put64(rec, 0x40u, gs->pb_blocks.va);
     put64(rec, 0x48u, rec_va + 0x100u);
     put32(rec, 0x50u, G15_PB_MAX_PAGES - 1u);
     put32(rec, 0x54u, (uint32_t)G15_PB_BLOCK_BYTES);
@@ -1007,7 +1011,7 @@ static void encode_render_timestamps(uint8_t *q, size_t off, uint64_t work, uint
 }
 
 static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_state *gs,
-                           struct g15_render_unit *ru, uint32_t unit_id,
+                           struct g15_render_unit *ru,
                            const struct agxw_g17_render_command *u, const struct g15_geometry *geo,
                            uint32_t ctx, uint32_t target, uint64_t ta_counter, uint32_t uuid)
 {
@@ -1087,7 +1091,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         0u,
         8u,
         0xff0000u,
-        (uint64_t)unit_id, /* parameter_id */
+        0u, /* shared PB manager parameter_id = 0 */
         compact_va(ru->scene_list.va),
         compact_va(ru->scene_list.va),
         scratch_word,
@@ -1097,7 +1101,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         (uint64_t)uuid,
         (uint64_t)uuid,
         G15_USC_BASE,
-        (uint64_t)(33u + unit_id), /* 0x14308: 26B123 render UMA free-list slot */
+        33u, /* 0x14308: 26B123 shared render UMA free-list slot */
     };
     uint64_t act_ta = bs->init[AGXW_G15_ID_ACTIVITY_TILER].va + 4u;
     uint64_t work = ru->ta_work.va;
@@ -1110,8 +1114,8 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(w, 0x04u, ta_counter);
     put32(w, 0x0cu, ctx);
     put64(w, 0x10u, gs->render_notifier.va + NOTIFIER_TA_REC);
-    put32(w, 0x18u, unit_id);
-    put64(w, 0x20u, ru->pb_records.va);
+    put32(w, 0x18u, 0u); /* parameter_id = 0 */
+    put64(w, 0x20u, gs->pb_records.va);
     put64(w, 0x28u, ru->scene.va);
     put64(w, 0x30u, ru->scene.va + 0x100u);
     put64(w, 0x740u, ru->ta_work.lower_va + TA_REGS_OFF);
@@ -1128,7 +1132,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
                            gs->q_ta.fw_stamp.va, target, 0u, uuid);
     put64(w, 0x8c8u, ru->scene.va + 0x600u);
     put64(w, 0x8d0u, ru->scene.va + 0x608u);
-    put64(w, 0x8feu, ru->descriptor.va);
+    put64(w, 0x8feu, gs->r_descriptor.va);
     put8(w, 0x906u, 1u);
     put64(w, 0x90fu, ru->aux_fw + 0x100u);
     /* V26B123: 8-byte binding generation at 0x917 */
@@ -1137,24 +1141,24 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     /* TA microsequence */
     put32(q, 0x00u, 5u); /* TA_START */
     put64(q, 0x14u, work + 0x40u);
-    put64(q, 0x1cu, ru->pb_records.va);
+    put64(q, 0x1cu, gs->pb_records.va);
     put64(q, 0x24u, ru->scene.va);
     put64(q, 0x2cu, act_ta);
     put64(q, 0x34u, gs->q_ta.qinfo.va);
     put64(q, 0x3cu, work + 0x85cu);
     put32(q, 0x44u, ctx);
     put32(q, 0x48u, 1u);
-    put32(q, 0x50u, unit_id);
+    put32(q, 0x50u, 0u); /* parameter_id = 0 */
     put64(q, 0x64u, work + 0x784u);
     put64(q, 0x6cu, work + 0x8a8u);
     put32(q, 0x7cu, uuid);
-    encode_inline_uma(q, 0x190u, ru->descriptor.va, ru->aux.va, ta_counter, 0u);
+    encode_inline_uma(q, 0x190u, gs->r_descriptor.va, ru->aux.va, ta_counter, 0u);
     encode_render_timestamps(q, 0x1ccu, work, gs->q_ta.qinfo.va, uuid, 0u, TA_AUXILIARY_OFF);
     {
         size_t f = TA_FINALIZE_OFF;
         put32(q, f + 0x00u, 6u); /* TA_FINALIZE */
         put64(q, f + 0x04u, ru->scene.va);
-        put64(q, f + 0x0cu, ru->pb_records.va);
+        put64(q, f + 0x0cu, gs->pb_records.va);
         put64(q, f + 0x14u, act_ta);
         put64(q, f + 0x1cu, gs->q_ta.qinfo.va);
         put64(q, f + 0x24u, work + 0x85cu);
@@ -1172,7 +1176,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
 }
 
 static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_state *gs,
-                           struct g15_render_unit *ru, uint32_t unit_id,
+                           struct g15_render_unit *ru,
                            const struct agxw_g17_render_command *u, const struct g15_geometry *geo,
                            uint32_t ctx, uint32_t target, uint64_t fs_counter, uint32_t uuid)
 {
@@ -1267,10 +1271,10 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         (uint64_t)uuid,
         (uint64_t)uuid,
         (uint64_t)uuid,
-        (uint64_t)unit_id,
+        0u, /* shared PB manager parameter_id = 0 */
         compact_va(ru->scene_list.va),
         G15_USC_BASE,
-        (uint64_t)(33u + unit_id), /* 0x14048: 26B123 render UMA free-list slot */
+        33u, /* 0x14048: 26B123 shared render UMA free-list slot */
     };
     uint64_t act_fs = bs->init[AGXW_G15_ID_ACTIVITY_FRAGMENT].va + 8u;
     uint64_t work = ru->fs_work.va;
@@ -1285,7 +1289,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(w, 0x14u, ru->fs_seq.va);
     put32(w, 0x1cu, FS_SEQ_SIZE);
     put64(w, 0x20u, gs->render_notifier.va + NOTIFIER_FS_REC);
-    put64(w, 0x28u, ru->pb_records.va);
+    put64(w, 0x28u, gs->pb_records.va);
     put64(w, 0x30u, ru->scene.va);
     put64(w, 0x38u, ru->scene.va + 0x100u);
     put64(w, 0x40u, ru->tilemap[0].va);
@@ -1335,7 +1339,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
                            gs->q_fs.fw_stamp.va, target, 1u, uuid);
     put64(w, 0xc10u, ru->scene.va + 0x620u);
     put64(w, 0xc18u, ru->scene.va + 0x628u);
-    put64(w, 0xc46u, ru->descriptor.va);
+    put64(w, 0xc46u, gs->r_descriptor.va);
     put8(w, 0xc4eu, 1u);
     put64(w, 0xc57u, ru->aux_fw + 0x200u);
     /* V26B123: 8-byte binding generation at 0xc5f, flag=1 at 0xc8b */
@@ -1355,11 +1359,11 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(q, 0x54u, work);
     put32(q, 0x5cu, ctx);
     put32(q, 0x60u, 1u);
-    put32(q, 0x68u, unit_id);
+    put32(q, 0x68u, 0u); /* parameter_id = 0 */
     put64(q, 0x7cu, work + 0xa58u);
     put64(q, 0x84u, work + 0xbf0u);
     put32(q, 0xa0u, uuid);
-    encode_inline_uma(q, 0x1b0u, ru->descriptor.va, ru->aux.va, fs_counter, 1u);
+    encode_inline_uma(q, 0x1b0u, gs->r_descriptor.va, ru->aux.va, fs_counter, 1u);
     /* J516c 26B123 gfx-text.elf (0x19fb8): FS_START advances by 4 + 0x1e0 = 0x1e4,
      * FS_FINALIZE at 0x280 advances by 0xb4 (0x1b828) -> END at 0x334. */
     encode_render_timestamps(q, 0x1e4u, work, gs->q_fs.qinfo.va, uuid, 1u, FS_AUXILIARY_OFF);
@@ -1370,7 +1374,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         put64(q, f + 0x0cu, gs->q_fs.fw_stamp.va);
         put32(q, f + 0x14u, target);
         put64(q, f + 0x1cu, ru->scene.va);
-        put64(q, f + 0x24u, ru->pb_records.va);
+        put64(q, f + 0x24u, gs->pb_records.va);
         put32(q, f + 0x2cu, 1u);
         put64(q, f + 0x30u, act_fs);
         put64(q, f + 0x38u, work + 0xbb0u);
@@ -1390,18 +1394,18 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     }
 }
 
-static void encode_scene(struct agxw_g15_job_state *gs, struct g15_render_unit *ru, uint32_t unit_id,
+static void encode_scene(struct agxw_g15_job_state *gs, struct g15_render_unit *ru,
                          uint32_t ctx, uint32_t target, uint64_t uma_submitted, int do_initbm)
 {
     uint8_t *sc = gs->scratch_scene;
-    memset(sc, 0, SCENE_SIZE);
+    memset(sc, 0, SCENE_COPY_BYTES);
     put64(sc, 0x00u, ru->scene_user.va);
     put64(sc, 0x08u, ru->scratch_fw);
     put64(sc, 0x28u, compact_va(ru->scene_list.va));
     put64(sc, 0x40u, ru->scene.va + 0x200u);
     put64(sc, 0x500u, uma_submitted);
     if (do_initbm)
-        encode_initbm(sc + 0x300u, ctx, unit_id, ru->pb_records.va, target);
+        encode_initbm(sc + 0x300u, ctx, 0u, gs->pb_records.va, target);
     encode_barrier(sc + 0x340u, gs->q_ta.fw_stamp.va, target, AGXW_G15_EVENT_TA, target, 0u, 0u);
 }
 
@@ -1572,12 +1576,15 @@ static void scrub_render_pass(struct g15_render_unit *ru)
         }
         ru->tilemap_dirty = 0u;
     }
+    memset(ru->aux.memory.cpu, 0, 0x4000u);
+    memset(ru->scene_list.memory.cpu, 0, 0x4000u);
     memset(ru->pass_aux.memory.cpu, 0, 0x20000u);
     memset(ru->heap_meta.memory.cpu, 0, 0x4000u);
     memset(ru->scene_user.memory.cpu, 0, 0x10000u);
-    memset(ru->fs_scratch.memory.cpu, 0, 0x10000u);
+    memset(ru->scene.mem.cpu, 0, SCENE_SIZE);
     for (uint32_t i = 0; i < 3u; i++)
         memset(ru->pre[i].memory.cpu, 0, 0x4000u);
+    ru->clean = 1u;
 }
 
 static void scrub_compute_unit(struct g15_compute_unit *cu)
@@ -1882,9 +1889,9 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         ttbat_cur[0] != vm->ttb0 || ttbat_cur[1] != vm->ttb1)
         return AGXW_G17_JOB_ERR_STATE;
 
-    /* Allocate G15C job state struct (aligned up to 16 KiB pages). */
+    /* Allocate G15C CPU-only job state struct from cached host RAM (aligned up to 16 KiB). */
     uint64_t state_bytes = align64(sizeof(*gs), PAGE_SIZE);
-    st = alloc_mem(j, AGXW_G17_JOB_MEM_KERNEL, state_bytes, &state_mem);
+    st = alloc_mem(j, AGXW_G17_JOB_MEM_HOST, state_bytes, &state_mem);
     if (st != 0)
         return st;
     gs = (struct agxw_g15_job_state *)(void *)state_mem.cpu;
@@ -1943,7 +1950,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     init_queue_26b123(&gs->q_fs, gs->sched_ctx.va, 0u);
     init_queue_26b123(&gs->q_cp, gs->sched_ctx.va, 0u);
 
-    /* 2. Allocate & map shared 64 MiB PB heap (16 x 4 MiB). */
+    /* 2. Allocate & map shared 64 MiB PB heap (16 x 4 MiB) + single PB manager (id=0). */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_PARAMETER_BUFFER;
     for (uint32_t i = 0; i < G15_PB_HEAP_CHUNKS; i++)
     {
@@ -1952,6 +1959,13 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         if (st != 0)
             return st;
     }
+    if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_PARAMETER, VA_PB_PAGES,
+                             G15_PB_PAGE_LIST_SIZE, 1u, &gs->pb_pages)) != 0 ||
+        (st = map_obj_fw_alias(j, &gs->pb_pages, 1u, AGXW_G15_PROT_FW, &gs->pb_pages_fw)) != 0 ||
+        (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->pb_records)) != 0 ||
+        (st = alloc_kobj(j, G15_PB_BLOCK_LIST_SIZE, AGXW_G15_PROT_FW, 0, &gs->pb_blocks)) != 0)
+        return st;
+    init_pb_shared(gs, gs->pb_heap[0].va);
 
     /* 3. Allocate & map shared 128 MiB compute UMA pool + depth-8 compute work slots. */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_STORAGE;
@@ -1993,47 +2007,39 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         memset(cu->preempt.memory.cpu, 0xcc, 0x4000u);
     }
 
-    /* 4. Allocate & map 2 alternating render units (UMA + PB epoch + Pass slot). */
+    /* 4. Allocate & map shared 64 MiB render UMA pool (slot 33) + depth-4 render pass slots. */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_TARGET;
+    for (uint32_t i = 0; i < G15_R_UMA_POOL_CHUNKS; i++)
+    {
+        st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RPOOL(i), CHUNK_4M,
+                            (i + 1u == G15_R_UMA_POOL_CHUNKS) ? 1u : 0u, &gs->r_pool[i]);
+        if (st != 0)
+            return st;
+    }
+    if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RSTATE, G15_R_UMA_STATE_BYTES, 1u,
+                             &gs->r_state)) != 0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RLIST, 0x4000u, 1u, &gs->r_list)) !=
+            0 ||
+        (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->r_descriptor)) != 0 ||
+        (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->r_submitted_obj)) != 0)
+        return st;
+    init_uma_pool(gs->r_state.memory.cpu, G15_R_UMA_STATE_BYTES, gs->r_list.memory.cpu,
+                  gs->r_pool[0].va, G15_R_UMA_POOL_CHUNKS);
+    encode_uma_manager(gs->r_descriptor.mem.cpu, gs->r_descriptor.va, 33u, gs->r_state.va,
+                       G15_R_UMA_STATE_BYTES, G15_R_UMA_POOL_CHUNKS, gs->r_list.va,
+                       gs->r_submitted_obj.va, 0u);
+
     for (uint32_t k = 0; k < G15_UNITS; k++)
     {
         struct g15_render_unit *ru = &gs->render[k];
-        for (uint32_t i = 0; i < G15_UMA_POOL_CHUNKS; i++)
-        {
-            st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RPOOL(k, i), CHUNK_4M,
-                                (i + 1u == G15_UMA_POOL_CHUNKS) ? 1u : 0u, &ru->pool[i]);
-            if (st != 0)
-                return st;
-        }
-        if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RSTATE(k), G15_UMA_STATE_BYTES,
-                                 1u, &ru->state)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RLIST(k), 0x4000u, 1u,
-                                 &ru->list)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RAUX(k), 0x4000u, 1u, &ru->aux)) !=
-                0 ||
+        if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RAUX(k), 0x4000u, 1u,
+                                 &ru->aux)) != 0 ||
             (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_PARAMETER, VA_SCENE_LIST(k), 0x4000u, 1u,
-                                 &ru->scene_list)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_PARAMETER, VA_PB_PAGES(k),
-                                 G15_PB_PAGE_LIST_SIZE, 1u, &ru->pb_pages)) != 0)
+                                 &ru->scene_list)) != 0)
             return st;
 
-        if ((st = map_obj_fw_alias(j, &ru->aux, 1u, AGXW_G15_PROT_SHARED, &ru->aux_fw)) != 0 ||
-            (st = map_obj_fw_alias(j, &ru->pb_pages, 1u, AGXW_G15_PROT_FW, &ru->pb_pages_fw)) != 0)
+        if ((st = map_obj_fw_alias(j, &ru->aux, 1u, AGXW_G15_PROT_SHARED, &ru->aux_fw)) != 0)
             return st;
-
-        if ((st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->descriptor)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->submitted_obj)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->pb_records)) != 0 ||
-            (st = alloc_kobj(j, G15_PB_BLOCK_LIST_SIZE, AGXW_G15_PROT_FW, 0, &ru->pb_blocks)) != 0)
-            return st;
-
-        init_uma_pool(ru->state.memory.cpu, G15_UMA_STATE_BYTES, ru->list.memory.cpu,
-                      ru->pool[0].va, G15_UMA_POOL_CHUNKS);
-        /* Distinct UMA slots (33 + k) so pipelined render units never collide. */
-        encode_uma_manager(ru->descriptor.mem.cpu, ru->descriptor.va, 33u + k, ru->state.va,
-                           G15_UMA_STATE_BYTES, G15_UMA_POOL_CHUNKS, ru->list.va,
-                           ru->submitted_obj.va, 0u);
-        init_pb_epoch(ru, k, gs->pb_heap[0].va);
 
         /* Pass slot */
         for (uint32_t i = 0; i < G15_TPC_CHUNKS; i++)
@@ -2061,9 +2067,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
             (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_HEAP_META(k), 0x4000u, 1u,
                                  &ru->heap_meta)) != 0 ||
             (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_SCENE_USER(k), 0x10000u, 1u,
-                                 &ru->scene_user)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_FS_SCRATCH(k), 0x10000u, 1u,
-                                 &ru->fs_scratch)) != 0)
+                                 &ru->scene_user)) != 0)
             return st;
 
         if ((st = map_obj_fw_alias(j, ru->tpc, G15_TPC_CHUNKS, AGXW_G15_PROT_SHARED,
@@ -2077,8 +2081,10 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->ta_seq)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->fs_seq)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->scene)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->own_barrier)) != 0)
+            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->own_barrier)) != 0 ||
+            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->prev_barrier)) != 0)
             return st;
+        ru->clean = 1u;
     }
 
     /* 5. Flush UAT TLB and publish job ownership before registering sched_ctx. */
@@ -2192,6 +2198,14 @@ int agxw_g15_job_check_compute(struct agxw_g17_job *job, const void *payload, si
     return agxw_g15_job_check_compute_vm(job, job->vm, payload, bytes);
 }
 
+static uint32_t g15_render_pipeline_limit(const struct agxw_g17_job *job)
+{
+    uint32_t d = (job != NULL) ? job->ops.max_inflight : 0u;
+    if (d == 0u || d > G15_UNITS)
+        return G15_UNITS;
+    return d;
+}
+
 static int render_unit_in_flight(const struct agxw_g15_job_state *gs, uint32_t unit)
 {
     for (uint32_t i = 0; i < gs->inflight_count; i++)
@@ -2223,8 +2237,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     pipelined = (gs->inflight_count > 0u);
     if (pipelined)
     {
-        if (job->generation == 0u || gs->inflight_count >= G15_UNITS ||
-            gs->render[gs->next_render_unit].pb_exposed == 0u)
+        if (job->generation == 0u || gs->pb_exposed == 0u ||
+            gs->inflight_count >= g15_render_pipeline_limit(job))
             return AGXW_G17_JOB_ERR_BUSY;
     }
     else
@@ -2259,11 +2273,11 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     struct g15_render_unit *ru = &gs->render[k];
     struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
 
-    /* Verify previous use of this render unit retired completely. */
-    if (ru->uma_exposed)
+    /* At idle, verify the shared render UMA allocator retired every prior pass. */
+    if (!pipelined && gs->r_uma_exposed)
     {
-        uint64_t comp = get64_unaligned_v(ru->descriptor.mem.cpu, UMA_COMPLETED_OFF);
-        if (comp != ru->uma_submitted)
+        uint64_t comp = get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF);
+        if (comp != gs->r_uma_submitted)
             return AGXW_G17_JOB_ERR_BUSY;
     }
 
@@ -2271,25 +2285,27 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     if (next_draw >= 0x00ffff00u)
         return AGXW_G17_JOB_ERR_BUSY;
     uint32_t target = stamp_of(next_draw);
-    uint64_t stage = (uint64_t)next_draw * 2u;
+    uint64_t next_uma = gs->r_uma_submitted + 2u;
+    uint64_t stage = next_uma;
     uint32_t uuid = next_draw + 1u;
-    uint64_t next_uma = ru->uma_submitted + 2u;
-    int do_initbm = (ru->pb_exposed == 0u);
+    int do_initbm = (gs->pb_exposed == 0u);
 
-    scrub_render_pass(ru);
+    if (!ru->clean)
+        scrub_render_pass(ru);
     compute_geometry(&cmd, ru->heap_meta.va, &geo);
     ru->tpc_dirty = geo.tpc_bytes;
     ru->tilemap_dirty = geo.tilemap_bytes;
+    ru->clean = 0u;
 
-    encode_ta_work(bs, gs, ru, k, &cmd, &geo, job->context, target, stage, uuid);
-    encode_fs_work(bs, gs, ru, k, &cmd, &geo, job->context, target, stage - 1u, uuid);
-    encode_scene(gs, ru, k, job->context, target, next_uma, do_initbm);
+    encode_ta_work(bs, gs, ru, &cmd, &geo, job->context, target, stage, uuid);
+    encode_fs_work(bs, gs, ru, &cmd, &geo, job->context, target, stage - 1u, uuid);
+    encode_scene(gs, ru, job->context, target, next_uma, do_initbm);
 
     memcpy(ru->ta_work.mem.cpu, gs->scratch_ta_work, TA_WORK_SIZE);
     memcpy(ru->ta_seq.mem.cpu, gs->scratch_ta_seq, TA_SEQ_SIZE);
     memcpy(ru->fs_work.mem.cpu, gs->scratch_fs_work, FS_WORK_SIZE);
     memcpy(ru->fs_seq.mem.cpu, gs->scratch_fs_seq, FS_SEQ_SIZE);
-    memcpy(ru->scene.mem.cpu, gs->scratch_scene, SCENE_SIZE);
+    memcpy(ru->scene.mem.cpu, gs->scratch_scene, SCENE_COPY_BYTES);
 
     uint32_t ta_start = gs->q_ta.head;
     uint32_t fs_start = gs->q_fs.head;
@@ -2299,10 +2315,21 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     uint32_t fs_ch_start = agxw_g15_boot_channel_producer(job->boot, AGXW_G15_CHANNEL_FS);
     if (do_initbm)
     {
-        encode_initbm(ru->pb_records.mem.cpu + 0x400u, job->context, k, ru->pb_records.va, target);
-        put64_v(gs->q_ta.ring.mem.cpu, (size_t)ta_head * 8u, ru->pb_records.va + 0x400u);
+        encode_initbm(gs->pb_records.mem.cpu + 0x400u, job->context, 0u, gs->pb_records.va, target);
+        put64_v(gs->q_ta.ring.mem.cpu, (size_t)ta_head * 8u, gs->pb_records.va + 0x400u);
         ta_head = (ta_head + 1u) % G15_QUEUE_CAP;
-        ru->pb_exposed = 1u;
+        gs->pb_exposed = 1u;
+    }
+    if (pipelined)
+    {
+        /* Serialize TA(N+1) behind FS(N) in firmware: prevents concurrent TAs from
+         * exhausting the shared 64 MiB PB before FS(N) returns its blocks, preserves
+         * strict RTV/UAV write-before-read ordering, and keeps UMA completions monotonic
+         * while eliminating all CPU/DPC round-trip bubbles between draws. */
+        encode_barrier(ru->prev_barrier.mem.cpu, gs->q_fs.fw_stamp.va, gs->q_fs.target_stamp,
+                       AGXW_G15_EVENT_FS, target, uuid, 0u);
+        put64_v(gs->q_ta.ring.mem.cpu, (size_t)ta_head * 8u, ru->prev_barrier.va);
+        ta_head = (ta_head + 1u) % G15_QUEUE_CAP;
     }
     put64_v(gs->q_ta.ring.mem.cpu, (size_t)ta_head * 8u, ru->ta_work.va);
     ta_head = (ta_head + 1u) % G15_QUEUE_CAP;
@@ -2314,10 +2341,10 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     put64_v(gs->q_fs.ring.mem.cpu, (size_t)fs_head * 8u, ru->fs_work.va);
     fs_head = (fs_head + 1u) % G15_QUEUE_CAP;
 
-    /* Publish UMA counter, notifier thresholds, and queue WRITE cursors before doorbells. */
-    put64_v(ru->submitted_obj.mem.cpu, 0u, next_uma);
-    ru->uma_submitted = next_uma;
-    ru->uma_exposed = 1u;
+    /* Publish shared UMA counter, notifier thresholds, and queue WRITE cursors before doorbells. */
+    put64_v(gs->r_submitted_obj.mem.cpu, 0u, next_uma);
+    gs->r_uma_submitted = next_uma;
+    gs->r_uma_exposed = 1u;
     put64_v(gs->render_threshold.mem.cpu, 0u, (uint64_t)next_draw);
     put64_v(gs->render_threshold.mem.cpu, 8u, (uint64_t)next_draw);
     mem_barrier(job->boot);
@@ -2542,24 +2569,24 @@ static int render_receipt_complete(struct agxw_g17_job *job, struct agxw_g15_job
     if (gs->inflight_count == 0u)
         return 0;
     const struct g15_inflight_render *slot = &gs->inflight[gs->inflight_head];
-    struct g15_render_unit *ru = &gs->render[slot->unit];
     uint32_t ta_fw = get32_v(gs->q_ta.fw_stamp.mem.cpu, 0u);
     uint32_t ta_us = get32_v(gs->render_notifier.mem.cpu, NOTIFIER_TA_STAMP);
     uint32_t fs_fw = get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u);
     uint32_t fs_us = get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP);
     uint32_t ta_rd = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_READ);
     uint32_t fs_rd = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_READ);
-    uint64_t uma_comp = get64_unaligned_v(ru->descriptor.mem.cpu, UMA_COMPLETED_OFF);
+    uint64_t uma_comp = get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF);
 
     if (!stamp_reached(ta_fw, slot->ta_stamp, gs->q_ta.target_stamp) ||
         !stamp_reached(ta_us, slot->ta_stamp, gs->q_ta.target_stamp) ||
         !stamp_reached(fs_fw, slot->fs_stamp, gs->q_fs.target_stamp) ||
-        !stamp_reached(fs_us, slot->fs_stamp, gs->q_fs.target_stamp) ||
-        uma_comp != slot->uma_target)
+        !stamp_reached(fs_us, slot->fs_stamp, gs->q_fs.target_stamp))
         return 0;
 
     if (gs->inflight_count > 1u)
     {
+        if ((int64_t)(uma_comp - slot->uma_target) < 0)
+            return 0;
         return ring_passed(ta_rd, slot->ta_start, slot->ta_head, gs->q_ta.head, G15_QUEUE_CAP) &&
                ring_passed(fs_rd, slot->fs_start, slot->fs_head, gs->q_fs.head, G15_QUEUE_CAP) &&
                agxw_g15_boot_channel_passed(job->boot, AGXW_G15_CHANNEL_TA, slot->ta_ch_start,
@@ -2570,7 +2597,8 @@ static int render_receipt_complete(struct agxw_g17_job *job, struct agxw_g15_job
 
     uint32_t ta_wr = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_WRITE);
     uint32_t fs_wr = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_WRITE);
-    return ta_rd == slot->ta_head && ta_wr == slot->ta_head &&
+    return uma_comp == slot->uma_target &&
+           ta_rd == slot->ta_head && ta_wr == slot->ta_head &&
            fs_rd == slot->fs_head && fs_wr == slot->fs_head &&
            agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_TA) &&
            agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_FS);
@@ -2754,7 +2782,7 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
             bs->diag_words[3] = sc != NULL ? get64_unaligned_v(sc, 0x608u) : 0u; /* ta_end */
             bs->diag_words[4] = sc != NULL ? get64_unaligned_v(sc, 0x620u) : 0u; /* frag_start */
             bs->diag_words[5] = sc != NULL ? get64_unaligned_v(sc, 0x628u) : 0u; /* frag_end */
-            bs->diag_words[6] = get64_unaligned_v(ru->descriptor.mem.cpu, UMA_COMPLETED_OFF);
+            bs->diag_words[6] = get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF);
             bs->diag_words[7] = (head_slot->uma_target & 0xffffffffu) |
                                 ((uint64_t)get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP) << 32);
         }
@@ -2796,13 +2824,9 @@ int agxw_g15_job_retirement_proven(struct agxw_g17_job *job)
             get32_v(gs->compute_notifier.mem.cpu, NOTIFIER_CP_STAMP) != gs->q_cp.target_stamp)
             return 0;
     }
-    for (uint32_t k = 0; k < G15_UNITS; k++)
-    {
-        if (gs->render[k].uma_exposed &&
-            get64_unaligned_v(gs->render[k].descriptor.mem.cpu, UMA_COMPLETED_OFF) !=
-                gs->render[k].uma_submitted)
-            return 0;
-    }
+    if (gs->r_uma_exposed &&
+        get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF) != gs->r_uma_submitted)
+        return 0;
     if (gs->cp_inflight_count != 0u)
         return 0;
     if (gs->cp_exposed &&
@@ -2860,26 +2884,28 @@ int agxw_g15_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t ge
     if (!stamp_reached(fs_fw, want, gs->q_fs.target_stamp) ||
         !stamp_reached(fs_us, want, gs->q_fs.target_stamp))
         return 0;
-    for (uint32_t k = 0; k < G15_UNITS; k++)
-    {
-        if (gs->render[k].last_gen == generation && gs->render[k].uma_exposed &&
-            get64_unaligned_v(gs->render[k].descriptor.mem.cpu, UMA_COMPLETED_OFF) !=
-                gs->render[k].uma_submitted)
-            return 0;
-    }
+    if (gs->r_uma_exposed &&
+        (int64_t)(get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF) -
+                  (uint64_t)generation * 2u) < 0)
+        return 0;
     return 1;
 }
 
 int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes)
 {
-    /* Match Linux m3_params.rs default depth=1 on T6030/T6031: G15C dual-PB
-     * overlap without a single shared PB + pipe_free() gate can crash ASC
-     * firmware under concurrent TA/FS submission, while depth-1 at P8 (1380 MHz)
-     * already retires draws in ~0.4-0.7 ms (well inside the 8.33 ms 120 Hz budget). */
-    (void)job;
+    const struct agxw_g15_job_state *gs =
+        (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     (void)command;
     (void)bytes;
-    return 0;
+    if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
+        !job->boot->running || job->boot->faulted)
+        return 0;
+    /* Depth-4 hardware render pipelining on one shared PB manager (id=0, initbm
+     * already completed on generation 1) and one shared Render UMA manager (slot 33). */
+    return job->generation > 0u && gs->pb_exposed != 0u &&
+           gs->inflight_is_compute == 0u &&
+           gs->inflight_count > 0u && gs->inflight_count < g15_render_pipeline_limit(job) &&
+           gs->draw_ordinal < 0x00fffeffu;
 }
 
 int agxw_g15_job_can_pipeline_compute(const struct agxw_g17_job *job)
@@ -3001,11 +3027,13 @@ int agxw_g15_job_scrub(struct agxw_g17_job *job)
     uint64_t scrubbed_bytes = 0u;
     for (uint32_t k = 0; k < G15_UNITS; k++)
     {
-        gs->render[k].tpc_dirty = G15_TPC_BYTES;
-        gs->render[k].tilemap_dirty = G15_TILEMAP_BYTES;
+        if (gs->render[k].clean)
+            continue;
+        uint64_t tpc_bytes = gs->render[k].tpc_dirty;
+        uint64_t tm_bytes = gs->render[k].tilemap_dirty;
         scrub_render_pass(&gs->render[k]);
-        scrubbed_bytes += G15_TPC_BYTES + G15_TILEMAP_BYTES + 0x20000u + 0x4000u + 0x10000u +
-                          0x10000u + 3u * 0x4000u;
+        scrubbed_bytes += tpc_bytes + tm_bytes + 0x4000u + 0x4000u + 0x20000u + 0x4000u +
+                          0x10000u + SCENE_SIZE + 3u * 0x4000u;
     }
     for (uint32_t k = 0; k < G15_CP_UNITS; k++)
     {

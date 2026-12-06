@@ -2364,8 +2364,12 @@ static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out
         0xc170u, 0xc0f0u, 0xc0f8u, 0xc020u, 0xc028u, 0xc078u};
     out->power[0] = hw_read32(b, AGXW_G17_WINDOW_SGX, 0xe80000u);
     out->power[1] = hw_read32(b, AGXW_G17_WINDOW_SGX, 0xe80110u);
-    if ((out->power[0] & 0xffu) != 0xffu || (out->power[1] & 0xffu) != 0xffu)
+    if ((out->power[0] & 0xffu) != 0xffu || (out->power[1] & 0xffu) != 0xffu ||
+        b->config.is_g15c == 0u)
     {
+        /* On G17+, GFX1 idle power-gating can clock-gate the SGX core block
+         * while PMGR 0xe80000/0xe80110 still read 0xff, turning any live CPU
+         * MMIO read of SGX +0x21168 into an unrecoverable SError. */
         out->flags |= AGXW_G17_STOPPED_POWER_OFF;
         return;
     }

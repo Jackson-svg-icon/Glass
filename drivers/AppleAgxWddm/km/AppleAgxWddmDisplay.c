@@ -4422,7 +4422,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
          * path wake this worker. */
         if (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE || mpo_state.Enabled) {
             KeEnterCriticalRegion();
-            ExAcquirePushLockExclusive(&adapter->DeviceLock);
+            ExAcquirePushLockShared(&adapter->DeviceLock);
             if (!AgxwDisplayLive(adapter)) {
                 /* Producer S1 (I1.11): the keep sets its flags under this lock. */
                 live_lost = TRUE;
@@ -4547,7 +4547,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                 (VOID)InterlockedExchange(
                     &adapter->DisplayFirstFrameHoldPasses, 0);
             }
-            ExReleasePushLockExclusive(&adapter->DeviceLock);
+            ExReleasePushLockShared(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
         }
         if (live_lost) {

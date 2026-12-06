@@ -1200,8 +1200,8 @@ static void test_umd_registration(void)
           "the UMD is registered at the DX10 runtime index");
     check((AGXW_UMD_REGISTERED_INDEX_MASK & (1u << AGXW_UMD_INDEX_DX11)) != 0,
           "the UMD is registered at the DX11 runtime index");
-    check((AGXW_UMD_REGISTERED_INDEX_MASK & (1u << AGXW_UMD_INDEX_DX12)) == 0,
-          "no DX12 UMD is registered yet");
+    check((AGXW_UMD_REGISTERED_INDEX_MASK & (1u << AGXW_UMD_INDEX_DX12)) != 0,
+          "native DX12 UMD (AuroraD3D12) is registered at index 3");
     check(AGXW_UMD_INDEX_DX9 == 0 && AGXW_UMD_INDEX_DX10 == 1 &&
               AGXW_UMD_INDEX_DX11 == 2 && AGXW_UMD_INDEX_DX12 == 3,
           "the runtime indices match KMTUMDVERSION");

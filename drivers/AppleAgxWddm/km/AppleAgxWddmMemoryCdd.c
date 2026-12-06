@@ -3349,7 +3349,9 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     }
     set->Acquired = TRUE;
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
-    set->AcquiredUatGeneration = Adapter->UatMutationGeneration;
+    set->AcquiredUatGeneration =
+        ((Adapter->UatMutationGeneration & 0xffffffffULL) << 32) |
+        (AgxwG17RenderVmUatGenLocked(Adapter, VmId) & 0xffffffffULL);
     set->AcquiredShadowGeneration = Adapter->AllocationShadowLookupGeneration;
 #endif
     return STATUS_SUCCESS;
@@ -3406,7 +3408,9 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
      * skip the redundant full UAT re-walk while still validating primary refs
      * and copying standard primaries. */
     if (CheckMapping && Set->Acquired && Set->AcquiredUatGeneration != 0u &&
-        Set->AcquiredUatGeneration == Adapter->UatMutationGeneration &&
+        Set->AcquiredUatGeneration ==
+            (((Adapter->UatMutationGeneration & 0xffffffffULL) << 32) |
+             (AgxwG17RenderVmUatGenLocked(Adapter, Set->VmId) & 0xffffffffULL)) &&
         Set->AcquiredShadowGeneration == Adapter->AllocationShadowLookupGeneration) {
         walk_mappings = FALSE;
     }
@@ -3492,7 +3496,7 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
          * coexist with GPU writes to immutable G17PrimaryPool direct-scanout
          * pages; flip ordering is enforced by PrimaryWriteReferenceCount. */
     }
-    if (CheckMapping && (!Set->Acquired || Set->HasStandardPrimaryPages)) {
+    if (CheckMapping && !Set->Published && (!Set->Acquired || Set->HasStandardPrimaryPages)) {
         /* Validate every unique standard source once before any copy, then
          * copy each unique allocation once.  Deduplicating before ReadyLocked
          * avoids repeating the full-surface shadow walk once per page (which
