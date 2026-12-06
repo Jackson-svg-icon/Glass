@@ -9,12 +9,12 @@
  * translated M5 triangle payload and generation 1 retires, so every later
  * submit runs item 75's real check against a real retained job.
  *
- * The miniport's glue (km/AppleAgxWddmG17Render.c AgxwG17rPublish,
+ * The miniport's glue (km/AppleAgxWddmUnifiedRender.c AgxwG17rPublish,
  * AgxwG17rNoteRefusal, AgxwG17rPersistRefusal) is mirrored by km_publish /
  * km_note / km_flush below, call for call, over the production refusal core
  * (agxw_g17_refusal_account) and the production DDI journal ring. Each "boot"
- * writes what the miniport would persist: journal.bin (AgxwG17DdiJournal),
- * registry.txt (AgxwG17RefusalRecord=b:, AgxwG17RefusalCount=d:) and
+ * writes what the miniport would persist: journal.bin (AgxwDdiJournal),
+ * registry.txt (AgxwRefusalRecord=b:, AgxwRefusalCount=d:) and
  * record.bin, plus expect.txt for run.py.
  *
  * usage: e2e <output-directory> [bundle.bin]
@@ -58,7 +58,7 @@ struct sim_boot
     struct agxw_g17_refusal_record persisted;
     uint32_t persisted_count;
     uint32_t record_writes, count_writes, flushes;
-    int keep_payload; /* AgxwG17PersistRefusedPayload read at render start */
+    int keep_payload; /* AgxwPersistRefusedPayload read at render start */
     FILE *expect;
 };
 
@@ -165,12 +165,12 @@ static void boot_end(void)
     snprintf(path, sizeof(path), "%s/%s/registry.txt", out_dir, sb.name);
     f = fopen(path, "w");
     if (sb.have_record)
-        hexline(f, "AgxwG17RefusalRecord", 'b', (const uint8_t *)&sb.persisted, sizeof(sb.persisted));
+        hexline(f, "AgxwRefusalRecord", 'b', (const uint8_t *)&sb.persisted, sizeof(sb.persisted));
     if (sb.have_count)
     {
         uint8_t le4[4] = {(uint8_t)sb.persisted_count, (uint8_t)(sb.persisted_count >> 8),
                           (uint8_t)(sb.persisted_count >> 16), (uint8_t)(sb.persisted_count >> 24)};
-        hexline(f, "AgxwG17RefusalCount", 'd', le4, 4);
+        hexline(f, "AgxwRefusalCount", 'd', le4, 4);
     }
     fclose(f);
     if (sb.have_record)
@@ -655,7 +655,7 @@ static void boot_e(void)
     boot_end();
 }
 
-/* L2: without AgxwG17PersistRefusedPayload the record keeps no command bytes. */
+/* L2: without AgxwPersistRefusedPayload the record keeps no command bytes. */
 static void boot_f(void)
 {
     struct agxw_g17_uapi_cmd_render c;
@@ -685,7 +685,7 @@ static void boot_f(void)
     e = &sb.journal.entries[0];
     check(e->ddi == AGXW_G17_DDI_START && (e->detail & AGXW_G17_DDI_START_REFUSED_PAYLOAD) == 0u,
           "payload_off: the START line says the switch was off");
-    end("payload switch absent (AgxwG17PersistRefusedPayload) | no payload bytes; status, detail, sizes, hash");
+    end("payload switch absent (AgxwPersistRefusedPayload) | no payload bytes; status, detail, sizes, hash");
     boot_end();
 }
 

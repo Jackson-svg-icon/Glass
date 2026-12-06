@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Decode AgxwG17JobTrace (struct agxw_g17_job_trace) as JSON.
+/* Decode AgxwJobTrace (struct agxw_g17_job_trace) as JSON.
  * usage: decode-job-trace <trace.bin>
  * Fixed-width fields only, so the Windows ARM64 layout equals the host
  * layout; magic, version and size are checked. */

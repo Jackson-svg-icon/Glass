@@ -3,7 +3,7 @@
  * J813 G17 paging replay through the production DxgkDdiBuildPagingBuffer
  * (AgxwBuildPagingBuffer), on ARM64 under QEMU TCG. The whole miniport is
  * linked (build-macos.sh's source list) except the G17 firmware session
- * (km/AppleAgxWddmG17.c), which this file replaces with a retained, running,
+ * (km/AppleAgxWddmUnifiedGpu.c), which this file replaces with a retained, running,
  * hardware-free session. Kernel services are kstubs.c.
  *
  * The adapter is brought up by the same calls AddDevice and the G17 render
@@ -78,7 +78,7 @@ static void note_hex(const char *what, uint64_t v)
     kx_say("\n");
 }
 
-/* ---- the G17 session (replaces km/AppleAgxWddmG17.c) ---------------------------- */
+/* ---- the G17 session (replaces km/AppleAgxWddmUnifiedGpu.c) ---------------------------- */
 
 static struct {
     struct agxw_g17_boot boot;
@@ -475,7 +475,7 @@ static ULONG reg_or(const WCHAR *name, ULONG dflt)
 
 static const struct agxw_g17_ddi_journal *journal(void)
 {
-    struct kx_value *x = kx_find_value(L"AgxwG17DdiJournal");
+    struct kx_value *x = kx_find_value(L"AgxwDdiJournal");
     if (x == NULL || x->size != sizeof(struct agxw_g17_ddi_journal))
         return NULL;
     return (const struct agxw_g17_ddi_journal *)x->data;

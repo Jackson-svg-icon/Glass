@@ -17,7 +17,7 @@ def mac(t,n):
  return m.group(0)
 def main():
  a=argparse.ArgumentParser();a.add_argument('--out',type=pathlib.Path,required=True);x=a.parse_args();o=x.out.resolve();o.mkdir(parents=True,exist_ok=False);(o/'cases').mkdir()
- c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[k/'AppleAgxWddmG17Render.c',k/'AppleAgxWddm.h',c/'agxw_kmd_wait.h',H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmG17.c',c/'agxw_g17_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_g17_boot.h']
+ c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[k/'AppleAgxWddmUnifiedRender.c',k/'AppleAgxWddm.h',c/'agxw_kmd_wait.h',H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmUnifiedGpu.c',c/'agxw_g17_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_g17_boot.h']
  before={str(p):pin(p) for p in inputs}
  # Source fact: in AgxwStartDevice the unified preflight runs, and returns on
  # refusal, before any once-per-boot marker claim. (Boot 157's same-boot
@@ -25,7 +25,7 @@ def main():
  sd=fn((k/'AppleAgxWddm.c').read_text(),'AgxwStartDevice');pi=sd.index('AgxwJ813UnifiedPreflight(');ri=sd.index('if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;')
  assert pi<ri<sd.index('AgxwClaimStartDeviceMarker('),'preflight refusal must precede the marker claim'
  ht=(k/'AppleAgxWddm.h').read_text();(o/'transaction-kmd.inc').write_text('\n'.join([fn(ht,n) for n in ['AgxwKmdWaitBegin','AgxwKmdWaitExpired','AgxwKmdWaitStep','AgxwKmdWaitDone']]+[fn((k/'AppleAgxWddm.c').read_text(),n) for n in ['AgxwJ813StartFailedAfterArm','AgxwG17BackendStart','AgxwJ813StopUnified']]))
- (o/'transaction-platform.inc').write_text(fn((k/'AppleAgxWddmG17.c').read_text(),'AgxwG17SessionStopRetained'))
+ (o/'transaction-platform.inc').write_text(fn((k/'AppleAgxWddmUnifiedGpu.c').read_text(),'AgxwG17SessionStopRetained'))
  # M4: the actual TDR handler choice and both TDR DDIs, each cut right after its
  # handler guard; the G14 remainder (AgxwTryFullGpuRestart, AgxwRestartAscCpuRetained,
  # the second firmware handoff) is replaced by a sentinel that records it was reached.
@@ -43,7 +43,7 @@ def main():
  (o/'transaction-tdr.inc').write_text('\n'.join(tdr)+'\n')
  kc='\n'.join(q.read_text() for q in sorted(k.glob('*.c')))
  assert len(re.findall(r'\bAgxwTryFullGpuRestart\(',mt))==2 and len(re.findall(r'\bAgxwRestartAscCpuRetained\(',kc))==2,'ASC restart reachable only through AgxwRestartFromTimeout'
- rt=fn((k/'AppleAgxWddmG17Render.c').read_text(),'AgxwG17RenderTimeout');assert not re.search(r'\bAgxw\w*(?:Asc|Firmware|Restart)\w*\(',rt),'the G17 timeout handler touches no ASC or firmware'
+ rt=fn((k/'AppleAgxWddmUnifiedRender.c').read_text(),'AgxwG17RenderTimeout');assert not re.search(r'\bAgxw\w*(?:Asc|Firmware|Restart)\w*\(',rt),'the G17 timeout handler touches no ASC or firmware'
  bt=(c/'agxw_g17_boot.c').read_text();(o/'transaction-boot.inc').write_text('\n'.join([mac(bt,n) for n in ['BACKSTOP','STOP_WAIT_US','STOP_STEP_US']]+[fn(bt,n) for n in ['ticks','wait_elapsed_us','wait_expired','wait_record','wait_done','wait_timeout','cpu_stop_all','agxw_g17_boot_stop_retained']]))
  cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve();before[str(cc)]=pin(cc)
  cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]

@@ -25,8 +25,8 @@
 #include <wchar.h>
 
 #include "agxw_contract.h"
-#include "agxw_j813_admission.h"
-#include "agxw_j813_resources.h"
+#include "agxw_unified_admission.h"
+#include "agxw_unified_resources.h"
 #include "agxw_g17_boot.h"
 #include "agxw_kmd_wait.h"
 #include "agxw_lifecycle.h"
@@ -469,7 +469,7 @@ static NTSTATUS ZwCreateKey(HANDLE *k, ULONG access, OBJECT_ATTRIBUTES *o, ULONG
     (void)access, (void)title, (void)cls;
     if (o->RootDirectory != NULL ||
         wcscmp(o->ObjectName->Buffer,
-               L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmJ813Remove") != 0)
+               L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmUnifiedRemove") != 0)
         return STATUS_INVALID_PARAMETER;
     remove_key_creates++;
     remove_key_volatile = options == REG_OPTION_VOLATILE;
@@ -503,7 +503,7 @@ static int AgxwReadStartMode(PDEVICE_OBJECT p) { (void)p; return 2; /* AGXW_STAR
 static BOOLEAN AgxwReadDriverKeyDword(PDEVICE_OBJECT p, const wchar_t *name, ULONG *v)
 {
     (void)p;
-    if (wcscmp(name, L"AgxwJ813UnifiedArm") != 0 || reg_unified_arm == 0) return FALSE;
+    if (wcscmp(name, L"AgxwUnifiedArm") != 0 || reg_unified_arm == 0) return FALSE;
     *v = reg_unified_arm;
     return TRUE;
 }
@@ -536,20 +536,20 @@ static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT p, ULONG which, ULONG acc
 static NTSTATUS ZwSetValueKey(HANDLE k, UNICODE_STRING *n, ULONG t, ULONG type, PVOID d, ULONG bytes)
 {
     (void)k, (void)t;
-    if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwJ813UnifiedAdmissionV1") == 0 && bytes >= 20) {
+    if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwUnifiedAdmissionV1") == 0 && bytes >= 20) {
         v1_writes++;
         memcpy(&v1_blocked, (uint8_t *)d + 12, 4);
         memcpy(&v1_status, (uint8_t *)d + 16, 4);
         event("REG:AdmissionV1");
     }
-    if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwJ813UnifiedRemoveV1") == 0 &&
+    if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwUnifiedRemoveV1") == 0 &&
         bytes <= sizeof(remove_record.data)) {
         remove_record.writes++;
         remove_record.in_volatile_key = k == &remove_key_handle && remove_key_volatile;
         wcsncpy(remove_record.name, n->Buffer, 63);
         memcpy(remove_record.data, d, bytes);
         remove_record.bytes = bytes;
-        event("REG:AgxwJ813UnifiedRemoveV1");
+        event("REG:AgxwUnifiedRemoveV1");
     }
     return STATUS_SUCCESS;
 }
@@ -557,9 +557,9 @@ static NTSTATUS ZwFlushKey(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static int arm_stuck, arm_reads, arm_deletes, dcp_arm_deletes;
 #define J813_UNIFIED_ARM_VALUE AGXW_J813_UNIFIED_ARM
-#define J813_DCP_SESSION_ARM_VALUE 0x44313344u /* an accepted session arm (agxw_j813_admission.c) */
+#define J813_DCP_SESSION_ARM_VALUE 0x44313344u /* an accepted session arm (agxw_unified_admission.c) */
 static void AgxwJ813DeleteDcpArms(PAGXW_ADAPTER a) { (void)a; dcp_arm_deletes++; reg_dcp_session_arm = 0; event("dcp-arms-deleted"); }
-/* AppleAgxWddmG17.c AgxwG17ConsumeStartArm, modelled below the include. */
+/* AppleAgxWddmUnifiedGpu.c AgxwG17ConsumeStartArm, modelled below the include. */
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expected);
 
 /* ---- modelled environment of the extracted bodies -------------------------------- */
@@ -857,14 +857,14 @@ static PAGXW_ADAPTER add_device(void)
     check(NT_SUCCESS(s) && ctx != NULL, "AddDevice succeeds");
     return (PAGXW_ADAPTER)ctx;
 }
-/* AgxwJ813UnifiedRemoveV1: written once, in the VOLATILE key
- * HKLM\SYSTEM\CurrentControlSet\Control\AppleAgxWddmJ813Remove, 'J13R' v1,
+/* AgxwUnifiedRemoveV1: written once, in the VOLATILE key
+ * HKLM\SYSTEM\CurrentControlSet\Control\AppleAgxWddmUnifiedRemove, 'J13R' v1,
  * 32 bytes, claim released, the two times (information); after the display
  * remove released the claim and before the context is freed. */
 static int remove_record_ok(void)
 {
     struct { ULONG magic, version, bytes, claim; ULONGLONG st, it; } r;
-    const char *reg = strstr(events, "REG:AgxwJ813UnifiedRemoveV1");
+    const char *reg = strstr(events, "REG:AgxwUnifiedRemoveV1");
     const char *fin = strstr(events, "REMOVE:flip-finalize"), *fr = strstr(events, "FREE:adapter");
     if (remove_record.writes != 1 || !remove_record.in_volatile_key || remove_record.bytes != sizeof(r) ||
         !reg || !fin || !fr || !(fin < reg && reg < fr))
@@ -1057,7 +1057,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     check(freed_adapter.freed && has("FREE:adapter"), "the context is freed");
     check(driver_object_refs == 0 && pdo_refs == 0, "no pin: no arm was consumed");
     check(remove_record_ok(),
-          "the runner's proof: AgxwJ813UnifiedRemoveV1 written once, after the claim release, "
+          "the runner's proof: AgxwUnifiedRemoveV1 written once, after the claim release, "
           "before the free, stamped with this boot's start");
     /* The runner now writes the arm, then restarts the device. */
     reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = J813_DCP_SESSION_ARM_VALUE;
@@ -1101,7 +1101,7 @@ static void same_context_restart(const char *dir)
     check(arm_reads == 0 && reg_unified_arm == J813_UNIFIED_ARM_VALUE && hw_touches == 0,
           "fail-safe: the arm is not consumed; no hardware");
     check(remove_record.writes == 0,
-          "no AgxwJ813UnifiedRemoveV1 this boot: the runner can tell the context was reused");
+          "no AgxwUnifiedRemoveV1 this boot: the runner can tell the context was reused");
     snprintf(extra, sizeof(extra), "\"first_status\":%d,\"restart_status\":%d", (int)s1, (int)s2);
     save(dir, "same_context_restart_refused", extra);
 }

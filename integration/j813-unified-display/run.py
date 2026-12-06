@@ -37,11 +37,11 @@ def main():
         q=out/f'{name}.c';q.write_text('#include "shim.h"\n'+text);compiled.append(str(q))
     h=mu/'Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe/AuraJ813UnifiedDisplay.h';bind(h)
     assert '#define AURA_J813_UNIFIED_DISPLAY_MARKER  "aura,windows-unified-display-v1"' in h.read_text(),'marker name drift'
-    p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c';bind(p)
-    # The no-producer gate in AppleAgxWddmJ813.c uses the driver's own owner predicate.
+    p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c';bind(p)
+    # The no-producer gate in AppleAgxWddmUnified.c uses the driver's own owner predicate.
     owner=function((R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h').read_text(),'AgxwIsJ813UnifiedOwner')
     q=out/'kmd.c';q.write_text('#include "shim.h"\n'+owner+re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M));compiled.append(str(q))
-    p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17.c';bind(p);g=p.read_text()
+    p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c';bind(p);g=p.read_text()
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h';bind(p);h=p.read_text()
     def declaration(text,start):
         a=text.index(start);b=text.index('};',a)+2;return text[a:b]
@@ -56,10 +56,10 @@ def main():
     (out/'setter.inc').write_text(display[begin:end]+'\n'+function(display,'AppleDisplayLibrarySetJ813ResourceInventory'))
     p=R/'drivers/AppleDisplay/AppleDisplayDirectCore.c';bind(p);text=p.read_text();start=text.index('static const struct asi_j813_range j813_windows');end=text.index('\n};',start)+3
     q=out/'display-resources.c';q.write_text('#include "shim.h"\n'+text[start:end]+'\n'+function(text,'asi_j813_resources_validate'));compiled.append(str(q))
-    p=R/'drivers/AppleAgxWddm/core/agxw_j813_resources.c';bind(p);compiled.append(str(p))
+    p=R/'drivers/AppleAgxWddm/core/agxw_unified_resources.c';bind(p);compiled.append(str(p))
     # Stage E: the preflight's per-blocker admission.
-    p=R/'drivers/AppleAgxWddm/core/agxw_j813_admission.c';bind(p);compiled.append(str(p))
-    p=R/'drivers/AppleAgxWddm/core/agxw_j813_noprod.c';bind(p);compiled.append(str(p))
+    p=R/'drivers/AppleAgxWddm/core/agxw_unified_admission.c';bind(p);compiled.append(str(p))
+    p=R/'drivers/AppleAgxWddm/core/agxw_unified_noprod.c';bind(p);compiled.append(str(p))
     includes={str(HERE),str(out)}
     for p in (R/'drivers').rglob('*.h'):
         includes.add(str(p.parent))
@@ -93,7 +93,7 @@ def main():
     assert walks['memory-17']['code']=='too-many-memory' and walks['memory-17']['first_bad_index']==32,walks
     assert walks['partial-65']['code']=='partial-count-above-64' and walks['partial-65']['partials']==65,walks
     # Mutants of the core walk (RESOURCE-WALK-FAILURES.md): each must make the real list fail.
-    core=R/'drivers/AppleAgxWddm/core/agxw_j813_resources.c';core_text=core.read_text();mutants=[]
+    core=R/'drivers/AppleAgxWddm/core/agxw_unified_resources.c';core_text=core.read_text();mutants=[]
     for name,old_text,new_text in [
         ('walk-count-16','    entries = rd32(list + 16);\n',
          '    entries = rd32(list + 16);\n    if (entries != AGXW_J813_UNIFIED_RESOURCES) return -1;\n'),
@@ -115,7 +115,7 @@ def main():
     # source inspection guards accidental legacy G17R startup changes.
     current=(R/'drivers/AppleAgxWddm/km/AppleAgxWddm.c').read_text();bind(R/'drivers/AppleAgxWddm/km/AppleAgxWddm.c')
     assert 'if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;' in current
-    assert 'return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;' in (R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c').read_text()
+    assert 'return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;' in (R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c').read_text()
     manifest={'result':'PASS','hardware_qualified':False,'full_enabled':False,'cases':results,'mutants':mutants,'walk_records':walks,'commands':commands,'sources':sources,'limits':['OS ADT/RAM/registry/CM descriptors modeled; complete owning Mu/KMD/parser/setter bodies compiled.','Actual AML compiled; OS enumeration/resource translation remains hardware gate.','No GPU/DCP MMIO or primary ownership/cadence claim.'],'artifacts':{str(p.relative_to(out)):digest(p) for p in out.rglob('*') if p.is_file()}}
     (out/'result.json').write_text(json.dumps(manifest,indent=2)+'\n');print(json.dumps({'result':'PASS','cases':len(results),'sources':len(sources)}))
 if __name__=='__main__':main()

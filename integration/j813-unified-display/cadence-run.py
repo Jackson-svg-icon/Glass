@@ -7,7 +7,7 @@ AgxwStartDisplayFlip as a stub; quiesce-e2e extracts only AgxwDisplayCapsMatchBa
 workflow. It extracts the ACTUAL bodies from km/AppleAgxWddmDisplay.c (the flip start, GetScanLine, the vsync
 timer callback and worker, the D590 completion callback and drain with their helpers) plus
 AgxwIsJ813UnifiedOwner and AgxwDisplayAccountWait from km/AppleAgxWddm.h, builds the adapter struct from the
-real AGXW_ADAPTER field declarations, and compiles them with the actual core/agxw_j813_cadence.c and the
+real AGXW_ADAPTER field declarations, and compiles them with the actual core/agxw_unified_cadence.c and the
 display core's AppleDisplayModeCore.c (for the refresh and period the core hands the KMD). Modeled: the
 dxgkrnl callbacks, the v3 DCP interface, pool, timer and work-queue effects, the admission-trace write.
 
@@ -138,7 +138,7 @@ def main():
     (o / 'cases').mkdir()
     c, k, d = R / 'drivers/AppleAgxWddm/core', R / 'drivers/AppleAgxWddm/km', R / 'drivers/AppleDisplay'
     inputs = [H / 'cadence-e2e.c', H / 'cadence-run.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
-              k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddm.h', c / 'agxw_j813_cadence.c', c / 'agxw_j813_admission.h',
+              k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddm.h', c / 'agxw_unified_cadence.c', c / 'agxw_unified_admission.h',
               c / 'agxw_profile.h', c / 'agxw_startmode.h', c / 'agxw_contract.h', d / 'AppleDisplayGpuInterface.h',
               d / 'AppleDisplayModeCore.c', d / 'AppleDisplayModeCore.h', d / 'AppleDisplay.c',
               d / 'AppleDisplayDirectSessionCore.h']
@@ -189,7 +189,7 @@ def main():
 
     cc = pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
     before[str(cc)] = pin(cc)
-    srcs = [H / 'cadence-e2e.c', c / 'agxw_j813_cadence.c', d / 'AppleDisplayModeCore.c']
+    srcs = [H / 'cadence-e2e.c', c / 'agxw_unified_cadence.c', d / 'AppleDisplayModeCore.c']
     cmd = build(o, 'workflow', cc, o, srcs)
     p = subprocess.run([str(o / 'workflow'), str(o / 'cases'), 'all'], capture_output=True, text=True)
     (o / 'workflow.log').write_text(p.stdout + p.stderr)

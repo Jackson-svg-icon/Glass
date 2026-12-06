@@ -1217,9 +1217,9 @@ static void compute_routing(void)
           "type 2: STATUS_NOT_SUPPORTED, CMD_TYPE (F1)");
     check(s4 == STATUS_INVALID_PARAMETER, "a render with vdm barrier 1: STATUS_INVALID_PARAMETER");
     check(!arm, "nothing queued or published: no poll armed");
-    check(reg_dword(L"AgxwG17RefusalCount", &count) && count == 2u,
-          "AgxwG17RefusalCount = 2: the two compute refusals, not the type or render framing ones");
-    rec = kx_find_value(L"AgxwG17RefusalRecord");
+    check(reg_dword(L"AgxwRefusalCount", &count) && count == 2u,
+          "AgxwRefusalCount = 2: the two compute refusals, not the type or render framing ones");
+    rec = kx_find_value(L"AgxwRefusalRecord");
     check(rec != NULL && rec->size == sizeof(struct agxw_g17_refusal_record) &&
               ((const struct agxw_g17_refusal_record *)rec->data)->job_check == AGXW_G17_JOB_CHECK_COMPUTE &&
               ((const struct agxw_g17_refusal_record *)rec->data)->step == AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER &&
@@ -1228,7 +1228,7 @@ static void compute_routing(void)
               ((const struct agxw_g17_refusal_record *)rec->data)->fence == 0x7001u &&
               ((const struct agxw_g17_refusal_record *)rec->data)->command[0] == UINT64_C(0x2000000040) &&
               ((const struct agxw_g17_refusal_record *)rec->data)->command_bytes == 8u + 128u,
-          "AgxwG17RefusalRecord: the compute before render (job_check 6, step 15, status 0x7000, fence, stream "
+          "AgxwRefusalRecord: the compute before render (job_check 6, step 15, status 0x7000, fence, stream "
           "base, 136 bytes received)");
     end_case("COMPUTE through the production AgxwG17RenderSubmitLocked: no render job, framing, type, render",
              "NOT_SUPPORTED / INVALID_PARAMETER / NOT_SUPPORTED / INVALID_PARAMETER");
@@ -1236,7 +1236,7 @@ static void compute_routing(void)
 
 /* ---- QueryAdapterInfo (0.20.3.0, design A0 H-U2) ---------------------------------------------------------- */
 
-#define QAI_JOURNAL L"AgxwG17DdiJournal"
+#define QAI_JOURNAL L"AgxwDdiJournal"
 #define QAI_PROBE L"AgxwCapsProbeResult"
 
 /* The harness entry itself: the DDI's guards hold on the replay's started adapter, AgxwQueryAdapterInfo answers,

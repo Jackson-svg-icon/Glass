@@ -24,8 +24,8 @@
 
 #include "AppleAgxWddm.h"
 #include "AppleAgxWddmFlipSwitch.h"
-#include "agxw_j813_snapshot_copy.h"
-#include "agxw_j813_refill_origin.h"
+#include "agxw_unified_snapshot_copy.h"
+#include "agxw_unified_refill_origin.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
 #include "AppleDcpIomfbV26Core.h"
@@ -689,15 +689,15 @@ static VOID AgxwDisplaySnapshotTelemetryWorker(_In_ PVOID Context)
                     KEY_SET_VALUE, &key))) {
                 UNICODE_STRING name;
                 if (do_v1) {
-                    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV1");
+                    RtlInitUnicodeString(&name, L"AgxwSnapshotCopyV1");
                     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &v1, sizeof(v1));
-                    RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV1");
+                    RtlInitUnicodeString(&name, L"AgxwRefillOriginV1");
                     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &o1, sizeof(o1));
-                    RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV2");
+                    RtlInitUnicodeString(&name, L"AgxwRefillOriginV2");
                     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &o2, sizeof(o2));
                 }
                 if (do_v2) {
-                    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV2");
+                    RtlInitUnicodeString(&name, L"AgxwSnapshotCopyV2");
                     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &v2, sizeof(v2));
                 }
                 ZwClose(key);
@@ -3187,7 +3187,7 @@ static VOID AgxwDisplayStageSnapshotTelemetry(
         ExQueueWorkItem(&tel->WorkItem, DelayedWorkQueue);
 }
 
-/* Producer S1 (D3): AgxwJ813SnapshotCopyV2 (core/agxw_j813_snapshot_copy.h),
+/* Producer S1 (D3): AgxwSnapshotCopyV2 (core/agxw_unified_snapshot_copy.h),
  * V1 as last written plus the park and completion counters; staged onto
  * DelayedWorkQueue at most once a second so the flip worker never stalls on
  * registry I/O. */

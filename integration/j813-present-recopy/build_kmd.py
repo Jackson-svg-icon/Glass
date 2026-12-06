@@ -23,10 +23,10 @@ HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'A
                   'AgxwDiagnosticsLevel', 'AgxwKmdWaitBegin', 'AgxwKmdWaitExpired', 'AgxwKmdWaitStep',
                   'AgxwKmdWaitDone'}
 MEMORY_REAL = ['AgxwStandardSnapshotAccount']
-CORE_INCLUDES = ['agx_time.h', 'agxw_j813_snapshot_copy.h', 'agxw_j813_snapshot_slot.h', 'agxw_contract.h', 'agxw_completion.h', 'agxw_clock.h', 'agxw_cdd_copy.h',
-                 'agxw_kmd_wait.h', 'agxw_j813_admission.h', 'agxw_memory.h', 'agxw_startmode.h',
-                 'agxw_resources.h', 'agxw_j813_resources.h', 'agxw_lifecycle.h', 'agxw_profile.h']
-ORIGIN_INCLUDES = ['agxw_j813_refill_origin.h']
+CORE_INCLUDES = ['agx_time.h', 'agxw_unified_snapshot_copy.h', 'agxw_unified_snapshot_slot.h', 'agxw_contract.h', 'agxw_completion.h', 'agxw_clock.h', 'agxw_cdd_copy.h',
+                 'agxw_kmd_wait.h', 'agxw_unified_admission.h', 'agxw_memory.h', 'agxw_startmode.h',
+                 'agxw_resources.h', 'agxw_unified_resources.h', 'agxw_lifecycle.h', 'agxw_profile.h']
+ORIGIN_INCLUDES = ['agxw_unified_refill_origin.h']
 DEF = re.compile(r'(?m)^(?:static\s+|FORCEINLINE\s+|__forceinline\s+|inline\s+)*'
                  r'[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\(([^;{}]*?)\)\s*\{')
 
@@ -193,8 +193,8 @@ def build(out, rev=None, extra_kmd_flags=(), mutate=()):
     jobs += [(dcp, s, s.stem + '.o') for s in display_cores()]
     jobs += [(dcp + ['-I', str(R / 'drivers/AppleAgxGpu/cores/agx-time-core')],
               R / 'drivers/AppleAgxGpu/cores/agx-time-core/agx_time.c', 'agx_time.o')]
-    jobs += [(kmd, D / 'core' / 'agxw_j813_cadence.c', 'agxw_j813_cadence.o')] if \
-        (D / 'core' / 'agxw_j813_cadence.c').exists() else []
+    jobs += [(kmd, D / 'core' / 'agxw_unified_cadence.c', 'agxw_j813_cadence.o')] if \
+        (D / 'core' / 'agxw_unified_cadence.c').exists() else []
     objs, cmds = [], []
     for flags, src, obj in jobs:
         cmd = flags + [str(src), '-o', str(out / obj)]

@@ -4,10 +4,10 @@
  *
  * The eighth program, lost (item 4, the lost-session exits). run.py builds
  * out/gen-lost.c: fence-shim.h, this file's MODEL part, the real types and
- * constants of km/AppleAgxWddmG17Render.c, this file's STUBS part, the REAL
+ * constants of km/AppleAgxWddmUnifiedRender.c, this file's STUBS part, the REAL
  * code of every loss site, the loss helpers, the service, NotifyHeads and the
- * reset (km/AppleAgxWddmG17Render.c) and AgxwG17SessionGpuOffLocked
- * (km/AppleAgxWddmG17.c), copied unchanged, then this file's CASES part. It
+ * reset (km/AppleAgxWddmUnifiedRender.c) and AgxwG17SessionGpuOffLocked
+ * (km/AppleAgxWddmUnifiedGpu.c), copied unchanged, then this file's CASES part. It
  * links the real core/agxw_g17_boot.c (the stop, its readback, the power-off)
  * and core/agxw_vm.c (the fence ring).
  *
@@ -57,7 +57,7 @@ typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING, 
 #define REG_BINARY 3u
 #define REG_DWORD 4u
 
-/* The platform as AgxwG17SessionGpuOffLocked reads it (km/AppleAgxWddmG17.c). */
+/* The platform as AgxwG17SessionGpuOffLocked reads it (km/AppleAgxWddmUnifiedGpu.c). */
 struct agxw_g17_platform {
     struct agxw_g17_boot boot;
     volatile LONG dead;
@@ -370,7 +370,7 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
     (void)Adapter; (void)Result;
     lm.persist_calls++;
     if (Job != NULL)
-        lm.persisted_job = Job; /* G17.c:1681: p->job = Job, then AgxwG17JobTrace is written from p->job */
+        lm.persisted_job = Job; /* G17.c:1681: p->job = Job, then AgxwJobTrace is written from p->job */
 }
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical)
 {
@@ -1562,7 +1562,7 @@ static void c2_handoff_of_walked_succeeds(void)
            (long)lst.WalkedHandOffsRefused, lm.completed);
 }
 
-/* Item 50 counts: flush writes zero retired/refused and records AgxwG17HandOffSwitches. */
+/* Item 50 counts: flush writes zero retired/refused and records AgxwHandOffSwitches. */
 static void c3_item50_counts_written(void)
 {
     long long retired, refused, switches;
@@ -1575,9 +1575,9 @@ static void c3_item50_counts_written(void)
     lretire(2);
     ldestroy(2);
     lflush();
-    retired = lreg("AgxwG17WalkedSlotsRetired");
-    refused = lreg("AgxwG17WalkedHandOffsRefused");
-    switches = lreg("AgxwG17HandOffSwitches");
+    retired = lreg("AgxwWalkedSlotsRetired");
+    refused = lreg("AgxwWalkedHandOffsRefused");
+    switches = lreg("AgxwHandOffSwitches");
     WCHECK(retired == 0 && refused == 0 && switches == 1,
            "Item 50 counts: flush writes WalkedSlotsRetired=0, WalkedHandOffsRefused=0, HandOffSwitches=1 "
            "(%lld, %lld, %lld)", retired, refused, switches);
@@ -1803,7 +1803,7 @@ static void k1_counts_written(void)
     static const struct { const char *name; long long want; } want[] = {
         {"AgxwRefusedFenceSeen", 5}, {"AgxwRefusedFenceCompleted", 3}, {"AgxwRefusedFenceCovered", 1},
         {"AgxwRefusedFenceLateSilenced", 1}, {"AgxwRefusedFenceOverflow", 0}, {"AgxwSubmitOutOfOrder", 2},
-        {"AgxwJ813NoProducerRefused", 9}, {"AgxwG17BindsDroppedRefused", 1}};
+        {"AgxwNoProducerRefused", 9}, {"AgxwBindsDroppedRefused", 1}};
     unsigned ok = 0;
 
     lbegin("k1_counts_written");

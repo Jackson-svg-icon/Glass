@@ -129,7 +129,8 @@ _Static_assert(sizeof(struct agxw_context_private) == 24, "agreement: context pr
  * ------------------------------------------------------------------------- */
 #define AGXW_J813_USER_START UINT64_C(0x0000000000004000)
 #define AGXW_J813_USER_END ((UINT64_C(1) << 42) - UINT64_C(0x8000))
-#define AGXW_J813_USC_EXEC_BASE UINT64_C(0x0000010000000000)
+#define AGXW_42BIT_USC_EXEC_BASE UINT64_C(0x0000010000000000)
+#define AGXW_J813_USC_EXEC_BASE AGXW_42BIT_USC_EXEC_BASE
 #define AGXW_J813_USC_WINDOW_SIZE (UINT64_C(1) << 32)
 
 _Static_assert((AGXW_J813_USC_EXEC_BASE & (AGXW_J813_USC_WINDOW_SIZE - 1u)) == 0,
@@ -170,7 +171,7 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  * when exactly AGXW_AGREE_SWITCH_ON ('J13F'). No machine-wide environment
  * variable is ever part of this agreement.
  *
- *   AgxwJ813FirstDrawLift  kernel: GPU submits on the combined adapter pass
+ *   AgxwFirstDrawLift  kernel: GPU submits on the combined adapter pass
  *                          the no-producer refusal (off: refused).
  *   AgxwFirstDrawUmd       DLL: dwm.exe may get a device (one per boot).
  *   AgxwFirstDrawTest      DLL: the process whose image base name is
@@ -188,7 +189,7 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  *                          AgxwFirstDrawUmd and its per-boot latch.
  *   AgxwFirstDrawPresent   DLL: the real present path (off: look only).
  *   AgxwFirstDrawLog       DLL (REG_SZ): the DLL's log file.
- *   AgxwJ813SnapshotSlotCache  kernel start parameter (DWORD 1), not a switch.
+ *   AgxwSnapshotSlotCache  kernel start parameter (DWORD 1), not a switch.
  *   HK_WIN32_COMPLETION_TRACKING  Mesa build-time switch, not a driver-key
  *                          value: set by build-windows.sh from
  *                          HONEYKRISP_COMPLETION_TRACKING (hk_cmd_pool.h),

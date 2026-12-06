@@ -13,7 +13,7 @@
  * the display core rounds to the nearest, 166667.) The product of two
  * 32-bit values fits in 64 bits. Zero in either input is refused.
  */
-#include "agxw_j813_admission.h"
+#include "agxw_unified_admission.h"
 
 int agxw_j813_cadence_matches(uint32_t period_100ns, uint32_t refresh_millihz)
 {

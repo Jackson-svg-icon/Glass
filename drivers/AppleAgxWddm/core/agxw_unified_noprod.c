@@ -4,11 +4,11 @@
  * FAILURES.md FP15): the kind of a submit refused in the no-GPU-producer
  * state. Counting only: every kind is refused. Layouts are read as bytes so
  * this file builds without the contract or uapi headers; the KMD ties the
- * offsets to the real structs (km/AppleAgxWddmJ813.c static asserts).
+ * offsets to the real structs (km/AppleAgxWddmUnified.c static asserts).
  */
 #include <stddef.h>
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 
 #define AGXW_J813_NP_HEADER_BYTES 8u    /* struct ntasi_kmd_uapi_cmd_header */
 #define AGXW_J813_NP_CMD_RENDER 0u      /* NTASI_KMD_UAPI_CMD_RENDER */

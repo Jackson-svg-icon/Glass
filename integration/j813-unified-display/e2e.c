@@ -2,7 +2,7 @@
 /* Actual Mu publisher -> AML resources -> actual KMD admission -> embedded
  * backend setter. OS/ADT/registry effects only are modeled; no hardware. */
 #include "shim.h"
-#include "agxw_j813_noprod.h"
+#include "agxw_unified_noprod.h"
 static uint32_t chip=0x8142,board=0x24;
 static bool missing,ram_overlap;
 static uint64_t base[6]={0x20000000000ULL,0x20000100000ULL,0x20000200000ULL,
@@ -45,10 +45,10 @@ static struct {ULONG magic,version,bytes;struct agxw_j813_walk_report report;} w
 static uint32_t arm_unified,arm_dcp;static bool parameters_key;static struct agxw_j813_admission_v2 v2_out;
 static bool named(const UNICODE_STRING*u,const WCHAR*s){UNICODE_STRING x;RtlInitUnicodeString(&x,s);return RtlEqualUnicodeString(u,&x,0);}
 NTSTATUS ZwSetValueKey(HANDLE k,UNICODE_STRING*n,int t,int type,void*v,ULONG bytes){(void)k;(void)t;assert(type==REG_BINARY);
- if(named(n,L"AgxwJ813UnifiedAdmissionV2")){assert(bytes<=sizeof(record2));memcpy(record2,v,bytes);record2_size=bytes;reg_writes2++;return 0;}
- if(named(n,L"AgxwJ813ResourceWalkV1")){assert(bytes==sizeof(walk_record));memcpy(&walk_record,v,bytes);walk_writes++;return 0;}
- assert(named(n,L"AgxwJ813UnifiedAdmissionV1")&&bytes<=sizeof(record));memcpy(record,v,bytes);record_size=bytes;reg_writes++;return 0;}
-BOOLEAN AgxwReadDriverKeyDword(void*p,PCWSTR name,ULONG*v){(void)p;UNICODE_STRING u;RtlInitUnicodeString(&u,name);assert(named(&u,L"AgxwJ813UnifiedArm"));if(!arm_unified)return 0;*v=arm_unified;return 1;}
+ if(named(n,L"AgxwUnifiedAdmissionV2")){assert(bytes<=sizeof(record2));memcpy(record2,v,bytes);record2_size=bytes;reg_writes2++;return 0;}
+ if(named(n,L"AgxwResourceWalkV1")){assert(bytes==sizeof(walk_record));memcpy(&walk_record,v,bytes);walk_writes++;return 0;}
+ assert(named(n,L"AgxwUnifiedAdmissionV1")&&bytes<=sizeof(record));memcpy(record,v,bytes);record_size=bytes;reg_writes++;return 0;}
+BOOLEAN AgxwReadDriverKeyDword(void*p,PCWSTR name,ULONG*v){(void)p;UNICODE_STRING u;RtlInitUnicodeString(&u,name);assert(named(&u,L"AgxwUnifiedArm"));if(!arm_unified)return 0;*v=arm_unified;return 1;}
 NTSTATUS ZwOpenKey(HANDLE*k,ULONG access,OBJECT_ATTRIBUTES*o){assert(access==KEY_QUERY_VALUE&&o->RootDirectory==(void*)1&&named(o->ObjectName,L"Parameters"));if(!parameters_key)return STATUS_OBJECT_NAME_NOT_FOUND;*k=(void*)2;return 0;}
 NTSTATUS ZwQueryValueKey(HANDLE k,UNICODE_STRING*n,int c,void*out,ULONG cap,ULONG*bytes){assert(k==(void*)2&&c==KeyValuePartialInformation&&named(n,L"DcpSessionArm"));
  if(!arm_dcp)return STATUS_OBJECT_NAME_NOT_FOUND;PKEY_VALUE_PARTIAL_INFORMATION i=out;*bytes=(ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION,Data)+4);assert(cap>=*bytes);i->Type=REG_DWORD;i->DataLength=4;memcpy(i->Data,&arm_dcp,4);return 0;}

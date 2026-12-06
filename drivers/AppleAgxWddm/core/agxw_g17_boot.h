@@ -243,8 +243,8 @@ _Static_assert((uint64_t)UINT32_MAX * AGXW_G17_COUNTER_MAX_TICKS_PER_US * 1000u 
                "deadline products fit in 64 bits at the highest tick rate");
 
 /* The admit's clock decision, kept for the KMD to persist on every boot run
- * as AgxwG17CounterCheck (REG_BINARY, driver key; not the older, different
- * value AgxwG17Clocks). Counts and rates only. */
+ * as AgxwCounterCheck (REG_BINARY, driver key; not the older, different
+ * value AgxwClocks). Counts and rates only. */
 #define AGXW_G17_CLOCK_MAGIC UINT32_C(0x4b373147) /* 'G17K' */
 #define AGXW_G17_CLOCK_VERSION 1u
 enum agxw_g17_clock_check {
@@ -263,7 +263,7 @@ struct agxw_g17_clock_record {
     uint64_t qpc_hz;
     struct agxw_g17_clock_window windows[AGXW_G17_CLOCK_WINDOWS]; /* raw, every window */
 };
-_Static_assert(sizeof(struct agxw_g17_clock_record) == 128u, "AgxwG17CounterCheck layout");
+_Static_assert(sizeof(struct agxw_g17_clock_record) == 128u, "AgxwCounterCheck layout");
 
 #define AGXW_G17_WAIT_BACKSTOP(cls, detail)                                                    \
     (UINT64_C(0xB5C0000000000000) | ((uint64_t)(cls) << 40) |                                 \
@@ -294,7 +294,7 @@ struct agxw_g17_wait_record {
 };
 
 /* COUNTER-RATE-FAILURES.md: every wait's figures on SUCCESS as well as on expiry,
- * persisted by the KMD with the trace as AgxwG17Waits (REG_BINARY, driver key;
+ * persisted by the KMD with the trace as AgxwWaits (REG_BINARY, driver key;
  * the trace keeps its v3 layout). Per class, the last wait's elapsed time,
  * polls and end, and the most polls any wait of the class took. */
 #define AGXW_G17_WAITS_MAGIC UINT32_C(0x57373147) /* 'G17W' */
@@ -312,7 +312,7 @@ struct agxw_g17_waits_record {
     uint32_t max_polls[AGXW_G17_WAIT_SLOTS];
     uint32_t last_end[AGXW_G17_WAIT_SLOTS];   /* enum agxw_g17_wait_end */
 };
-_Static_assert(sizeof(struct agxw_g17_waits_record) == 208u, "AgxwG17Waits layout");
+_Static_assert(sizeof(struct agxw_g17_waits_record) == 208u, "AgxwWaits layout");
 
 #define AGXW_G17_TRACE_MAGIC UINT32_C(0x42373147) /* 'G17B' */
 /* Version 2 appends `waits` (struct agxw_g17_wait_record); version 3 appends
@@ -512,7 +512,7 @@ struct agxw_g17_boot {
      * then expires at once (fail closed). */
     uint32_t ticks_per_us;
     struct agxw_g17_clock_record clock;
-    struct agxw_g17_waits_record waits; /* AgxwG17Waits */
+    struct agxw_g17_waits_record waits; /* AgxwWaits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
@@ -682,7 +682,7 @@ int agxw_g17_vm_objects_check(struct agxw_kernel_uat_mapper *mapper,
                               struct ntasi_agx_uat_path_snapshot *journal, uint32_t scratch,
                               uint32_t flags, struct agxw_g17_vm_check *out);
 
-/* ---- WDDM DDI journal (checkpoint 2, persisted as AgxwG17DdiJournal) ---- */
+/* ---- WDDM DDI journal (checkpoint 2, persisted as AgxwDdiJournal) ---- */
 /* A fixed-size ring of the last DDI refusals, failures and milestones of the
  * G17 render adapter, plus the scheduler-callback probe (whether
  * DxgkCbSynchronizeExecution and DxgkCbQueueDpc work without an interrupt
@@ -723,7 +723,7 @@ enum agxw_g17_ddi {
 };
 /* START / OK detail: root index bits [15:0], idle service ms [31:16], split
  * delay us [62:32], and (0.19.18.0) refused command bytes persisted
- * (AgxwG17PersistRefusedPayload) [63]. */
+ * (AgxwPersistRefusedPayload) [63]. */
 #define AGXW_G17_DDI_START_REFUSED_PAYLOAD (UINT64_C(1) << 63)
 enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_OK = 0,            /* milestone */

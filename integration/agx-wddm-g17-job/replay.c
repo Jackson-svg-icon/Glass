@@ -3544,7 +3544,7 @@ int main(int argc, char **argv)
     {
         /* Item 91 (render-start A12): the bring-up opt-out. The job asks for
          * AGXW_G17_JOB_UNSAFE_NO_SCRUB (the WDDM driver's
-         * AgxwG17HandoffUnsafeNoScrub = 1). run.py builds this replay without
+         * AgxwHandoffUnsafeNoScrub = 1). run.py builds this replay without
          * and with AGXW_G17_BRINGUP_UNSAFE_HANDOFF. Without it the request is
          * ignored and the scrub stays enforced; with it the hand-off is
          * 0.19.12.0's: no scrub, and B draws. */

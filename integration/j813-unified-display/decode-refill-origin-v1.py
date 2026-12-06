@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AgxwJ813RefillOriginV1 (core/agxw_j813_refill_origin.h,
+"""Decode AgxwRefillOriginV1 (core/agxw_unified_refill_origin.h,
 struct agxw_j813_refill_origin_v1) as JSON: where the copied snapshot refills
 came from (0.20.3.0 origin counter, design r2 A7/E) and the whole-frame map's
 counts (reviewer part 37 item 1). REG_BINARY on the device driver key, written
-by the flip worker right after AgxwJ813SnapshotCopyV1, on the same open key and
+by the flip worker right after AgxwSnapshotCopyV1, on the same open key and
 only then (at most once a second while presents happen).
 
 Layout (the coordinator's ruling of 2026-11-19), 56 bytes, little-endian: a
@@ -21,9 +21,9 @@ Layout (the coordinator's ruling of 2026-11-19), 56 bytes, little-endian: a
  48 flushes: registry writes of this value, this one included (V1's flushes)
 Refused, each naming itself: an unknown version, a byte count other than 56
 for version 1, a blob shorter or longer than that, a reserved word not zero.
-Cross-check: AgxwJ813SnapshotCopyV1.copies == set_address_copies +
+Cross-check: AgxwSnapshotCopyV1.copies == set_address_copies +
 blt_represent_copies, and its flushes equal, at every flush.
-usage: decode-refill-origin-v1.py <blob> [<AgxwJ813SnapshotCopyV1 blob>]"""
+usage: decode-refill-origin-v1.py <blob> [<AgxwSnapshotCopyV1 blob>]"""
 import json, struct, sys
 
 MAGIC, VERSION, SIZE = 0x4F33314A, 1, 56

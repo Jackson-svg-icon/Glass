@@ -80,7 +80,7 @@ static BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *a){return a&&a->J813Un
 static int AgxwSelectHardwareProfile(PAGXW_ADAPTER a){a->profile.uat.l0_bit=42;return effect(1,"profile");}
 static struct profile *AgxwHardwareProfile(PAGXW_ADAPTER a){return &a->profile;}
 static int agxw_start_policy_for_mode(int m,int*p){*p=m;return 0;}
-/* unarmed: AgxwJ813UnifiedArm absent; the real consumption returns NOT_ARMED and consumes nothing. */
+/* unarmed: AgxwUnifiedArm absent; the real consumption returns NOT_ARMED and consumes nothing. */
 static int unarmed;
 static int AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER a){check(AgxwIsJ813UnifiedOwner(a),"unified arm has exact owner");if(unarmed){event("unarmed");return STATUS_NOT_SUPPORTED;}return effect(2,"unified-arm");}
 static int AgxwG17ConsumeRenderArm(PAGXW_ADAPTER a){(void)a;return effect(2,"render-arm");}

@@ -129,13 +129,13 @@ sources=(
     "$driver_dir/km/AppleAgxWddmDirectBinding.c"
     "$driver_dir/km/AppleAgxWddmEscape.c"
     "$driver_dir/km/AppleAgxWddmFirmware.c"
-    "$driver_dir/km/AppleAgxWddmG17.c"
-    "$driver_dir/km/AppleAgxWddmJ813.c"
-    "$driver_dir/core/agxw_j813_resources.c"
-    "$driver_dir/core/agxw_j813_admission.c"
-    "$driver_dir/core/agxw_j813_noprod.c"
-    "$driver_dir/core/agxw_j813_cadence.c"
-    "$driver_dir/km/AppleAgxWddmG17Render.c"
+    "$driver_dir/km/AppleAgxWddmUnifiedGpu.c"
+    "$driver_dir/km/AppleAgxWddmUnified.c"
+    "$driver_dir/core/agxw_unified_resources.c"
+    "$driver_dir/core/agxw_unified_admission.c"
+    "$driver_dir/core/agxw_unified_noprod.c"
+    "$driver_dir/core/agxw_unified_cadence.c"
+    "$driver_dir/km/AppleAgxWddmUnifiedRender.c"
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
     "$driver_dir/km/AppleAgxWddmMemory.c"
@@ -517,11 +517,9 @@ if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
     grep -nE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf" >&2
     exit 1
 fi
-cp "$driver_dir/AppleAgxWddmJ516cUnified.inx" "$out/AppleAgxWddmJ516cUnified.inf"
-cp "$driver_dir/j516c-icd.json" "$out/j516c-icd.json"
+cp "$driver_dir/asahi_d3dkmt_icd.json" "$out/asahi_d3dkmt_icd.json"
 
-(cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf AppleAgxWddmJ516cUnified.inf j516c-icd.json > SHA256SUMS.txt)
+(cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf asahi_d3dkmt_icd.json > SHA256SUMS.txt)
 
 print "built $out/AppleAgxWddm.sys"
 print "built $out/AppleAgxWddm.inf"
-print "built $out/AppleAgxWddmJ516cUnified.inf"

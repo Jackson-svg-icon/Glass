@@ -20,7 +20,7 @@ void kx_clock_advance(uint64_t ticks);
 uint64_t kx_clock_now(void);
 
 #define KX_VALUES 256
-#define KX_VALUE_BYTES 8192 /* AgxwG17RefusalRecord is 0x110 + 4096 bytes */
+#define KX_VALUE_BYTES 8192 /* AgxwRefusalRecord is 0x110 + 4096 bytes */
 #define KX_NAME_CHARS 64
 struct kx_value {
     WCHAR name[KX_NAME_CHARS];

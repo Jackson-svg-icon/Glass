@@ -39,7 +39,7 @@ def main():
     o = p.parse_args().out.resolve()
     o.mkdir(parents=True, exist_ok=False)
     t = (D / 'km/AppleAgxWddmMemory.c').read_text()
-    g17 = (D / 'km/AppleAgxWddmG17Render.c').read_text()
+    g17 = (D / 'km/AppleAgxWddmUnifiedRender.c').read_text()
     block = t[t.index('#define AGXW_ALLOCATION_FALLBACK_BLOCK_MAGIC'):t.index('typedef struct _AGXW_OPEN_ALLOCATION')]
     pool = t[t.index('/* A bounded primary-only pool'):t.index('static NTSTATUS AgxwMemoryPrimaryArenaReserve(')]
     write = t[t.index('struct _AGXW_PRIMARY_WRITE_SET {'):
@@ -60,7 +60,7 @@ def main():
     harness = sess[-1]
     assert harness.endswith('tests/AppleDisplayDirectSessionCoreTests.c'), harness
     display_cores = sess[:-1]
-    files = [D / 'km/AppleAgxWddmMemory.c', D / 'km/AppleAgxWddmG17Render.c', D / 'core/agxw_memory.h',
+    files = [D / 'km/AppleAgxWddmMemory.c', D / 'km/AppleAgxWddmUnifiedRender.c', D / 'core/agxw_memory.h',
              D / 'core/agxw_contract.h', D / 'core/agxw_contract.c', D / 'core/agxw_profile.c',
              D / 'core/agxw_cdd_copy.h', D / 'core/agxw_cdd_copy.c', H / 'run.py', H / 'run-standard-scanout.py',
              H / 'standard-shim.h', H / 'tdr-model.h', H / 'standard-scanout-e2e.c', H / 'scanout-model.c', H / 'scanout-model.h',
@@ -69,7 +69,7 @@ def main():
              R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md',
              R / 'integration/j813-unified-display/SNAPSHOT-FLIP-FAILURES.md',
              R / 'integration/j813-unified-display/decode-snapshot-copy-v1.py',
-             D / 'core/agxw_j813_snapshot_copy.h', D / 'km/AppleAgxWddmDisplay.c'] + [Path(s) for s in display_cores]
+             D / 'core/agxw_unified_snapshot_copy.h', D / 'km/AppleAgxWddmDisplay.c'] + [Path(s) for s in display_cores]
     pins = {str(f): sha(f) for f in files}
     cc = '/usr/bin/clang'
     san = ['-fsanitize=address,undefined']
@@ -126,7 +126,7 @@ def main():
         assert refill.count('AgxwDisplayAccountSnapshotCopy(') == 2, 'held and filled presents both accounted'
         assert refill.index('AgxwStandardSnapshotFillLocked(') < refill.index('ExReleasePushLockExclusive(') < \
             refill.rindex('AgxwDisplayAccountSnapshotCopy('), 'accounted after the lock is released'
-        assert 'L"AgxwJ813SnapshotCopyV1"' in account and 'REG_BINARY' in account, 'record value name'
+        assert 'L"AgxwSnapshotCopyV1"' in account and 'REG_BINARY' in account, 'record value name'
         # Ruling 10: the paths the case shows proceeding all gate on the predicate it runs,
         # and nothing in km/ but the G17 glue reads Lost or TimeoutPending.
         mem, main_c = t, (D / 'km/AppleAgxWddm.c').read_text()
@@ -136,7 +136,7 @@ def main():
             'the unified stop stage 0 gates on the readiness predicate'
         assert 'AgxwG17RenderCpuAccessReadyLocked(' in function(mem, 'AgxwStandardCpuReadyLocked')
         for f in (D / 'km').glob('*.c'):
-            if f.name != 'AppleAgxWddmG17Render.c':
+            if f.name != 'AppleAgxWddmUnifiedRender.c':
                 assert not re.search(r'->(?:Lost|TimeoutPending)\b', f.read_text()), f.name
         fault = (D / 'core/agxw_g17_boot.c').read_text()
         assert 'cpu_stop_all(b);' in function(fault, 'agxw_g17_boot_fault'), 'boot_fault stops both CPUs'

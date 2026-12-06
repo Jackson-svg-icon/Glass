@@ -107,7 +107,7 @@ def build(o, name, cc, embedded):
     cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
            '-Wno-sign-compare', '-fsanitize=address,undefined', '-g', *defs, '-I' + str(o), '-I' + str(D),
            '-I' + str(CORE), '-o', str(o / name), str(H / 'vidpn-shape-e2e.c'), str(D / 'AppleDisplayModeCore.c'),
-           str(D / 'AppleDisplayEdidCore.c'), str(D / 'AppleDisplayDirectDmmCore.c'), str(CORE / 'agxw_j813_cadence.c')]
+           str(D / 'AppleDisplayEdidCore.c'), str(D / 'AppleDisplayDirectDmmCore.c'), str(CORE / 'agxw_unified_cadence.c')]
     p = subprocess.run(cmd, capture_output=True, text=True)
     (o / (name + '.build.log')).write_text(p.stdout + p.stderr)
     assert p.returncode == 0, (name, p.stderr[-3000:])
@@ -159,7 +159,7 @@ def main():
               D / 'AppleDisplayEdidCore.c', D / 'AppleDisplayEdidCore.h', D / 'AppleDisplayDirectDmmCore.c',
               D / 'AppleDisplayDirectDmmCore.h', D / 'AppleDisplayModeSetCensus.h', D / 'AppleDisplayRuntimeTelemetry.h',
               D / 'AppleDisplayPresentCore.h', D / 'AppleDisplayLibrary.h', R / 'drivers/AppleAgxWddm/build-macos.sh',
-              D / 'build-macos.sh', CORE / 'agxw_j813_cadence.c', CORE / 'agxw_j813_admission.h', CLANG_CL]
+              D / 'build-macos.sh', CORE / 'agxw_unified_cadence.c', CORE / 'agxw_unified_admission.h', CLANG_CL]
     before = {str(p): pin(p) for p in inputs}
 
     # The EDID: boot 74's receipt (untrusted data, parsed as JSON only) must still carry EDID_B64.

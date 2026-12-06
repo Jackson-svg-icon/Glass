@@ -10,7 +10,7 @@
 #define J813_OPTION_A_SHIM_H
 
 #include "cpu-users-shim.h"
-#include "agxw_j813_resources.h"
+#include "agxw_unified_resources.h"
 
 #undef KeFlushWriteBuffer
 #undef KeMemoryBarrier

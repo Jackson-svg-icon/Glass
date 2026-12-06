@@ -2,8 +2,8 @@
 /* A classifier that returns out-of-range kinds (7, then 0xffffffff): the gate
  * must clamp before it indexes J813NoProducerRefused[]. */
 #include <stddef.h>
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 
 uint32_t agxw_j813_np_classify(const uint8_t *cmd, uint32_t cmd_bytes, const uint8_t *priv,
                                uint32_t priv_bytes, uint32_t *declares_writes)

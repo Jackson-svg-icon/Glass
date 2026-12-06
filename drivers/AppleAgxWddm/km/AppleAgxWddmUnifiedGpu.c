@@ -116,7 +116,7 @@ struct agxw_g17_platform
     struct agxw_g17_job *job;
     struct agxw_g17_stopped_regs stopped;
     /* AGXW_START_MODE_G17_RENDER: the WDDM glue's state
-     * (AppleAgxWddmG17Render.c) and the job options it uses. */
+     * (AppleAgxWddmUnifiedRender.c) and the job options it uses. */
     PVOID render;
     ULONG render_split_us;
     ULONG render_split_promote_us;
@@ -412,8 +412,8 @@ _Use_decl_annotations_
 VOID AgxwG17DiagFlushToRegistry(PAGXW_ADAPTER Adapter)
 {
     static const PCWSTR names[6] = {
-        L"AgxwG17DiagIsrState",  L"AgxwG17DiagIsrEnters", L"AgxwG17DiagIsrExits",
-        L"AgxwG17DiagSyncState", L"AgxwG17DiagGfxMsgs",   L"AgxwG17DiagGfx1Msgs"};
+        L"AgxwDiagIsrState",  L"AgxwDiagIsrEnters", L"AgxwDiagIsrExits",
+        L"AgxwDiagSyncState", L"AgxwDiagGfxMsgs",   L"AgxwDiagGfx1Msgs"};
     ULONG values[6];
     HANDLE key = NULL;
     UNICODE_STRING name;
@@ -1435,19 +1435,19 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
                                             PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
         return;
-    RtlInitUnicodeString(&name, L"AgxwG17BootTrace");
+    RtlInitUnicodeString(&name, L"AgxwBootTrace");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.trace,
                         sizeof(P->boot.trace));
-    RtlInitUnicodeString(&name, L"AgxwG17BootResources");
+    RtlInitUnicodeString(&name, L"AgxwBootResources");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->resources,
                         sizeof(P->resources));
-    RtlInitUnicodeString(&name, L"AgxwG17BootOutcome");
+    RtlInitUnicodeString(&name, L"AgxwBootOutcome");
     (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &outcome, sizeof(outcome));
     /* COUNTER-RATE-FAILURES.md (CR5): the admit's clock decision, every run. */
-    RtlInitUnicodeString(&name, L"AgxwG17CounterCheck");
+    RtlInitUnicodeString(&name, L"AgxwCounterCheck");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.clock, sizeof(P->boot.clock));
     /* Every wait's figures on success as well as on expiry. */
-    RtlInitUnicodeString(&name, L"AgxwG17Waits");
+    RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
     (VOID)ZwFlushKey(key);
     ZwClose(key);
@@ -1455,7 +1455,7 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
 
 /* ---- Arm --------------------------------------------------------------------------- */
 
-#define AGXW_G17_ARM_VALUE_NAME L"AgxwG17BootArm"
+#define AGXW_G17_ARM_VALUE_NAME L"AgxwBootArm"
 #define AGXW_G17_MARKER \
     L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmG17Probe"
 /* Probe outcomes that never touched hardware. */
@@ -1492,9 +1492,9 @@ static NTSTATUS AgxwG17ConsumeArm(PAGXW_ADAPTER Adapter)
 }
 
 /* AGXW_START_MODE_G17_RENDER is one-shot per arm: the start consumes
- * AgxwG17RenderArm ('G17R') before touching hardware, so a boot-time start
+ * AgxwRenderArm ('G17R') before touching hardware, so a boot-time start
  * without it fails closed and Basic Display keeps the screen. */
-#define AGXW_G17_RENDER_ARM_VALUE_NAME L"AgxwG17RenderArm"
+#define AGXW_G17_RENDER_ARM_VALUE_NAME L"AgxwRenderArm"
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG Expected)
 {
     HANDLE key = NULL;
@@ -1557,15 +1557,15 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
         NTSTATUS status;
 
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
-                                   L"AgxwJ813UnifiedPersist", &persist) &&
+                                   L"AgxwUnifiedPersist", &persist) &&
             persist != 0u) {
             status = (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
-                                             L"AgxwJ813UnifiedArm", &value) &&
+                                             L"AgxwUnifiedArm", &value) &&
                       value == 0x4a313355u)
                          ? STATUS_SUCCESS
                          : AGXW_G17_STATUS_NOT_ARMED;
         } else {
-            status = AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
+            status = AgxwG17ConsumeStartArm(Adapter, L"AgxwUnifiedArm", 0x4a313355u); /* J13U */
         }
         /* M1 (FP27): consumed, or attempted and not proven: from here a
          * failed start keeps every owner until reboot (AgxwRemoveDevice), and
@@ -1585,7 +1585,7 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
 
 /* ---- First render job: arming and input -------------------------------------------- */
 
-#define AGXW_G17_JOB_ARM_VALUE_NAME L"AgxwG17JobArm"
+#define AGXW_G17_JOB_ARM_VALUE_NAME L"AgxwJobArm"
 #define AGXW_G17_STATUS_BOOT_FAILED (-1000)
 #define AGXW_G17_STATUS_PAUSE_FAILED (-1001)
 
@@ -1705,16 +1705,16 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
         value != AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY)
         return STATUS_SUCCESS; /* no job: the probe runs the startup only */
     RtlZeroMemory(path, sizeof(path));
-    status = AgxwG17ReadValue(Adapter, L"AgxwG17JobBundlePath", REG_SZ, path,
+    status = AgxwG17ReadValue(Adapter, L"AgxwJobBundlePath", REG_SZ, path,
                               sizeof(path) - sizeof(WCHAR), &length);
     if (NT_SUCCESS(status))
-        status = AgxwG17ReadValue(Adapter, L"AgxwG17JobBundleSha256", REG_BINARY,
+        status = AgxwG17ReadValue(Adapter, L"AgxwJobBundleSha256", REG_BINARY,
                                   P->expect.bundle_sha256, sizeof(P->expect.bundle_sha256),
                                   &length);
     if (NT_SUCCESS(status) && length != sizeof(P->expect.bundle_sha256))
         status = STATUS_INVALID_PARAMETER;
     if (NT_SUCCESS(status))
-        (VOID)AgxwG17ReadValue(Adapter, L"AgxwG17JobOutputPath", REG_SZ, P->output_path,
+        (VOID)AgxwG17ReadValue(Adapter, L"AgxwJobOutputPath", REG_SZ, P->output_path,
                                sizeof(P->output_path) - sizeof(WCHAR), &length);
     if (NT_SUCCESS(status))
         status = AgxwG17ReadFile(path, &P->bundle_data, &P->bundle_size);
@@ -1728,9 +1728,9 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
     /* Items 44-45, both overridable for bisection without a rebuild. */
     P->job_clock = 1u;
     P->job_delay_ms = 2000u;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobClock", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobClock", &value))
         P->job_clock = value != 0u ? 1u : 0u;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobDelayMs", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobDelayMs", &value))
         P->job_delay_ms = value > 30000u ? 30000u : value;
     P->job_repeat = 0u;
     P->job_repeat_delay_ms = 0u;
@@ -1738,20 +1738,20 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
     P->job_split_us = 0u;
     P->pmc_floor = 0u;
     P->trace_flags = AGXW_G17_TRACE_RECOVERY;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TraceFlags", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwTraceFlags", &value))
         P->trace_flags = value; /* the boot core refuses bits outside 0x203 (T1) */
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PmcFloor", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
         P->pmc_floor = value != 0u;
     P->perf_policy = AGXW_G17_PERF_NATIVE;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPerfPolicy", &value))
         P->perf_policy = value; /* the boot core refuses anything but 0 or 1 (P3) */
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobGpcPerf", &value))
         P->job_gpc_perf = value != 0u;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeat", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobRepeat", &value))
         P->job_repeat = value > AGXW_G17_JOB_GENERATIONS - 1u ? AGXW_G17_JOB_GENERATIONS - 1u : value;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeatDelayMs", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobRepeatDelayMs", &value))
         P->job_repeat_delay_ms = value > 10000u ? 10000u : value;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobSplitUs", &value))
         P->job_split_us = value; /* the job core raises it to 1 ms and caps it (item 69) */
     P->job_armed = TRUE;
     return STATUS_SUCCESS;
@@ -1790,22 +1790,22 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         return;
     if (P->job != NULL)
     {
-        RtlInitUnicodeString(&name, L"AgxwG17JobTrace");
+        RtlInitUnicodeString(&name, L"AgxwJobTrace");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->job->trace,
                             sizeof(P->job->trace));
     }
-    RtlInitUnicodeString(&name, L"AgxwG17JobResult");
+    RtlInitUnicodeString(&name, L"AgxwJobResult");
     (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &Result, sizeof(Result));
     {
         uint64_t clocks[2];
         clocks[0] = AgxwG17Counter(NULL);
         clocks[1] = AgxwG17CounterPhysical(NULL);
-        RtlInitUnicodeString(&name, L"AgxwG17Clocks");
+        RtlInitUnicodeString(&name, L"AgxwClocks");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, clocks, sizeof(clocks));
     }
     {
         ULONG applied = P->boot.perf_policy_applied;
-        RtlInitUnicodeString(&name, L"AgxwG17PerfPolicyApplied");
+        RtlInitUnicodeString(&name, L"AgxwPerfPolicyApplied");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &applied, sizeof(applied));
     }
     if (P->stopped.magic == AGXW_G17_STOPPED_MAGIC)
@@ -1814,15 +1814,15 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         ULONG fInfoHi = (ULONG)(P->stopped.gmmu_fault_info >> 32);
         ULONG fAddrLo = (ULONG)(P->stopped.gmmu_fault_addr & 0xffffffffu);
         ULONG fAddrHi = (ULONG)(P->stopped.gmmu_fault_addr >> 32);
-        RtlInitUnicodeString(&name, L"AgxwG17StoppedRegs");
+        RtlInitUnicodeString(&name, L"AgxwStoppedRegs");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->stopped, sizeof(P->stopped));
-        RtlInitUnicodeString(&name, L"AgxwG17FaultInfoLo");
+        RtlInitUnicodeString(&name, L"AgxwFaultInfoLo");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fInfoLo, sizeof(fInfoLo));
-        RtlInitUnicodeString(&name, L"AgxwG17FaultInfoHi");
+        RtlInitUnicodeString(&name, L"AgxwFaultInfoHi");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fInfoHi, sizeof(fInfoHi));
-        RtlInitUnicodeString(&name, L"AgxwG17FaultAddrLo");
+        RtlInitUnicodeString(&name, L"AgxwFaultAddrLo");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrLo, sizeof(fAddrLo));
-        RtlInitUnicodeString(&name, L"AgxwG17FaultAddrHi");
+        RtlInitUnicodeString(&name, L"AgxwFaultAddrHi");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrHi, sizeof(fAddrHi));
     }
     if (P->job != NULL && P->job->faulted)
@@ -1833,21 +1833,21 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
                       (P->job->parameters.height & 0xffffu);
         ULONG fSlot = ((P->job->active_target_slot & 0xffffu) << 16) |
                       (P->job->target_cache_count & 0xffffu);
-        RtlInitUnicodeString(&name, L"AgxwG17FaultGen");
+        RtlInitUnicodeString(&name, L"AgxwFaultGen");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fGen, sizeof(fGen));
-        RtlInitUnicodeString(&name, L"AgxwG17FaultGeom");
+        RtlInitUnicodeString(&name, L"AgxwFaultGeom");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fGeom, sizeof(fGeom));
-        RtlInitUnicodeString(&name, L"AgxwG17FaultSlotMeta");
+        RtlInitUnicodeString(&name, L"AgxwFaultSlotMeta");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fSlot, sizeof(fSlot));
         if (*(const uint32_t *)P->job->word_scan_buf == 0x4644564du)
         {
-            RtlInitUnicodeString(&name, L"AgxwG17FaultVdm");
+            RtlInitUnicodeString(&name, L"AgxwFaultVdm");
             (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 2048u);
         }
     }
     if (P->job != NULL && P->job->generation_count != 0u)
     {
-        RtlInitUnicodeString(&name, L"AgxwG17JobGenerations");
+        RtlInitUnicodeString(&name, L"AgxwJobGenerations");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->generations,
                             P->job->generation_count * (ULONG)sizeof(P->job->generations[0]));
     }
@@ -1857,10 +1857,10 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
          * addresses and must not reach the registry. */
         struct agxw_g17_pmc copy = P->pmc;
         RtlZeroMemory(&copy.ops, sizeof(copy.ops));
-        RtlInitUnicodeString(&name, L"AgxwG17Pmc");
+        RtlInitUnicodeString(&name, L"AgxwPmc");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &copy, sizeof(copy));
     }
-    RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
+    RtlInitUnicodeString(&name, L"AgxwReportLog");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
                         sizeof(P->boot.report_log));
     (VOID)ZwFlushKey(key);
@@ -1929,11 +1929,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     }
     /* 0.47.4.0: raise CLPC DCS/SOC fabric floor by default in live WDDM so M5
      * GPU firmware & memory fabric run at full speed instead of idle floor.
-     * Overridable via driver-key DWORD AgxwG17PmcFloor (0 = off, 1 = on).
+     * Overridable via driver-key DWORD AgxwPmcFloor (0 = off, 1 = on).
      * T6031 (J516c) has no T8142 PMC voter window; keep pmc_floor = 0. */
     p->pmc_floor = p->config.is_g15c != 0u ? 0u : 1u;
     if (p->config.is_g15c == 0u &&
-        AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PmcFloor", &value))
+        AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
         p->pmc_floor = value != 0u;
     status = AgxwG17Map(p);
     if (!NT_SUCCESS(status))
@@ -1972,16 +1972,16 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     /* Recovery class by default (Linux m5_fw_trace=512); the boot core
      * refuses anything outside 0x203. Native utilization policy. */
     p->config.trace_flags = AGXW_G17_TRACE_RECOVERY;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TraceFlags", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwTraceFlags", &value))
         p->config.trace_flags = value;
     p->config.perf_policy = AGXW_G17_PERF_NATIVE;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPerfPolicy", &value))
         p->config.perf_policy = value;
     /* 0.51.0.0: extend GPU idle-off standby timer to 100 ms so 60 Hz DWM
      * animations and interactive bursts do not cold-wake from power-off at
-     * 338 MHz between frames. Set AgxwG17IdleOffUs=0 for 1250 us. */
+     * 338 MHz between frames. Set AgxwIdleOffUs=0 for 1250 us. */
     p->config.idle_off_us = 100000u;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleOffUs", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwIdleOffUs", &value))
         p->config.idle_off_us = value;
     /* Every boot wait is measured on the counter at the rate CNTFRQ_EL0
      * reports (1 GHz on the J813 guest, 24 MHz on earlier Apple silicon),
@@ -1993,19 +1993,19 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * eliminates the ~895 us host TA->fragment round-trip (2.3x-2.7x D3D11
      * speedup, +26% Vulkan, zero >18 ms DWM frames) and publishes Queue 11
      * immediately for TVB-OOM partial renders. Split publication remains
-     * available via AgxwG17JobSplitUs with 0.5 ms adaptive promotion. */
+     * available via AgxwJobSplitUs with 0.5 ms adaptive promotion. */
     p->render_split_us = 0u;
     p->render_split_promote_us = 500u;
     p->render_gpc_perf = 1u;
     p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_MAX;
     p->render_pipeline_depth = AGXW_G17_JOB_MAX_INFLIGHT;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobSplitUs", &value))
         p->render_split_us = value;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitPromoteUs", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobSplitPromoteUs", &value))
         p->render_split_promote_us = value;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobGpcPerf", &value))
         p->render_gpc_perf = value != 0u;
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobPbBlocks", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobPbBlocks", &value))
     {
         if (value < AGXW_G17_JOB_PB_BLOCKS_DEFAULT)
             value = AGXW_G17_JOB_PB_BLOCKS_DEFAULT;
@@ -2013,7 +2013,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             value = AGXW_G17_JOB_PB_BLOCKS_MAX;
         p->render_pb_blocks = value;
     }
-    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PipelineDepth", &value))
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPipelineDepth", &value))
     {
         if (value < 1u)
             value = 1u;
@@ -2252,7 +2252,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     return status;
 }
 
-/* ---- Session accessors for the WDDM render glue (AppleAgxWddmG17Render.c) ---------- */
+/* ---- Session accessors for the WDDM render glue (AppleAgxWddmUnifiedRender.c) ---------- */
 
 static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
 {
@@ -2521,7 +2521,7 @@ VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter)
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
                                             PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
         return;
-    RtlInitUnicodeString(&name, L"AgxwG17BootTrace");
+    RtlInitUnicodeString(&name, L"AgxwBootTrace");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&p->boot.trace, sizeof(p->boot.trace));
     (VOID)ZwFlushKey(key);
     ZwClose(key);
@@ -2546,7 +2546,7 @@ VOID AgxwG17SessionTlbiAsid(uint32_t Asid)
 }
 
 /* PASSIVE_LEVEL, no lock held. The same values the probe writes
- * (AgxwG17BootTrace, AgxwG17JobTrace, AgxwG17StoppedRegs, ...) for `Job`. */
+ * (AgxwBootTrace, AgxwJobTrace, AgxwStoppedRegs, ...) for `Job`. */
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);

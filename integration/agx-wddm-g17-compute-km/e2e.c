@@ -12,7 +12,7 @@
  * TTBAT[5] and runs the dispatch's effect on client memory; it consumes the
  * shared outer ring, so render's record arithmetic shifts with every compute.
  *
- * The miniport's routing (km/AppleAgxWddmG17Render.c AgxwG17RenderSubmitLocked,
+ * The miniport's routing (km/AppleAgxWddmUnifiedRender.c AgxwG17RenderSubmitLocked,
  * AgxwG17rPublish, AgxwG17rServiceSlotLocked's pending queue, the refusal
  * evidence and the TIB line) is mirrored call for call by km_* below, over
  * the production refusal core and DDI journal. Each sequence is one "boot"
@@ -110,7 +110,7 @@ static struct
      * probe (AgxwG17rSyncOutstanding / AgxwG17rStallLocked), journaled only
      * in the boots that set stall_on. */
     int timeout_pending, stall_on, first_pass_journaled;
-    /* 0.19.21.0 (O, F118): registry.txt also gets AgxwG17JobGenerations, the
+    /* 0.19.21.0 (O, F118): registry.txt also gets AgxwJobGenerations, the
      * bytes AgxwG17PersistJob writes (generation_count records from slot 0). */
     int persist_generations;
     uint32_t journaled_fence, stalls;
@@ -651,10 +651,10 @@ static void boot_end(void)
         uint8_t le4[4] = {(uint8_t)kb.count, (uint8_t)(kb.count >> 8), (uint8_t)(kb.count >> 16),
                           (uint8_t)(kb.count >> 24)};
         if (kb.have_record)
-            hexline(f, "AgxwG17RefusalRecord", 'b', (const uint8_t *)&kb.persisted, sizeof(kb.persisted));
-        hexline(f, "AgxwG17RefusalCount", 'd', le4, 4);
+            hexline(f, "AgxwRefusalRecord", 'b', (const uint8_t *)&kb.persisted, sizeof(kb.persisted));
+        hexline(f, "AgxwRefusalCount", 'd', le4, 4);
         if (kb.persist_generations && job->generation_count != 0u)
-            hexline(f, "AgxwG17JobGenerations", 'b', (const uint8_t *)job->generations,
+            hexline(f, "AgxwJobGenerations", 'b', (const uint8_t *)job->generations,
                     job->generation_count * sizeof(job->generations[0]));
         fclose(f);
     }

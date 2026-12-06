@@ -149,7 +149,7 @@ static void account(const char *what, const struct agxw_g17_uapi_cmd_render *c, 
               rec->mismatch_mask == bit && rec->retained[mismatch - 1u] == was &&
               rec->command[mismatch - 1u] == now && rec->compared == compared &&
               rec->field == AGXW_G17_REFUSAL_NO_FIELD && rec->command_bytes == sizeof(cmd),
-          "stage1 %s: the persisted record (AgxwG17RefusalRecord) names parameter %u with retained %llu and "
+          "stage1 %s: the persisted record (AgxwRefusalRecord) names parameter %u with retained %llu and "
           "command %llu, compared %u", what, mismatch, (unsigned long long)was, (unsigned long long)now, compared);
 }
 

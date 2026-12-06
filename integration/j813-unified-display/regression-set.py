@@ -105,9 +105,9 @@ EXPECTED_FAILURES = {
             "FAIL compute_routing_through_the_miniport: journal: SUBMIT / COMPUTE_NO_RENDER naming the fence",
             "FAIL compute_routing_through_the_miniport: journal: its REFUSAL line (step 15, job check, persisted, "
             "status 0x7000) (F77)",
-            "FAIL compute_routing_through_the_miniport: AgxwG17RefusalCount = 2: the two compute refusals, not the "
+            "FAIL compute_routing_through_the_miniport: AgxwRefusalCount = 2: the two compute refusals, not the "
             "type or render framing ones",
-            "FAIL compute_routing_through_the_miniport: AgxwG17RefusalRecord: the compute before render (job_check "
+            "FAIL compute_routing_through_the_miniport: AgxwRefusalRecord: the compute before render (job_check "
             "6, step 15, status 0x7000, fence, stream base, 136 bytes received)",
         ],
     },

@@ -10,7 +10,7 @@
  *
  * The mock KMD is the KMD's code, not the client's:
  * - adapter identity initialised as AppleAgxWddm.c (AgxwAddDevice) does, then
- *   the G17 publish of AppleAgxWddmG17.c (AgxwG17PublishParams):
+ *   the G17 publish of AppleAgxWddmUnifiedGpu.c (AgxwG17PublishParams):
  *   agxw_g17_params_build(words, J813 profile) and
  *   agxw_g17_params_identity_fill;
  * - D3DKMTQueryAdapterInfo(UMDRIVERPRIVATE) returns that identity;
@@ -108,7 +108,7 @@ static void kmd_add_device(void)
     M.identity.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
 }
 
-/* AppleAgxWddmG17.c AgxwG17PublishParams. */
+/* AppleAgxWddmUnifiedGpu.c AgxwG17PublishParams. */
 static void kmd_publish(const struct agxw_g17_params_identity *words)
 {
     M.params_valid = 0;

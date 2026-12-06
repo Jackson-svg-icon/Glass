@@ -10,19 +10,17 @@
 #include "agxw_contract.h"
 
 /* The USC window base the Vulkan driver gives its own VA-interlock context on
- * a G17 adapter: dev->shader_base, chosen from the chip identity
- * (Mesa agx_device.c, AGX_M5_SHADER_BASE / AGX_G17P_USC_WINDOW_BASE). The
- * J813 kernel profile admits only a 4 GiB aligned window from its driver base
- * up and outside the driver range (core/agxw_profile.c,
- * agxw_profile_context_private_validate); AGXW_VM_USER_START is refused there
- * (trace detail 11, boot 166). */
+ * 42-bit VA AGX adapters (G15C / G17G+): dev->shader_base, chosen from the chip
+ * identity. The unified kernel profile admits only a 4 GiB aligned window from
+ * its driver base up and outside the driver range; AGXW_VM_USER_START is
+ * refused there. */
 /* drivers/AppleAgxWddm/core/agxw_agreement.h, section 3. */
-#define TRITON_G17_USC_EXEC_BASE AGXW_J813_USC_EXEC_BASE
+#define TRITON_42BIT_USC_EXEC_BASE AGXW_42BIT_USC_EXEC_BASE
 
 /* usc_exec_base for the present context, from the kernel's own adapter
  * identity, asked the way the Vulkan driver's bridge asks it (the adapter's
- * QueryAdapterInfoCb with struct agxw_adapter_identity). G17 -> the window
- * above; anything else, or no usable answer -> AGXW_VM_USER_START (G14). */
+ * QueryAdapterInfoCb with struct agxw_adapter_identity). G15+ -> the 42-bit VA
+ * window above; anything else, or no usable answer -> AGXW_VM_USER_START (G14). */
 static uint64_t
 tritonPresentUscBase(PTRITON_DEVICE pD)
 {
@@ -51,7 +49,7 @@ tritonPresentUscBase(PTRITON_DEVICE pD)
                             identity.gpu_variant < 0x7fu
                         ? (char)identity.gpu_variant : '?',
                     identity.gpu_revision);
-    return valid && identity.gpu_generation == 17u ? TRITON_G17_USC_EXEC_BASE
+    return valid && identity.gpu_generation >= 15u ? TRITON_42BIT_USC_EXEC_BASE
                                                    : AGXW_VM_USER_START;
 }
 

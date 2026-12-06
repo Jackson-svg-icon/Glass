@@ -115,7 +115,7 @@ static void model_tick(void)
 }
 ULONG64 _ReadStatusReg(int reg) { (void)reg; return (ULONG64)M.qpc; }
 /* Registry: the driver key holds the values the display bodies write; the
- * snapshot copy record (AgxwJ813SnapshotCopyV1) is read back by the cases.
+ * snapshot copy record (AgxwSnapshotCopyV1) is read back by the cases.
  * 0.20.3.0 origin counter (expectation commit, no check moves): each open of
  * the driver key gets a handle of its own, and each value's last write keeps
  * that handle and a write sequence number, so a case can show two values

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AgxwG17CounterCheck (REG_BINARY, driver key; not the older, different value AgxwG17Clocks): struct agxw_g17_clock_record in
+"""Decode AgxwCounterCheck (REG_BINARY, driver key; not the older, different value AgxwClocks): struct agxw_g17_clock_record in
 drivers/AppleAgxWddm/core/agxw_g17_boot.h, 'G17K' version 1, 128 bytes, written
 by the KMD after every G17 boot run (COUNTER-RATE-FAILURES.md CR4/CR5).
 Offsets: 0 magic, 4 version, 8 bytes, 12 check, 16 counter_hz (Hz, CNTFRQ),

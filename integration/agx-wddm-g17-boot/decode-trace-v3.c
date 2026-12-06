@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Decode AgxwG17BootTrace (struct agxw_g17_boot_trace) version 1, 2 or 3 as JSON.
+/* Decode AgxwBootTrace (struct agxw_g17_boot_trace) version 1, 2 or 3 as JSON.
  * usage: decode-trace-v3 <trace.bin>
  * Version 2 (stage B, measured waits) appends struct agxw_g17_wait_record;
  * version 3 appends struct agxw_kmd_wait_record (the KMD's stop/teardown

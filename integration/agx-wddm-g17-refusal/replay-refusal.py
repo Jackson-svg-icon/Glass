@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Replay a persisted G17 refusal (AgxwG17RefusalRecord, driver 0.19.18.0) through
+"""Replay a persisted G17 refusal (AgxwRefusalRecord, driver 0.19.18.0) through
 the production translator and job checks, and reproduce it byte for byte.
 
 Input (a path, or - for stdin), any of:
   - the raw REG_BINARY bytes (4368, magic 'G17F');
-  - `reg query <driver key> /v AgxwG17RefusalRecord` output;
-  - a .reg export containing "AgxwG17RefusalRecord"=hex:...;
-  - a replay's registry.txt (AgxwG17RefusalRecord=b:<hex>);
+  - `reg query <driver key> /v AgxwRefusalRecord` output;
+  - a .reg export containing "AgxwRefusalRecord"=hex:...;
+  - a replay's registry.txt (AgxwRefusalRecord=b:<hex>);
   - a bare hex string, or base64 (--base64, or detected when it is not hex).
 
 The record's command bytes run through agxw_g17_job_check_command (the check
@@ -19,7 +19,7 @@ query mapped except the recorded refused one). The record is rebuilt with the
 production filler and compared byte for byte (replay-refusal.c).
 
 The command bytes are persisted only when the boot had the driver-key
-REG_DWORD AgxwG17PersistRefusedPayload = 1 (the arm / diagnostic scripts set
+REG_DWORD AgxwPersistRefusedPayload = 1 (the arm / diagnostic scripts set
 it on bring-up boots). Without it the record has the status, detail,
 mismatch, sizes and SHA-256 only, and there is nothing to replay.
 
@@ -56,9 +56,9 @@ def record_bytes(raw, force_base64=False):
         return raw
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else \
         raw.decode("latin-1")
-    for pattern in (r'"?AgxwG17RefusalRecord"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)',
-                    r"AgxwG17RefusalRecord\s+REG_BINARY\s+([0-9a-fA-F]+)",
-                    r"^AgxwG17RefusalRecord=b:([0-9a-fA-F]*)$"):
+    for pattern in (r'"?AgxwRefusalRecord"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)',
+                    r"AgxwRefusalRecord\s+REG_BINARY\s+([0-9a-fA-F]+)",
+                    r"^AgxwRefusalRecord=b:([0-9a-fA-F]*)$"):
         m = re.search(pattern, text, re.M)
         if m:
             return bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", m.group(1)))

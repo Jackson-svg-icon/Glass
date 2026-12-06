@@ -28,7 +28,7 @@
  *
  * Nothing allocated here is ever freed: roots, mappers, tables, jobs and
  * shadow leases may be reachable from TTBAT or a firmware queue until reboot.
- * Every refusal and failure is journaled (AgxwG17DdiJournal in the driver key,
+ * Every refusal and failure is journaled (AgxwDdiJournal in the driver key,
  * integration/agx-wddm-g17-render-start/decode-ddi-journal.py).
  *
  * Locking: every VM/job/fence-ring mutation runs under Adapter->DeviceLock
@@ -113,7 +113,7 @@ _Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == AGXW_G17_REFUSAL_HEAD
 _Static_assert(AGXW_G17_REFUSAL_HEADER_BYTES + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES,
                "a command that reaches a job fits the refusal record");
 
-/* Stage E: the layouts agxw_j813_np_classify (core/agxw_j813_noprod.c)
+/* Stage E: the layouts agxw_j813_np_classify (core/agxw_unified_noprod.c)
  * reads as bytes, tied to the real structs. */
 _Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == 8u &&
                    offsetof(struct ntasi_kmd_uapi_cmd_header, cmd_type) == 0u,
@@ -251,7 +251,7 @@ typedef struct _AGXW_G17R_STATE {
     ULONG NextRetained; /* retained slots used (never reused) */
     struct agxw_vm_g17_fence_ring Fences;
     AGXW_G17R_TABLE *Tables;
-    /* Fix 1a: AgxwG17ReserveVa (default 1) -- job open requires the process's
+    /* Fix 1a: AgxwReserveVa (default 1) -- job open requires the process's
      * DxgkCbReserveGpuVirtualAddressRange of the driver range to have succeeded. */
     BOOLEAN RequireReservation;
     volatile LONG LeafSkipsJournaled;
@@ -282,7 +282,7 @@ typedef struct _AGXW_G17R_STATE {
     /* Idle firmware service: with no generation in flight nothing else drains
      * the mailboxes and report rings (the firmware's periodic reports keep
      * arriving), so the poll keeps running and calls agxw_g17_boot_poll every
-     * IdleServiceMs (AgxwG17IdleServiceMs, default 16; 0 = off). */
+     * IdleServiceMs (AgxwIdleServiceMs, default 16; 0 = off). */
     ULONG IdleServiceMs;
     volatile LONG64 LastIdlePoll; /* interlocked; DeviceLock writers */
     ULONG IdlePolls;              /* DeviceLock */
@@ -319,7 +319,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG RefusalCountPending;  /* RefusalCountValue to write */
     volatile LONG RefusalCountValue;
     LONG RefusalAttempts;               /* FlushOwner: record writes tried */
-    /* L2: AgxwG17PersistRefusedPayload (driver key) at start: keep the bytes. */
+    /* L2: AgxwPersistRefusedPayload (driver key) at start: keep the bytes. */
     BOOLEAN PersistRefusedPayload;
     /* 0.19.20.0 (FAILURE-MODES-g17-compute.md F107, DeviceLock): the job whose
      * render generations the TIB lines follow, and the tib its last one
@@ -403,13 +403,13 @@ typedef struct _AGXW_G17R_STATE {
     uint32_t PendingHead;
     uint32_t PendingCount;
     uint32_t SharedObjectCount;
-    volatile LONG HandOffSwitches; /* persisted as AgxwG17HandOffSwitches */
+    volatile LONG HandOffSwitches; /* persisted as AgxwHandOffSwitches */
     volatile LONG FaultPid;        /* active/inflight owner PID latched on GPU loss */
     /* Event-driven wake for BuildPagingBuffer walked waits (NotificationEvent). */
     KEVENT WorkRetiredEvent;
     /* Live G17 per-submit performance telemetry (persisted in driver key). */
-    ULONG TaInlineMaxUs;     /* AgxwG17TaInlineUs (default 80 when PendingCount == 0) */
-    ULONG TaThreadPollMaxUs; /* AgxwG17TaPollMaxUs (default 300, max 10000) */
+    ULONG TaInlineMaxUs;     /* AgxwTaInlineUs (default 80 when PendingCount == 0) */
+    ULONG TaThreadPollMaxUs; /* AgxwTaPollMaxUs (default 300, max 10000) */
     volatile LONG TaWatchActive;
     volatile LONG TaWatchOuterHead;
     struct agxw_g17_job *volatile TaWatchJob;
@@ -455,8 +455,8 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 FragDbToIrqTotalUs;
     /* 0.48.0.0: host performance effort (25G76 RegionC + 0xe4) & fanless SMC GPU
      * thermal throttling + live Task Manager GPU temperature. */
-    ULONG BoostEffort;             /* AgxwG17Effort (default 0x10000 = 1578 MHz boost) */
-    ULONG IdleEffortHoldMs;        /* AgxwG17IdleEffortMs (default 120 ms normal / 32 ms warm+) */
+    ULONG BoostEffort;             /* AgxwEffort (default 0x10000 = 1578 MHz boost) */
+    ULONG IdleEffortHoldMs;        /* AgxwIdleEffortMs (default 120 ms normal / 32 ms warm+) */
     volatile LONG64 LastWorkTime;  /* interrupt time of last submit/retire (interlocked) */
     BOOLEAN LastServiceDrainedPending; /* DeviceLock: pass just doorbelled queued submit */
     BOOLEAN DeferredCrossVmDrain;      /* DeviceLock: notify job N before cross-VM handoff */
@@ -948,7 +948,7 @@ static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Jo
 {
     /* Boot 2, L8 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
      * L8-1..L8-4): AgxwG17SessionPersistJob makes the job it is handed the
-     * one AgxwG17JobTrace is written from, from then on. A job never published
+     * one AgxwJobTrace is written from, from then on. A job never published
      * (an open refused, BUSY once the boot's one job graph is taken) never
      * replaces a published job's trace, scheduled, written or still to come:
      * the diagnosis needs the accepted job's. The refusal itself stays in the
@@ -1213,20 +1213,20 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
  * (written and ZwFlushKey'd at once); others, at most once a second. The
  * adapter's counters are not reset by a TDR; the next boot's first journal
  * write replaces them.
- * - AgxwG17WalkedSlotsRetired: walked TTBAT contexts whose VM went, retired
- *   until reboot (M3's call (c)); AgxwG17WalkedHandOffsRefused: hand-offs
+ * - AgxwWalkedSlotsRetired: walked TTBAT contexts whose VM went, retired
+ *   until reboot (M3's call (c)); AgxwWalkedHandOffsRefused: hand-offs
  *   refused because the retained job's context was walked.
  * - Item 17: AgxwRefusedFence{Seen,Completed,Covered,LateSilenced,Overflow}
  *   (178-fence's adapter counters); AgxwSubmitOutOfOrder (F1);
- *   AgxwJ813NoProducerRefused, the total over the kinds (the lift's
- *   refusals, reason 45); AgxwG17BindsDroppedRefused (reason 40). */
+ *   AgxwNoProducerRefused, the total over the kinds (the lift's
+ *   refusals, reason 45); AgxwBindsDroppedRefused (reason 40). */
 static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 {
     static const PCWSTR names[12] = {
-        L"AgxwG17WalkedSlotsRetired",   L"AgxwG17WalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
+        L"AgxwWalkedSlotsRetired",   L"AgxwWalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
         L"AgxwRefusedFenceCompleted",   L"AgxwRefusedFenceCovered",      L"AgxwRefusedFenceLateSilenced",
-        L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwJ813NoProducerRefused",
-        L"AgxwG17BindsDroppedRefused",  L"AgxwG17PersistRefusedKept",    L"AgxwG17HandOffSwitches"};
+        L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwNoProducerRefused",
+        L"AgxwBindsDroppedRefused",  L"AgxwPersistRefusedKept",    L"AgxwHandOffSwitches"};
     PAGXW_ADAPTER adapter = St->Adapter;
     UNICODE_STRING name;
     ULONG values[12];
@@ -1648,31 +1648,31 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
     static const PCWSTR names[74] = {
-        L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
-        L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
-        L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
-        L"AgxwG17PollFires",       L"AgxwG17PollArms",        L"AgxwG17TaInlineHits",
-        L"AgxwG17TaInlineMisses",  L"AgxwG17HandoffFastHits", L"AgxwG17ObjCheckSkip",
-        L"AgxwG17ObjCheckFull",    L"AgxwG17SubmitAvgUs",     L"AgxwG17SubmitMaxUs",
-        L"AgxwG17PrepAvgUs",       L"AgxwG17TaAvgUs",         L"AgxwG17FragAvgUs",
-        L"AgxwG17PerfState",       L"AgxwG17PerfUpdates",     L"AgxwG17IrqToSvcAvgUs",
-        L"AgxwG17HwTaAvgTicks",    L"AgxwG17HwFragAvgTicks",  L"AgxwG17DrawSettleHits",
-        L"AgxwG17TicksPerUs",      L"AgxwG17CompThreadWakes", L"AgxwG17FragDbToIrqAvgUs",
-        L"AgxwG17PmcRaised",       L"AgxwG17PmcStatus",       L"AgxwG17TaPollHits",
-        L"AgxwG17TaPollMisses",    L"AgxwG17PendingHits",     L"AgxwG17PendingPeak",
-        L"AgxwG17IrqLevels",       L"AgxwG17IrqVectors",      L"AgxwG17SyncMsg",
-        L"AgxwG17SyncProbeIrql",   L"AgxwG17IsrIrql",         L"AgxwG17DiagIsrState",
-        L"AgxwG17DiagIsrEnters",   L"AgxwG17DiagIsrExits",    L"AgxwG17DiagSyncState",
-        L"AgxwG17ActualPstate",    L"AgxwG17TgtPstate",       L"AgxwG17FreqMhz",
-        L"AgxwG17LimiterMask",     L"AgxwG17GpuPowerMw",      L"AgxwG17Effort",
-        L"AgxwG17GpuTempDeciC",    L"AgxwG17ApertureMb",      L"AgxwG17UmaSlabsLive",
-        L"AgxwG17UmaSlabsPeak",    L"AgxwG17UmaSlabsLeased",  L"AgxwG17UmaSlabsFreed",
-        L"AgxwG17UmaSharedHits",   L"AgxwG17UmaRetirePending",L"AgxwG17ThermLevel",
-        L"AgxwG17DieTempDeciC",    L"AgxwG17PipelineHits",    L"AgxwG17TargetGeomSwitches",
-        L"AgxwG17PrepTargetAvgUs", L"AgxwG17HwTaToFragGapAvgTicks",
-        L"AgxwG17HwSpanAvgTicks",  L"AgxwG17TargetCacheHits", L"AgxwG17TargetCacheMisses",
-        L"AgxwG17HwComputeAvgTicks", L"AgxwG17LimiterLimit",  L"AgxwG17FreqF32",
-        L"AgxwG17FaultPid",         L"AgxwG17HwComputeCount", L"AgxwG17HwComputeTotalMs"};
+        L"AgxwIrqCount",        L"AgxwIrqArmed",        L"AgxwIsrEntries",
+        L"AgxwIsrClaims",       L"AgxwIsrUnclaimed",    L"AgxwIsrGfxMsgs",
+        L"AgxwIsrGfx1Msgs",     L"AgxwIsrWakeDpc",      L"AgxwIsrOverflow",
+        L"AgxwPollFires",       L"AgxwPollArms",        L"AgxwTaInlineHits",
+        L"AgxwTaInlineMisses",  L"AgxwHandoffFastHits", L"AgxwObjCheckSkip",
+        L"AgxwObjCheckFull",    L"AgxwSubmitAvgUs",     L"AgxwSubmitMaxUs",
+        L"AgxwPrepAvgUs",       L"AgxwTaAvgUs",         L"AgxwFragAvgUs",
+        L"AgxwPerfState",       L"AgxwPerfUpdates",     L"AgxwIrqToSvcAvgUs",
+        L"AgxwHwTaAvgTicks",    L"AgxwHwFragAvgTicks",  L"AgxwDrawSettleHits",
+        L"AgxwTicksPerUs",      L"AgxwCompThreadWakes", L"AgxwFragDbToIrqAvgUs",
+        L"AgxwPmcRaised",       L"AgxwPmcStatus",       L"AgxwTaPollHits",
+        L"AgxwTaPollMisses",    L"AgxwPendingHits",     L"AgxwPendingPeak",
+        L"AgxwIrqLevels",       L"AgxwIrqVectors",      L"AgxwSyncMsg",
+        L"AgxwSyncProbeIrql",   L"AgxwIsrIrql",         L"AgxwDiagIsrState",
+        L"AgxwDiagIsrEnters",   L"AgxwDiagIsrExits",    L"AgxwDiagSyncState",
+        L"AgxwActualPstate",    L"AgxwTgtPstate",       L"AgxwFreqMhz",
+        L"AgxwLimiterMask",     L"AgxwGpuPowerMw",      L"AgxwEffort",
+        L"AgxwGpuTempDeciC",    L"AgxwApertureMb",      L"AgxwUmaSlabsLive",
+        L"AgxwUmaSlabsPeak",    L"AgxwUmaSlabsLeased",  L"AgxwUmaSlabsFreed",
+        L"AgxwUmaSharedHits",   L"AgxwUmaRetirePending",L"AgxwThermLevel",
+        L"AgxwDieTempDeciC",    L"AgxwPipelineHits",    L"AgxwTargetGeomSwitches",
+        L"AgxwPrepTargetAvgUs", L"AgxwHwTaToFragGapAvgTicks",
+        L"AgxwHwSpanAvgTicks",  L"AgxwTargetCacheHits", L"AgxwTargetCacheMisses",
+        L"AgxwHwComputeAvgTicks", L"AgxwLimiterLimit",  L"AgxwFreqF32",
+        L"AgxwFaultPid",         L"AgxwHwComputeCount", L"AgxwHwComputeTotalMs"};
     UNICODE_STRING name;
     ULONG values[74];
     struct agxw_g17_perf_snapshot perf;
@@ -1927,7 +1927,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
                                          KEY_WRITE, &key);
         if (NT_SUCCESS(status))
         {
-            RtlInitUnicodeString(&name, L"AgxwG17DdiJournal");
+            RtlInitUnicodeString(&name, L"AgxwDdiJournal");
             status = ZwSetValueKey(key, &name, 0, REG_BINARY, &st->JournalCopy,
                                    (ULONG)sizeof(st->JournalCopy));
             AgxwG17rWriteSetRootCounts(st, key);
@@ -2819,7 +2819,7 @@ static int32_t AgxwG17rQueueDestroy(void *Context, uint32_t ContextId, uint64_t 
  * process's tables. It rests on the job open's reservation check
  * (RequireReservation: a job opens only for a process whose driver-range
  * reservation succeeded, and system processes never get one, Process.c), and
- * the operator's AgxwG17ReserveVa=0 would turn that check off. Any G17 start
+ * the operator's AgxwReserveVa=0 would turn that check off. Any G17 start
  * on the J813 (unified or render-only: both can open a job) refuses a present
  * 0, closed: journalled as START RESERVATION, status
  * AGXW_G17_RESERVE_VA_OFF_REFUSED, where 0, detail 0 (the value), the check
@@ -2831,7 +2831,7 @@ static NTSTATUS AgxwG17rStartReserveVa(AGXW_G17R_STATE *St, DEVICE_OBJECT *Drive
     ULONG value = 1u;
 
     St->RequireReservation = TRUE;
-    if (!AgxwReadDriverKeyDword(DriverKeyDevice, L"AgxwG17ReserveVa", &value) || value != 0u)
+    if (!AgxwReadDriverKeyDword(DriverKeyDevice, L"AgxwReserveVa", &value) || value != 0u)
         return STATUS_SUCCESS;
     if (AgxwUsesG17Backend(St->Adapter) &&
         agxw_profile_is_42bit(AgxwHardwareProfile(St->Adapter)))
@@ -2910,20 +2910,20 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     }
     {
         ULONG value = 0;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleServiceMs",
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwIdleServiceMs",
                                    &value))
             st->IdleServiceMs = value > 1000u ? 1000u : value;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaInlineUs",
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwTaInlineUs",
                                    &value))
             st->TaInlineMaxUs = value > 1000u ? 1000u : value;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaPollMaxUs",
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwTaPollMaxUs",
                                    &value))
             st->TaThreadPollMaxUs = value > 10000u ? 10000u : value;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17BoostEffortOverride", &value))
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwBoostEffortOverride", &value))
             st->BoostEffort = value > AGXW_G17_EFFORT_MAX ? AGXW_G17_EFFORT_MAX : value;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleEffortMs", &value))
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwIdleEffortMs", &value))
             st->IdleEffortHoldMs = value > 1000u ? 1000u : value;
-        /* AgxwG17ReserveVa is read once the journal can record a refusal
+        /* AgxwReserveVa is read once the journal can record a refusal
          * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
@@ -2932,7 +2932,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
 #ifdef AGXW_G17_BRINGUP_UNSAFE_HANDOFF
         /* A12, bring-up builds only: 0.19.12.0's hand-off (no scrub). Any
          * other build never reads it, and the job core ignores the flag. */
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17HandoffUnsafeNoScrub",
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwHandoffUnsafeNoScrub",
                                    &value) &&
             value != 0u)
             st->JobOps.flags |= AGXW_G17_JOB_UNSAFE_NO_SCRUB;
@@ -2942,7 +2942,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeEvent(&st->WorkRetiredEvent, NotificationEvent, TRUE);
     agxw_g17_ddi_journal_init(&st->Journal);
     st->Journal.root_bits = bits;
-    /* P5: AgxwG17RefusalCount = 0 at the start's flush; a record beside a
+    /* P5: AgxwRefusalCount = 0 at the start's flush; a record beside a
      * zero count is an earlier boot's. */
     agxw_g17_refusal_ledger_init(&st->Refusals);
     st->RefusalCountPending = 1;
@@ -2991,7 +2991,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
     /* Proof that persistence works at all (D1): written synchronously.
-     * 0.19.18.0: bit 63 = AgxwG17PersistRefusedPayload was set (L2). */
+     * 0.19.18.0: bit 63 = AgxwPersistRefusedPayload was set (L2). */
     AgxwG17rRecord(st, AGXW_G17_DDI_START, AGXW_G17_REASON_OK, STATUS_SUCCESS, 0,
                    bits | ((ULONGLONG)st->IdleServiceMs << 16) |
                        ((ULONGLONG)st->JobOps.split_delay_us << 32) |
@@ -3610,7 +3610,7 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
     }
     /* Windows ARM64 allocates 4 KiB-aligned contiguous runs whose virtual and
      * physical alignments mod 16 KiB are independent. Align using the physical
-     * address (matching AppleAgxWddmG17.c, Memory.c, and Paging.c) rather than
+     * address (matching AppleAgxWddmUnifiedGpu.c, Memory.c, and Paging.c) rather than
      * the virtual address so the carved 16 KiB slab is always physically 16 KiB
      * aligned even after RAM fragmentation. */
     {
@@ -4814,7 +4814,7 @@ completed:
                                doorbellQpc.QuadPart, fragQpc, PrimaryWrites);
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
-        /* Inline fast TA->Fragment handoff: poll briefly (AgxwG17TaInlineUs,
+        /* Inline fast TA->Fragment handoff: poll briefly (AgxwTaInlineUs,
          * default 80 us) only when this is the final command of the submit and
          * nothing is queued behind it, so multi-command submits immediately
          * pipeline subsequent passes onto the hardware ring without stalling. */
@@ -5942,7 +5942,7 @@ BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 LONG AgxwG17RenderOutstandingCount(PAGXW_ADAPTER Adapter)
 {
-    /* Producer S1: copies_with_gpu_outstanding (AgxwJ813SnapshotCopyV2). */
+    /* Producer S1: copies_with_gpu_outstanding (AgxwSnapshotCopyV2). */
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
     return st != NULL ? InterlockedCompareExchange(&st->Outstanding, 0, 0) : 0;
@@ -6564,8 +6564,8 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
     AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_STALL,
                    agxw_g17_ddi_stall_status(p, elapsedMs), where,
                    agxw_g17_ddi_stall_detail(&progress));
-    /* AgxwG17JobTrace (FINAL snapshot = the state at the stall), the boot
-     * trace and AgxwG17JobResult = the last service result. */
+    /* AgxwJobTrace (FINAL snapshot = the state at the stall), the boot
+     * trace and AgxwJobResult = the last service result. */
     if (job != NULL)
         AgxwG17rSchedulePersist(St, job, p->last_result);
 }

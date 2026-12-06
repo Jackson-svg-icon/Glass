@@ -299,7 +299,7 @@ static int wait_expired(struct agxw_g17_boot *b, uint64_t start, uint32_t deadli
     return iterations >= backstop ? 2 : 0;
 }
 
-/* AgxwG17Waits: the last wait of the class and the most polls; resets the count. */
+/* AgxwWaits: the last wait of the class and the most polls; resets the count. */
 static void wait_record(struct agxw_g17_boot *b, uint32_t cls, uint32_t us, uint32_t end)
 {
     struct agxw_g17_waits_record *r = &b->waits;

@@ -12,7 +12,7 @@ def run(cmd,name):
  r['commands'].append([str(x) for x in cmd]);
  with (out/name).open('w') as f:return subprocess.run([str(x) for x in cmd],stdout=f,stderr=subprocess.STDOUT,env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0'),timeout=1800).returncode
 try:
- files=[HERE/'e2e.c',HERE/'run.py',HERE/'bind-baseline.py',HERE/'README.md',HERE/'FAILURE-MODEL.md',HERE/'cases.json',km.HERE/'e2e.c',km.JOB_REPLAY,km.BOOT_REPLAY,km.DECODER,ROOT/'drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c']+km.CORE_SOURCES+list(km.CORE.glob('*.h'))
+ files=[HERE/'e2e.c',HERE/'run.py',HERE/'bind-baseline.py',HERE/'README.md',HERE/'FAILURE-MODEL.md',HERE/'cases.json',km.HERE/'e2e.c',km.JOB_REPLAY,km.BOOT_REPLAY,km.DECODER,ROOT/'drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c']+km.CORE_SOURCES+list(km.CORE.glob('*.h'))
  r['sources']={str(x.relative_to(ROOT)):sha(x) for x in files}
  cc=shutil.which('clang');flags=[cc,'-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-g','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined','-I',km.CORE,'-I',km.UAT,'-I',km.KMD]
  assert run(flags+[HERE/'e2e.c']+km.CORE_SOURCES+['-o',out/'e2e'],'build.log')==0,'build'

@@ -4,7 +4,7 @@
 
 Builds the whole AppleAgxWddm miniport (the source list of
 drivers/AppleAgxWddm/build-macos.sh, compiled with the same clang-cl target
-and WDK headers) except km/AppleAgxWddmG17.c (the firmware session, replaced
+and WDK headers) except km/AppleAgxWddmUnifiedGpu.c (the firmware session, replaced
 by replay.c's hardware-free session), links it with kstubs.c (the kernel
 services) and replay.c (the cases), and runs the ARM64 image bare-metal in
 qemu-system-aarch64 (TCG, no hardware, no network).
@@ -48,7 +48,7 @@ def driver_sources(tree):
     for s in re.findall(r'"([^"]+)"', block):
         s = s.replace("$driver_dir", str(tree / "drivers/AppleAgxWddm"))
         s = s.replace("$project_dir", str(tree))
-        if not s.endswith("/AppleAgxWddmG17.c"):
+        if not s.endswith("/AppleAgxWddmUnifiedGpu.c"):
             out.append(Path(s))
     return out
 
@@ -80,7 +80,7 @@ MUTANTS = (
      "must_fail": ["FAIL c2b_storm: journal ZwFlushKey over the 60 s storm <= 2 (the two first pairs, each once)"]},
     {"name": "m2b-one-mask",
      "what": "success and failure share one mask: a success after a failure of the same type is not new",
-     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c",
      "old": "        first = (st->QaiSucceeded & bit) == 0u;\n",
      "new": "        first = ((st->QaiSucceeded | st->QaiFailed) & bit) == 0u;\n",
      "cases": ["c2b_new_pair"],
@@ -112,7 +112,7 @@ MUTANTS = (
      "must_fail": ["FAIL c2b_storm: probe writes over the 60 s storm <= 3 (the latch's bits only)"]},
     {"name": "m2c-unbounded-failure",
      "what": "the once-a-second bound on a failing query's probe write removed",
-     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c",
      "old": "    if (!FirstPair && last != 0u && now - last < 10000000u)\n        return FALSE;\n",
      "new": "    if (0)\n        return FALSE;\n",
      "cases": ["c2c_failure_bound"],

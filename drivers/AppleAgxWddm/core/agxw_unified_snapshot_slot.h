@@ -3,11 +3,11 @@
 #define AGXW_J813_SNAPSHOT_SLOT_H
 /*
  * 0.20.3.0 U1a: which memory the two standard snapshot slots took, and why.
- * Start parameter AgxwJ813SnapshotSlotCache (REG_DWORD, device driver key),
+ * Start parameter AgxwSnapshotSlotCache (REG_DWORD, device driver key),
  * read once at pool init: absent or 0 = mode 0, the released pool slots
  * (MmNonCached); 1 = mode 1, the slots in chunks of their own,
  * MmWriteCombined, taken at pool init; anything else = mode 0, recorded as
- * unknown. Registry value AgxwJ813SnapshotSlotV1 (REG_BINARY, device driver
+ * unknown. Registry value AgxwSnapshotSlotV1 (REG_BINARY, device driver
  * key), written at pool init and at the first reservation (when applied is
  * final; that write is followed by one key flush). Decoder:
  * integration/j813-unified-display/decode-snapshot-slot-v1.py. WDK-free.
@@ -39,7 +39,7 @@ struct agxw_j813_snapshot_slot_v1 {
 };
 
 #if !defined(__cplusplus)
-_Static_assert(sizeof(struct agxw_j813_snapshot_slot_v1) == 40, "AgxwJ813SnapshotSlotV1 is 40 bytes");
+_Static_assert(sizeof(struct agxw_j813_snapshot_slot_v1) == 40, "AgxwSnapshotSlotV1 is 40 bytes");
 #endif
 
 #if defined(__cplusplus)

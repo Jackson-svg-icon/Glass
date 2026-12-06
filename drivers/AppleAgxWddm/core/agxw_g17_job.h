@@ -161,7 +161,7 @@ struct agxw_g17_job_ops {
  * does not require agxw_g17_job_scrub. That is 0.19.12.0's hand-off: the
  * next VM inherits the previous one's driver objects as they are. Any other
  * build ignores the flag and always requires the scrub. The WDDM driver sets
- * it from the admin-only driver-key DWORD AgxwG17HandoffUnsafeNoScrub. */
+ * it from the admin-only driver-key DWORD AgxwHandoffUnsafeNoScrub. */
 #define AGXW_G17_JOB_UNSAFE_NO_SCRUB 0x4u
 /* Skip live SGX core MMIO readback (SGX + 0x21168..) inside fault(). After a
  * 10 s timeout GFX1 idle power-gating can clock-gate the SGX core block while

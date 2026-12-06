@@ -147,7 +147,7 @@ def run_mutant(m,tree,out,base_cases,base_failures):
 def main():
  p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.add_argument('--tree',type=Path,default=R);p.add_argument('--mutants',action='store_true');a=p.parse_args();o=a.out.resolve();o.mkdir(parents=True,exist_ok=False)
  tree=a.tree.resolve();D=tree/'drivers/AppleAgxWddm'
- t=(D/'km/AppleAgxWddmMemory.c').read_text();g17=(D/'km/AppleAgxWddmG17Render.c').read_text()
+ t=(D/'km/AppleAgxWddmMemory.c').read_text();g17=(D/'km/AppleAgxWddmUnifiedRender.c').read_text()
  block=t[t.index('#define AGXW_ALLOCATION_FALLBACK_BLOCK_MAGIC'):t.index('typedef struct _AGXW_OPEN_ALLOCATION')]
  pool=t[t.index('/* A bounded primary-only pool'):t.index('static NTSTATUS AgxwMemoryPrimaryArenaReserve(')]
  funcs=['AgxwMemoryFallbackRecordsProvision','AgxwMemoryFallbackRecordsDestroy','AgxwMemoryCopySourceIntoShadowLocked','AgxwMemoryCopyShadowBytesToSourcePageLocked','AgxwStandardNativeReadyLocked','AgxwStandardNativeCopyLocked','AgxwPrimaryWriteAllocationValid','AgxwPrimaryWritesQuarantineLocked','AgxwPrimaryWritesCancelLocked','AgxwPrimaryWritesValidateLocked','AgxwPrimaryWritesPublishedLocked','AgxwPrimaryWritesCompleteLocked','AgxwCddRectInside','AgxwCddFormatsByteCompatible','AgxwStandardShadow','AgxwStandardCpuReadyLocked','AgxwStandardCddLocked','AgxwDisplayAllocationNeedsSnapshot','AgxwCddMapSpanLocked','AgxwCddUnmapSpan','AgxwStandardSnapshotCopyLocked','AgxwStandardSnapshotAcquireLocked','AgxwStandardSnapshotSlotPages','AgxwStandardSnapshotFillLocked','AgxwDereferenceDisplayPhysicalPagesLocked']
@@ -168,7 +168,7 @@ def main():
  cdd=function(t,'AgxwExecuteCddPresentInternal');assert cdd.index('AgxwStandardCddLocked(')<cdd.index('AgxwAdoptNoteCddTouchLocked(')
  publish=function(g17,'AgxwG17rPublish');assert publish.index('AgxwPrimaryWritesValidateLocked(')<publish.index('AgxwPrimaryWritesPublishedLocked(')
  submit=(D/'km/AppleAgxWddmSubmit.c').read_text();assert 'NT_SUCCESS(execute_status) && (!Adapter->G17PrimaryWriteContract || referenced)'in submit
- files=[D/'km/AppleAgxWddmMemory.c',D/'km/AppleAgxWddmSubmit.c',D/'km/AppleAgxWddmPaging.c',D/'km/AppleAgxWddmG17Render.c',D/'km/AppleAgxWddm.h',D/'core/agxw_memory.h',D/'core/agxw_contract.h',D/'core/agxw_contract.c',D/'core/agxw_profile.c',D/'core/agxw_cdd_copy.h',D/'core/agxw_cdd_copy.c',H/'run.py',H/'run-standard.py',H/'standard-shim.h',H/'standard-e2e.c',H/'standard-r1fast-e2e.c',R/'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md']
+ files=[D/'km/AppleAgxWddmMemory.c',D/'km/AppleAgxWddmSubmit.c',D/'km/AppleAgxWddmPaging.c',D/'km/AppleAgxWddmUnifiedRender.c',D/'km/AppleAgxWddm.h',D/'core/agxw_memory.h',D/'core/agxw_contract.h',D/'core/agxw_contract.c',D/'core/agxw_profile.c',D/'core/agxw_cdd_copy.h',D/'core/agxw_cdd_copy.c',H/'run.py',H/'run-standard.py',H/'standard-shim.h',H/'standard-e2e.c',H/'standard-r1fast-e2e.c',R/'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md']
  pins={str(p):sha(p)for p in files};cc=subprocess.check_output(['xcrun','--find','clang'],text=True).strip()
  base=['/usr/bin/clang','-std=c11','-g','-O1','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-multichar','-DAGXW_SHIM_MM_MODEL']+defs+['-fsanitize=address,undefined','-I'+str(H),'-I'+str(o),'-I'+str(D/'core'),'-I'+str(tree/'drivers/AppleAgxGpu/cores/agx-uat-core')]
  core=[str(D/'core/agxw_cdd_copy.c'),str(D/'core/agxw_profile.c'),str(D/'core/agxw_contract.c')]

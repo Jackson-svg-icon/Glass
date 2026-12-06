@@ -1810,10 +1810,10 @@ VOID AgxwBackingPoolReleaseKernel(
 }
 
 /* U1a (0.20.3.0): the primary pool's start parameters (driver-key DWORDs, read
- * once at pool init, PASSIVE, before Started) and its AgxwJ813SnapshotSlotV1
- * record (written as the flip worker writes AgxwJ813SnapshotCopyV1, never under
+ * once at pool init, PASSIVE, before Started) and its AgxwSnapshotSlotV1
+ * record (written as the flip worker writes AgxwSnapshotCopyV1, never under
  * AgxwMemoryLock; Flush adds one ZwFlushKey). */
-#include "agxw_j813_snapshot_slot.h"
+#include "agxw_unified_snapshot_slot.h"
 static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG *Value)
 {
     return Adapter->PhysicalDeviceObject != NULL &&
@@ -1830,7 +1830,7 @@ static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
         !NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
             PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key)))
         return;
-    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotSlotV1");
+    RtlInitUnicodeString(&name, L"AgxwSnapshotSlotV1");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)Record, sizeof(*Record));
     if (Flush)
         (VOID)ZwFlushKey(key);
@@ -1839,9 +1839,9 @@ static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
 
 /* A bounded primary-only pool, provisioned before adapter publication. These
  * are Windows allocations, not AGBP/ACPI memory and not per-submit shadows. */
-#include "agxw_j813_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
-#include "agxw_j813_snapshot_slot.h" /* and U1a's slot record */
-#include "agxw_j813_refill_origin.h" /* and the origin counter's record */
+#include "agxw_unified_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
+#include "agxw_unified_snapshot_slot.h" /* and U1a's slot record */
+#include "agxw_unified_refill_origin.h" /* and the origin counter's record */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
@@ -1910,22 +1910,22 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     ULONG Leased;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
-    /* Fix (b) visibility (AgxwJ813SnapshotCopyV1), under DeviceLock. */
+    /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */
     struct agxw_j813_snapshot_copy_v1 CopyRecord;
     uint64_t CopyFlushedAt100ns;
-    /* 0.20.3.0 origin counter (AgxwJ813RefillOriginV1), beside the copy
+    /* 0.20.3.0 origin counter (AgxwRefillOriginV1), beside the copy
      * record and flushed with it, under DeviceLock. */
     struct agxw_j813_refill_origin_v1 OriginRecord;
     /* U1b (0.20.3.0): the whole-frame source MDL (one piece at a time), used
      * only by AgxwStandardSnapshotCopyLocked under DeviceLock (both its
      * callers hold it); the pieces copied by spans instead (a refused map),
      * and the copies whose every piece was mapped whole. Both persisted in
-     * AgxwJ813RefillOriginV1 at the copy record's flush (part 37 item 1). */
+     * AgxwRefillOriginV1 at the copy record's flush (part 37 item 1). */
     AGXW_CDD_WHOLE_MDL WholeMap;
     ULONG WholeMapFallbacks;
     uint64_t WholeMapCopies;
     /* U1a (0.20.3.0): mode 1's chunks taken at init and not yet published;
-     * the AgxwJ813SnapshotSlotV1 record, and whether the first reservation's
+     * the AgxwSnapshotSlotV1 record, and whether the first reservation's
      * write is done. Under AgxwMemoryLock after publication. */
     BOOLEAN SlotOwnReady;
     BOOLEAN SlotRecorded;
@@ -2246,7 +2246,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     record->requested = AGXW_J813_SNAPSHOT_SLOT_ABSENT;
     record->applied = AGXW_J813_SNAPSHOT_SLOT_RELEASED;
     record->copy_loop_requested = AGXW_J813_SNAPSHOT_SLOT_ABSENT;
-    if (AgxwG17PoolParameter(Adapter, L"AgxwJ813SnapshotSlotCache", &requested))
+    if (AgxwG17PoolParameter(Adapter, L"AgxwSnapshotSlotCache", &requested))
         record->requested = requested;
     if (record->requested == AGXW_J813_SNAPSHOT_SLOT_OWN_WC) {
         NTSTATUS own = AgxwG17OwnSlotChunksAllocate(pool, low, high, boundary);

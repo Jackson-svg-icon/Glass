@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Decode AgxwG17BootTrace (struct agxw_g17_boot_trace) as JSON.
+/* Decode AgxwBootTrace (struct agxw_g17_boot_trace) as JSON.
  * usage: decode-trace <trace.bin>
  * The structure uses fixed-width fields only, so the Windows ARM64 layout
  * equals the host layout; the size field is checked. */

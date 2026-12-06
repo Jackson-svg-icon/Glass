@@ -6,7 +6,7 @@ H=Path(__file__).resolve().parent;R=H.parents[1]
 s=importlib.util.spec_from_file_location('km',H.parent/'agx-wddm-g17-compute-km/run.py');km=importlib.util.module_from_spec(s);s.loader.exec_module(km)
 p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();o=a.output.resolve();o.mkdir(parents=True,exist_ok=False)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-files=[H/'e2e.c',H/'run.py',H.parent/'agx-wddm-g17-first-compute/e2e.c',km.HERE/'e2e.c',km.JOB_REPLAY,km.BOOT_REPLAY,H/'README.md',R/'drivers/AppleAgxWddm/FAILURE-MODES-target-rebuild.md',R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c']+km.CORE_SOURCES+list(km.CORE.glob('*.h'))
+files=[H/'e2e.c',H/'run.py',H.parent/'agx-wddm-g17-first-compute/e2e.c',km.HERE/'e2e.c',km.JOB_REPLAY,km.BOOT_REPLAY,H/'README.md',R/'drivers/AppleAgxWddm/FAILURE-MODES-target-rebuild.md',R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c']+km.CORE_SOURCES+list(km.CORE.glob('*.h'))
 r={'result':'FAIL','hardware_qualified':False,'sources':{str(p):sha(p) for p in files},'inputs':{str(p):sha(p) for p in (km.DEFAULT_BUNDLE,km.DEFAULT_RGBA)},'commands':[],'model_limits':['firmware scheduling and raster effects modeled','actual KMD publication body; OS logging and object-check boundary modeled','large-dimension lifecycle is not shader/image qualification']}
 def run(c,f):
  r['commands'].append([str(x) for x in c])
@@ -15,7 +15,7 @@ def publish(text):
  start=text.index('static NTSTATUS AgxwG17rPublish(');end=text.index('\n_Use_decl_annotations_',start)
  return text[start:end]+'\n'
 cc=Path(subprocess.check_output(['xcrun','--find','clang'],text=True).strip()).resolve();sdk=Path(subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()).resolve();ld=Path(subprocess.check_output(['xcrun','--find','ld'],text=True).strip()).resolve();resource=Path(subprocess.check_output([str(cc),'--print-resource-dir'],text=True).strip()).resolve();tool_files=[cc,ld]+list(resource.glob('lib/darwin/libclang_rt.asan_osx_dynamic.dylib'))+[x for x in (sdk/'SDKSettings.json',sdk/'SDKSettings.plist') if x.is_file()];r['tools']={str(x):sha(x) for x in tool_files};r['sdk_path']=str(sdk);r['compiler_version']=subprocess.check_output([str(cc),'--version'],text=True);r['toolchain_scope']='Actual host compiler pinned; system SDK/libc/linker runtime is not a hermetic closure. ARM64 WDK build has its separate full input receipt.'
-body=publish((R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c').read_text());(o/'publish.inc').write_text(body)
+body=publish((R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c').read_text());(o/'publish.inc').write_text(body)
 try:
  c=[cc,'-isysroot',sdk,'-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-unused-variable','-g','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined','-I',o,'-I',km.CORE,'-I',km.UAT,'-I',km.KMD,H/'e2e.c']+km.CORE_SOURCES+['-o',o/'e2e']
  assert run(c,'build.log')==0,'compile';r['exit']=run([o/'e2e',o,km.DEFAULT_BUNDLE,km.DEFAULT_RGBA],'e2e.log')

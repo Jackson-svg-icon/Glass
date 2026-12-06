@@ -13,7 +13,7 @@ From one clean commit of this tree and the commits pinned in tools/one-tree/PINS
                           build-native-tools.py), recorded in OUT/generated and the manifest
   aurora-offscreen-test.exe  tools/one-tree/offscreen-test (step 3; built when its source exists)
   aurora-gears-test.exe      tools/one-tree/gears-test (spinning 3D gears; built when its source exists)
-renders the INF from drivers/AppleAgxWddm/AppleAgxWddmJ813Unified.inx, stamps ONE version (read from
+renders the INF from drivers/AppleAgxWddm/AppleAgxWddm.inx, stamps ONE version (read from
 core/agxw_agreement.h) into the INF and checks it in every binary, and writes OUT/package/ with
 MANIFEST.json and SHA256SUMS. The manifest holds no time or run path: two runs of one commit give the
 same file. Everything else of a run (logs, unsigned and unstripped images, records) is under OUT/.
@@ -56,7 +56,7 @@ MESA_CONFIG_REFUSED = (r'^(filter\..*|core\.(hookspath|sparsecheckout|sparsechec
                        r'safecrlf|worktree)|extensions\.worktreeconfig)$')
 BAN = re.compile(r'wifi|wlan|password|passwd|psk|credential|secret|wpa', re.I)
 BAN_EXCEPT = {'drivers/AppleAgxWddm/tests/AgxwPagingTests.c'}   # "wpa" inside "AgxwPaging" (ruled, 0.20.3.0 record)
-SWITCHES = ('AgxwJ813FirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent',
+SWITCHES = ('AgxwFirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent',
             'AgxwFirstDrawTest', 'AgxwFirstDrawAll')
 
 
@@ -678,7 +678,7 @@ def main():
         shutil.copy2(dxvk_bin / n, pkg / n)
     shutil.copy2(mesa_out / 'bin/vulkan_asahi.dll', pkg / 'vulkan_asahi.dll')
     shutil.copy2(mesa_out / 'symbols/vulkan_asahi.unstripped.dll', out / 'symbols/vulkan_asahi.unstripped.dll')
-    shutil.copy2(src / 'tools/one-tree/j813-icd.json', pkg / 'j813-icd.json')
+    shutil.copy2(src / 'drivers/AppleAgxWddm/asahi_d3dkmt_icd.json', pkg / 'asahi_d3dkmt_icd.json')
     if 'offscreen_test' in builds:
         shutil.copy2(work / 'test/aurora-offscreen-test.exe', pkg / 'aurora-offscreen-test.exe')
     if 'gears_test' in builds:
@@ -693,14 +693,15 @@ def main():
     stamps = {n: pe_timestamp((pkg / n).read_bytes()) for n in
               ('AppleAgxWddm.sys', 'AuroraD3D11Triton.dll', 'vulkan_asahi.dll')}
 
-    inx = (src / 'drivers/AppleAgxWddm/AppleAgxWddmJ813Unified.inx').read_text()
-    inf = inx.replace('$DRIVERVER$', driverver).replace('$VERSION$', version)
-    if '$DRIVERVER$' in inf or '$VERSION$' in inf or f'DriverVer   = {driverver}\n' not in inf:
+    inx = (src / 'drivers/AppleAgxWddm/AppleAgxWddm.inx').read_text()
+    inf = inx.replace('$ARCH$', 'arm64')
+    inf, nsub = re.subn(r'^DriverVer\s*=.*$', f'DriverVer   = {driverver}', inf, count=1, flags=re.M)
+    if nsub != 1 or '$ARCH$' in inf or f'DriverVer   = {driverver}\n' not in inf:
         raise Stop('the INF did not render')
     for s in SWITCHES:
-        if re.search(rf'^\s*HKR,,{s},', inf, re.I | re.M):
+        if re.search(rf'^\s*HKR,,\s*{s},', inf, re.I | re.M):
             raise Stop(f'the INF sets the switch {s}')
-    (pkg / 'AppleAgxWddmJ813Unified.inf').write_bytes(inf.encode('ascii'))
+    (pkg / 'AppleAgxWddm.inf').write_bytes(inf.encode('ascii'))
 
     files = []
     for p in sorted(pkg.iterdir()):
