@@ -288,10 +288,12 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
     }
 
     /* Unshifted v27 struct dcp_surface (0x22c bytes), with fw27 element
-     * geometry (pix_size = tile_size = 4 B/px, has_compr_info = 0 for linear)
-     * and premultiplied blending over black so X8R8G8B8/X2R10G10B10 scans out
-     * cleanly even if alpha bits are 0. */
-    p[2] = 1;                 /* is_premultiplied */
+     * geometry (pix_size = tile_size = 4 B/px, has_compr_info = 0 for linear).
+     * Primary X8R8G8B8/X2R10G10B10 planes use premultiplied blending over black
+     * so A=0 pixels scan out cleanly; straight-alpha cursor planes set
+     * straight_alpha=1 so DCP blends anti-aliased edges by coverage without
+     * additive halos. */
+    p[2] = s->straight_alpha ? 0u : 1u; /* is_premultiplied */
     put32(p + 3, 1);          /* plane_cnt */
     put32(p + 7, 1);          /* plane_cnt2 */
     put32(p + 11, fourcc);    /* format */

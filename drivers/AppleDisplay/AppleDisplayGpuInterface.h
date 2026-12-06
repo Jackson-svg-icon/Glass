@@ -293,6 +293,9 @@ enum apple_display_completion_source {
     /* J516c / firmware 27.2 validated D594, serviced by its sole polling owner.
      * No periodic VSync and no physical flip timestamp are promised. */
     APPLE_DISPLAY_COMPLETION_V27_D594_POLLED = 6,
+    /* J516c / firmware 27.2 validated D594, driven by DCP mailbox IRQ
+     * (AIC3 1032 -> GSIV 993) through a lockless DIRQL SPSC ring. */
+    APPLE_DISPLAY_COMPLETION_V27_D594_IRQ = 7,
 };
 
 /* How the display side proves a surface is no longer being scanned out. */

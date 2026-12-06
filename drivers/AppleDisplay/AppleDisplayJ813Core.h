@@ -73,6 +73,7 @@ enum asi_j813_role {
 #define ASI_J516C_BW_SCRATCH_BASE UINT64_C(0x2903d1208)
 #define ASI_J516C_CLOCK0_HZ UINT64_C(712000000)
 #define ASI_J516C_PRIMARY_SLOT 0u
+#define ASI_J516C_CURSOR_SLOT 1u
 #define ASI_J516C_PANEL_WIDTH 3456u
 #define ASI_J516C_PANEL_HEIGHT 2234u
 #define ASI_J516C_PANEL_STRIDE 13824u
@@ -179,6 +180,7 @@ struct asi_dcp_board_config {
     uint64_t clocks_hz[2];
     uint32_t clock_count;
     uint32_t primary_slot;
+    uint32_t cursor_slot;
     uint32_t panel_width;
     uint32_t panel_height;
     uint32_t panel_stride;

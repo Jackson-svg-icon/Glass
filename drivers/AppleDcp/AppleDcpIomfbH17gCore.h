@@ -102,6 +102,9 @@ struct asi_dcp_h17g_surface {
     enum asi_dcp_h17g_format format;
     /* Zero (sRGB/SDR) for every caller written before HDR/PQ existed. */
     enum asi_dcp_h17g_xfer_func xfer_func;
+    /* Zero (premultiplied) for primary scanout; 1 for straight-alpha cursor
+     * surfaces on firmware 27.2 (v27_h17g_surface_write emits is_premultiplied=0). */
+    uint8_t straight_alpha;
 };
 
 struct asi_dcp_h17g_plane {
