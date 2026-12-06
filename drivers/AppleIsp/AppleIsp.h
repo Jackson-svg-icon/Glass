@@ -59,6 +59,7 @@
 #include "AppleIspIovaCore.h"
 #include "AppleIspIpcCore.h"
 #include "AppleIspStreamCore.h"
+#include "AppleIspT6031.h"
 #include "AppleIspT8142.h"
 #include "../AppleDart/AppleDartCore.h"
 
@@ -392,7 +393,11 @@ typedef struct _NTASI_ISP_DEVICE {
     NTASI_ISP_SURFACE CapMetaSurface;
 
     BOOLEAN IsT8142;
-    APPLE_ISP_T8142_STATE T8142;
+    BOOLEAN IsT6031;
+    union {
+        APPLE_ISP_T8142_STATE T8142;
+        APPLE_ISP_T6031_STATE T6031;
+    };
 
     /* SHAREDMALLOC surfaces, kept so the buffer-return list can be read out of
      * one of them and so all of them can be freed at teardown. */

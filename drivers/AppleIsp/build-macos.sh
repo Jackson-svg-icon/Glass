@@ -78,6 +78,7 @@ sources=(
     "$driver/AppleIspStreamCore.c"
     "$driver/AppleIspHw.c"
     "$driver/AppleIspStream.c"
+    "$driver/AppleIspT6031.c"
     "$driver/AppleIspT8142.c"
     "$driver/AppleIsp.c"
 )

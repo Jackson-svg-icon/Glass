@@ -596,6 +596,8 @@ static BOOLEAN AppleIspIsr(_In_ PKINTERRUPT Interrupt, _In_opt_ PVOID Context)
     if (device == NULL)
         return FALSE;
 
+    if (device->IsT6031)
+        return AppleIspT6031IsrAck(device);
     if (device->IsT8142)
         return AppleIspT8142IsrAck(device);
 
@@ -773,7 +775,10 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     if (device == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    if (AppleIspT8142Detect(Translated)) {
+    if (AppleIspT6031Detect(Translated)) {
+        device->IsT6031 = TRUE;
+        status = AppleIspT6031MapResources(device, Translated);
+    } else if (AppleIspT8142Detect(Translated)) {
         device->IsT8142 = TRUE;
         status = AppleIspT8142MapResources(device, Translated);
     } else {
@@ -830,7 +835,9 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return STATUS_SUCCESS;
     }
 
-    status = device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device);
+    status = device->IsT6031
+                 ? AppleIspT6031Bring(device)
+                 : (device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device));
     if (!NT_SUCCESS(status)) {
         /*
          * Stay loaded.  A driver that unloads on failure takes its telemetry
@@ -867,7 +874,10 @@ static VOID AppleIspTeardownRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
      * unmapped, or a thread reading a ring whose surface is gone.
      */
     AppleIspServiceStop(Device);
-    if (Device->IsT8142) {
+    if (Device->IsT6031) {
+        AppleIspT6031StreamHalt(Device);
+        AppleIspT6031Teardown(Device);
+    } else if (Device->IsT8142) {
         AppleIspT8142StreamHalt(Device);
         AppleIspT8142Teardown(Device);
     } else {
@@ -935,7 +945,9 @@ static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return;
     }
 
-    status = device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device);
+    status = device->IsT6031
+                 ? AppleIspT6031Bring(device)
+                 : (device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device));
     if (!NT_SUCCESS(status)) {
         NTASI_ISP_ERR("resume bring-up stopped at phase %lu with 0x%08lx",
                       device->Telemetry.Phase, status);
@@ -964,7 +976,9 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
     }
 
     KeFlushQueuedDpcs();
-    if (device->IsT8142)
+    if (device->IsT6031)
+        AppleIspT6031UnmapResources(device);
+    else if (device->IsT8142)
         AppleIspT8142UnmapResources(device);
     else
         AppleIspUnmapResources(device);
@@ -1043,11 +1057,14 @@ static NTSTATUS AppleIspGetFwLog(_In_ PIRP Irp, _In_ PKSPROPERTY Property,
 
     device = (PNTASI_ISP_DEVICE)ksDevice->Context;
     outLen = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
-    copyLen = device->T8142.FwLogLen;
+    copyLen = device->IsT6031 ? device->T6031.FwLogLen : device->T8142.FwLogLen;
     if (copyLen > outLen)
         copyLen = outLen;
     if (copyLen > 0u)
-        RtlCopyMemory(Data, device->T8142.FwLog, copyLen);
+        RtlCopyMemory(Data,
+                      device->IsT6031 ? (const VOID *)device->T6031.FwLog
+                                      : (const VOID *)device->T8142.FwLog,
+                      copyLen);
     Irp->IoStatus.Information = copyLen;
     return STATUS_SUCCESS;
 }
@@ -1086,6 +1103,10 @@ DEFINE_KSAUTOMATION_TABLE(g_FilterAutomation) {
  */
 static VOID AppleIspStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
 {
+    if (Device->IsT6031) {
+        AppleIspT6031StreamHalt(Device);
+        return;
+    }
     if (Device->IsT8142) {
         AppleIspT8142StreamHalt(Device);
         return;
@@ -1162,6 +1183,25 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
 
     if (!ntasi_isp_mode_geometry(modeIndex, &geometry))
         return STATUS_INVALID_PARAMETER;
+
+    if (Device->IsT6031) {
+        status = AppleIspT6031ConfigureCapture(Device, modeIndex);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = AppleIspT6031StreamAllocate(Device, &geometry);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = AppleIspT6031StreamSubmit(Device);
+        if (!NT_SUCCESS(status)) {
+            AppleIspT6031StreamRelease(Device);
+            return status;
+        }
+
+        AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+        return STATUS_SUCCESS;
+    }
 
     if (Device->IsT8142) {
         status = AppleIspT8142ConfigureCapture(Device, modeIndex);
@@ -1294,7 +1334,13 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
 
         device->StreamStartTime = KeQueryInterruptTime();
 
-        if (device->IsT8142) {
+        if (device->IsT6031) {
+            status = AppleIspT6031CommandSend(device, (ULONG)length, 0u);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+        } else if (device->IsT8142) {
             AppleIspT8142WdtKick(device);
             AppleIspPollStart(device);
             status = AppleIspT8142CommandSend(device, (ULONG)length, 0u);

@@ -105,6 +105,10 @@ PVOID AppleIspIovaToVirtual(_In_ PNTASI_ISP_DEVICE Device, _In_ ULONGLONG Iova,
 
 VOID AppleIspStreamRelease(_Inout_ PNTASI_ISP_DEVICE Device)
 {
+    if (Device->IsT6031) {
+        AppleIspT6031StreamRelease(Device);
+        return;
+    }
     if (Device->IsT8142) {
         AppleIspT8142StreamRelease(Device);
         return;
@@ -630,7 +634,9 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
             break;
 
         device->Telemetry.ServiceTicks++;
-        if (device->IsT8142)
+        if (device->IsT6031)
+            AppleIspT6031ServiceChannels(device);
+        else if (device->IsT8142)
             AppleIspT8142ServiceChannels(device);
         else
             AppleIspServiceChannels(device);
@@ -665,7 +671,9 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
          */
         if (InterlockedExchange(&device->ResubmitPending, 0) != 0 &&
             device->Streaming) {
-            if (device->IsT8142)
+            if (device->IsT6031)
+                (VOID)AppleIspT6031StreamSubmit(device);
+            else if (device->IsT8142)
                 (VOID)AppleIspT8142StreamSubmit(device, FALSE);
             else
                 (VOID)AppleIspStreamSubmit(device);
