@@ -5,7 +5,7 @@ read-only by AppleDisplay: arm 'D13L' or capture-on-crash), or a raw crashlog
 region read from the hypervisor.
 
 Record layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.h,
-asi_j813_crashlog_record(). Version 1 (0.8.3.0, 0.8.4.0) has a 0x80-byte
+asi_direct_crashlog_record(). Version 1 (0.8.3.0, 0.8.4.0) has a 0x80-byte
 header; version 2 (failure model items 80-86) a 0x100-byte header that adds
 the layout, the re-read result and the display DARTs' error registers, and
 (items 88-95, the owner's crash capture) a tail after the kept bytes: the
@@ -79,7 +79,7 @@ V2_CODES = {1: "write protect", 2: "read protect", 3: "drop protect", 4: "AXI de
             13: "external", 14: "illegal SID"}
 V2_LEVELS = {0: "TTBR invalid", 1: "CTE invalid", 2: "STE invalid", 3: "PTE invalid"}
 TICK_HZ = 24_000_000  # ASC timebase, assumed for the "before the crash" column
-# Items 88-95: the owner's tail (asi_j813_crashlog_tail in the session core).
+# Items 88-95: the owner's tail (asi_direct_crashlog_tail in the session core).
 TAIL_SIZE = 0x1760
 LINE_WINDOW, RECORD_WINDOW, UNREAD_WINDOW = 0x120, 0x100, 0x200
 SYSLOG_STATUS = {0: "ok", -306: "no_init", -307: "placed", -310: "none"}
@@ -276,7 +276,7 @@ def crashlog(b):
 
 
 class Walk:
-    """Items 80-82, the driver's rules: asi_j813_crashlog_parse()."""
+    """Items 80-82, the driver's rules: asi_direct_crashlog_parse()."""
 
     def __init__(self, b):
         self.b = b

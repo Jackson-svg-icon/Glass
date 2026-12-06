@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef APPLE_DISPLAY_J813_PLATFORM_H
-#define APPLE_DISPLAY_J813_PLATFORM_H
+#ifndef APPLE_DISPLAY_DIRECT_PLATFORM_H
+#define APPLE_DISPLAY_DIRECT_PLATFORM_H
 
 #include <ntddk.h>
 #include "AppleDisplayDirectCore.h"
@@ -35,7 +35,7 @@ NTSTATUS AppleDisplayDirectPlatformProbeStart(
     _Out_ PBOOLEAN Handled);
 
 NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
-    PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_j813_range *Memory,
+    PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_direct_range *Memory,
     SIZE_T Count, PBOOLEAN Handled);
 
 #endif

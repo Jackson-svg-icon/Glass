@@ -29,8 +29,8 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ const struct asi_disp_dcp_resource_inventory *Inventory);
 /* Exclusive, normalized J813 resource owner; no duplicate DXGK query. */
-NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(
-    PAPPLE_DISPLAY_DEVICE Device, const struct asi_j813_range *Memory, SIZE_T Count);
+NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(
+    PAPPLE_DISPLAY_DEVICE Device, const struct asi_direct_range *Memory, SIZE_T Count);
 
 /* Phase-one stop: blocks Map/Present and obtains the panel-off + RTKit
  * retirement barrier without releasing paired DART mappings.  The owner then

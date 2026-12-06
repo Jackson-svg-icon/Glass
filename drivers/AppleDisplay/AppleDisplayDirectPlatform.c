@@ -3,7 +3,7 @@
 #include "AppleDisplayDirectCore.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 /* Only AppleDisplay.sys builds the session gates; AppleAgxWddm compiles this
- * file without them (tests/J813-GATE-FAILURE-MODEL.md item 15). */
+ * file without them (tests/DIRECT-GATE-FAILURE-MODEL.md item 15). */
 #include "AppleDisplayDirectSessionCore.h"
 #include "AppleDisplayDirectSessionPlatform.h"
 #endif
@@ -11,19 +11,19 @@
 #define J813_POOL_TAG 'P31J'
 #define J813_PAGE 0x4000u
 
-typedef struct _J813_PROBE_CONTEXT {
+typedef struct _DIRECT_PROBE_CONTEXT {
     const struct asi_dcp_board_config *Board;
     PUCHAR Asc;
     PUCHAR Mailbox;
     PUCHAR Disp0Dart;
     PUCHAR DcpDart;
     PPHYSICAL_MEMORY_RANGE Ram;
-} J813_PROBE_CONTEXT, *PJ813_PROBE_CONTEXT;
+} J813_PROBE_CONTEXT, *PDIRECT_PROBE_CONTEXT;
 
-static int J813Read32(void *Context, enum asi_j813_role Role, uint32_t Offset,
+static int J813Read32(void *Context, enum asi_direct_role Role, uint32_t Offset,
                       uint32_t *Value)
 {
-    PJ813_PROBE_CONTEXT Probe = Context;
+    PDIRECT_PROBE_CONTEXT Probe = Context;
     const struct asi_dcp_board_config *Board;
     PUCHAR Base = NULL;
     ULONG Relative = 0;
@@ -32,12 +32,12 @@ static int J813Read32(void *Context, enum asi_j813_role Role, uint32_t Offset,
     /* Second, independent guard: the core refuses the same offsets. */
     if (Probe == NULL || Probe->Board == NULL || Value == NULL ||
         (Offset & 3u) != 0 ||
-        !asi_j813_probe_offset_allowed_ex(Probe->Board, Role, Offset)) {
+        !asi_direct_probe_offset_allowed_ex(Probe->Board, Role, Offset)) {
         return -1;
     }
     Board = Probe->Board;
     switch (Role) {
-    case ASI_J813_DISP_3:
+    case ASI_DIRECT_DISP_3:
         if (Offset >= Board->mailbox_offset &&
             Offset < Board->mailbox_offset + J813_PAGE) {
             Base = Probe->Mailbox;
@@ -49,15 +49,15 @@ static int J813Read32(void *Context, enum asi_j813_role Role, uint32_t Offset,
         }
         Limit = J813_PAGE;
         break;
-    case ASI_J813_DISP0_DART:
+    case ASI_DIRECT_DISP0_DART:
         Base = Probe->Disp0Dart;
         Relative = Offset;
-        Limit = (ULONG)Board->windows[ASI_J813_DISP0_DART].length;
+        Limit = (ULONG)Board->windows[ASI_DIRECT_DISP0_DART].length;
         break;
-    case ASI_J813_DCP_DART:
+    case ASI_DIRECT_DCP_DART:
         Base = Probe->DcpDart;
         Relative = Offset;
-        Limit = (ULONG)Board->windows[ASI_J813_DCP_DART].length;
+        Limit = (ULONG)Board->windows[ASI_DIRECT_DCP_DART].length;
         break;
     default:
         break;
@@ -72,7 +72,7 @@ static int J813Read32(void *Context, enum asi_j813_role Role, uint32_t Offset,
 static int J813OsRamOverlaps(void *Context, uint64_t PhysicalAddress,
                              uint64_t Length)
 {
-    PJ813_PROBE_CONTEXT Probe = Context;
+    PDIRECT_PROBE_CONTEXT Probe = Context;
     PPHYSICAL_MEMORY_RANGE Range;
 
     if (Probe == NULL || Probe->Ram == NULL || Length == 0 ||
@@ -133,7 +133,7 @@ static PUCHAR J813MapWindow(uint64_t PhysicalAddress, SIZE_T Length)
     return MmMapIoSpaceEx(Physical, Length, PAGE_READONLY | PAGE_NOCACHE);
 }
 
-static VOID J813UnmapWindows(_Inout_ PJ813_PROBE_CONTEXT Probe)
+static VOID J813UnmapWindows(_Inout_ PDIRECT_PROBE_CONTEXT Probe)
 {
     if (Probe->Asc != NULL)
         MmUnmapIoSpace(Probe->Asc, J813_PAGE);
@@ -141,10 +141,10 @@ static VOID J813UnmapWindows(_Inout_ PJ813_PROBE_CONTEXT Probe)
         MmUnmapIoSpace(Probe->Mailbox, J813_PAGE);
     if (Probe->Disp0Dart != NULL)
         MmUnmapIoSpace(Probe->Disp0Dart,
-                       (SIZE_T)Probe->Board->windows[ASI_J813_DISP0_DART].length);
+                       (SIZE_T)Probe->Board->windows[ASI_DIRECT_DISP0_DART].length);
     if (Probe->DcpDart != NULL)
         MmUnmapIoSpace(Probe->DcpDart,
-                       (SIZE_T)Probe->Board->windows[ASI_J813_DCP_DART].length);
+                       (SIZE_T)Probe->Board->windows[ASI_DIRECT_DCP_DART].length);
     Probe->Asc = Probe->Mailbox = Probe->Disp0Dart = Probe->DcpDart = NULL;
 }
 
@@ -262,8 +262,8 @@ static NTSTATUS J813WriteRecord(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
 static const struct asi_dcp_board_config *J813MatchResources(
     _In_opt_ PCM_RESOURCE_LIST Translated)
 {
-    struct asi_j813_range Memory[ASI_J813_RESOURCE_COUNT + 1];
-    struct asi_j813_range Normalized[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range Memory[ASI_DIRECT_RESOURCE_COUNT + 1];
+    struct asi_direct_range Normalized[ASI_DIRECT_RESOURCE_COUNT];
     const struct asi_dcp_board_config *Board;
     SIZE_T MemoryCount = 0;
     SIZE_T InterruptCount = 0;
@@ -299,9 +299,9 @@ static const struct asi_dcp_board_config *J813MatchResources(
     if (Board == NULL) {
         return NULL;
     }
-    return asi_j813_resources_validate_ex(Board, Memory, MemoryCount,
+    return asi_direct_resources_validate_ex(Board, Memory, MemoryCount,
                                           InterruptCount, Normalized) ==
-                   ASI_J813_OK
+                   ASI_DIRECT_OK
                ? Board
                : NULL;
 }
@@ -311,18 +311,18 @@ static NTSTATUS J813ProbeStartKnownInventory(
     _In_ const struct asi_dcp_board_config *Board, _Out_ PBOOLEAN Handled)
 {
     J813_PROBE_CONTEXT Probe;
-    struct asi_j813_probe_io Io;
-    struct asi_j813_probe_result *Result;
+    struct asi_direct_probe_io Io;
+    struct asi_direct_probe_result *Result;
     UCHAR *Record;
     SIZE_T RecordSize;
     BOOLEAN Armed;
     ULONG SessionArm = 0;
-    static const ULONG ProbeArm = ASI_J813_PROBE_ARM;
+    static const ULONG ProbeArm = ASI_DIRECT_PROBE_ARM;
 #if APPLE_DISPLAY_DIRECT_SESSION
     static const ULONG SessionArms[] = {
-        ASI_J813_GATE_ARM_B, ASI_J813_GATE_ARM_C, ASI_J813_GATE_ARM_D,
-        ASI_J813_GATE_ARM_G, ASI_J813_GATE_ARM_H, ASI_J813_GATE_ARM_I,
-        ASI_J813_GATE_ARM_L};
+        ASI_DIRECT_GATE_ARM_B, ASI_DIRECT_GATE_ARM_C, ASI_DIRECT_GATE_ARM_D,
+        ASI_DIRECT_GATE_ARM_G, ASI_DIRECT_GATE_ARM_H, ASI_DIRECT_GATE_ARM_I,
+        ASI_DIRECT_GATE_ARM_L};
 #endif
     NTSTATUS Status;
 
@@ -338,7 +338,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
 
     Result = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Result),
                              J813_POOL_TAG);
-    Record = ExAllocatePool2(POOL_FLAG_NON_PAGED, ASI_J813_PROBE_RECORD_MAX,
+    Record = ExAllocatePool2(POOL_FLAG_NON_PAGED, ASI_DIRECT_PROBE_RECORD_MAX,
                              J813_POOL_TAG);
     if (Result == NULL || Record == NULL) {
         if (Result != NULL)
@@ -347,7 +347,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
             ExFreePoolWithTag(Record, J813_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    asi_j813_probe_init_ex(Board, Result);
+    asi_direct_probe_init_ex(Board, Result);
     RtlZeroMemory(&Probe, sizeof(Probe));
     Probe.Board = Board;
 
@@ -363,7 +363,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
          * StartDevice as the gate arm (volatile like it, off by default). */
         static const ULONG BurstOn = 1;
 
-        AppleDisplayJ813SetBurstArmed(
+        AppleDisplayDirectSetBurstArmed(
             J813ConsumeArm(PhysicalDeviceObject, L"DcpBurstEnable",
                            &BurstOn, 1) == BurstOn &&
             SessionArm != 0);
@@ -375,29 +375,29 @@ static NTSTATUS J813ProbeStartKnownInventory(
     if (Armed) {
         Probe.Ram = MmGetPhysicalMemoryRanges();
         Probe.Asc = J813MapWindow(
-            Board->windows[ASI_J813_DISP_3].start + Board->asc_offset,
+            Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
             J813_PAGE);
         Probe.Mailbox = J813MapWindow(
-            Board->windows[ASI_J813_DISP_3].start + Board->mailbox_offset,
+            Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
             J813_PAGE);
         Probe.Disp0Dart = J813MapWindow(
-            Board->windows[ASI_J813_DISP0_DART].start,
-            (SIZE_T)Board->windows[ASI_J813_DISP0_DART].length);
+            Board->windows[ASI_DIRECT_DISP0_DART].start,
+            (SIZE_T)Board->windows[ASI_DIRECT_DISP0_DART].length);
         Probe.DcpDart = J813MapWindow(
-            Board->windows[ASI_J813_DCP_DART].start,
-            (SIZE_T)Board->windows[ASI_J813_DCP_DART].length);
+            Board->windows[ASI_DIRECT_DCP_DART].start,
+            (SIZE_T)Board->windows[ASI_DIRECT_DCP_DART].length);
         if (Probe.Ram == NULL || Probe.Asc == NULL ||
             Probe.Mailbox == NULL || Probe.Disp0Dart == NULL ||
             Probe.DcpDart == NULL) {
             Result->armed = true;
-            Result->status = ASI_J813_ERR_MAP;
+            Result->status = ASI_DIRECT_ERR_MAP;
         } else {
             Io.context = &Probe;
             Io.read32 = J813Read32;
             Io.map_table = J813MapTable;
             Io.unmap_table = J813UnmapTable;
             Io.os_ram_overlaps = J813OsRamOverlaps;
-            (VOID)asi_j813_probe_collect_ex(Board, &Io, Result);
+            (VOID)asi_direct_probe_collect_ex(Board, &Io, Result);
         }
         J813UnmapWindows(&Probe);
         if (Probe.Ram != NULL) {
@@ -405,8 +405,8 @@ static NTSTATUS J813ProbeStartKnownInventory(
         }
     }
 
-    RecordSize = asi_j813_probe_serialize(Result, Record,
-                                          ASI_J813_PROBE_RECORD_MAX);
+    RecordSize = asi_direct_probe_serialize(Result, Record,
+                                          ASI_DIRECT_PROBE_RECORD_MAX);
     Status = RecordSize != 0
                  ? J813WriteRecord(PhysicalDeviceObject, Record,
                                    (ULONG)RecordSize)
@@ -417,19 +417,19 @@ static NTSTATUS J813ProbeStartKnownInventory(
                Board->board_id, Armed ? 1u : 0u, (int)Result->status,
                (ULONG)Result->asc_cpu_control, Status);
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (SessionArm == ASI_J813_GATE_ARM_L) {
+    if (SessionArm == ASI_DIRECT_GATE_ARM_L) {
         /* Item 74: the crashlog, read-only; nothing is adopted. */
-        (VOID)AppleDisplayJ813CrashlogDumpEx(PhysicalDeviceObject, Board,
+        (VOID)AppleDisplayDirectCrashlogDumpEx(PhysicalDeviceObject, Board,
                                              Result);
         SessionArm = 0;
     }
-    if (SessionArm == ASI_J813_GATE_ARM_G ||
-        SessionArm == ASI_J813_GATE_ARM_H ||
-        SessionArm == ASI_J813_GATE_ARM_I) {
+    if (SessionArm == ASI_DIRECT_GATE_ARM_G ||
+        SessionArm == ASI_DIRECT_GATE_ARM_H ||
+        SessionArm == ASI_DIRECT_GATE_ARM_I) {
         /* Gate 6: on a clean probe the DCP session stays up and AppleDisplay
          * continues StartDevice on its POST-only path, owning the panel
-         * (J813-GATE-FAILURE-MODEL.md items 26-36). */
-        Status = AppleDisplayJ813OwnerStartEx(PhysicalDeviceObject, Board,
+         * (DIRECT-GATE-FAILURE-MODEL.md items 26-36). */
+        Status = AppleDisplayDirectOwnerStartEx(PhysicalDeviceObject, Board,
                                               SessionArm, Result);
         ExFreePoolWithTag(Record, J813_POOL_TAG);
         ExFreePoolWithTag(Result, J813_POOL_TAG);
@@ -441,7 +441,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
     }
     if (SessionArm != 0) {
         /* Runs only on a clean probe; writes AppleDisplayDirectSessionV1. */
-        (VOID)AppleDisplayJ813SessionGateRunEx(PhysicalDeviceObject, Board,
+        (VOID)AppleDisplayDirectSessionGateRunEx(PhysicalDeviceObject, Board,
                                                SessionArm, Result);
     }
 #endif
@@ -454,18 +454,18 @@ static NTSTATUS J813ProbeStartKnownInventory(
 /* One normalized snapshot, supplied by the enclosing unified resource owner.
  * The same probe/arm/session implementation is used; no second DXGK query. */
 NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
-    PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_j813_range *Memory,
+    PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_direct_range *Memory,
     SIZE_T Count, PBOOLEAN Handled)
 {
-    struct asi_j813_range Normalized[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range Normalized[ASI_DIRECT_RESOURCE_COUNT];
     const struct asi_dcp_board_config *Board;
     if (Handled == NULL) return STATUS_INVALID_PARAMETER;
     *Handled = TRUE; /* malformed unified input must never fall through */
     Board = asi_dcp_board_detect_from_windows(Memory, Count);
     if (PhysicalDeviceObject == NULL || Board == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        asi_j813_resources_validate_ex(Board, Memory, Count, 0, Normalized) !=
-            ASI_J813_OK)
+        asi_direct_resources_validate_ex(Board, Memory, Count, 0, Normalized) !=
+            ASI_DIRECT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     return J813ProbeStartKnownInventory(PhysicalDeviceObject, Board, Handled);
 }

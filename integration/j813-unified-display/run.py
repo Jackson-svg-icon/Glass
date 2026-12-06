@@ -52,10 +52,10 @@ def main():
     selected += [function(g,n) for n in ['AgxwG17FinalizeResources','AgxwG17AdmitUnifiedResources','AgxwG17AdmitResources']]
     (out/'g17.inc').write_text('\n'.join(selected)+'\n')
     p=R/'drivers/AppleDisplay/AppleDisplay.c';bind(p)
-    display=p.read_text();begin=display.index('enum {\n    AppleDisplayJ813ClaimFree');end=display.index('};',begin)+2
-    (out/'setter.inc').write_text(display[begin:end]+'\n'+function(display,'AppleDisplayLibrarySetJ813ResourceInventory'))
-    p=R/'drivers/AppleDisplay/AppleDisplayDirectCore.c';bind(p);text=p.read_text();start=text.index('static const struct asi_j813_range j813_windows');end=text.index('\n};',start)+3
-    q=out/'display-resources.c';q.write_text('#include "shim.h"\n'+text[start:end]+'\n'+function(text,'asi_j813_resources_validate'));compiled.append(str(q))
+    display=p.read_text();begin=display.index('enum {\n    AppleDisplayDirectClaimFree');end=display.index('};',begin)+2
+    (out/'setter.inc').write_text(display[begin:end]+'\n'+function(display,'AppleDisplayLibrarySetDirectResourceInventory'))
+    p=R/'drivers/AppleDisplay/AppleDisplayDirectCore.c';bind(p);text=p.read_text();start=text.index('static const struct asi_direct_range j813_windows');end=text.index('\n};',start)+3
+    q=out/'display-resources.c';q.write_text('#include "shim.h"\n'+text[start:end]+'\n'+function(text,'asi_direct_resources_validate'));compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/core/agxw_unified_resources.c';bind(p);compiled.append(str(p))
     # Stage E: the preflight's per-blocker admission.
     p=R/'drivers/AppleAgxWddm/core/agxw_unified_admission.c';bind(p);compiled.append(str(p))

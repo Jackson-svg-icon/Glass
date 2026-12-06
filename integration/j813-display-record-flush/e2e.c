@@ -6,9 +6,9 @@
  * run.py extracts, from the source and never rewritten:
  * - J813sWriteRecord and J813sWriteRecords;
  * - the service thread's record block (J813sServiceThread, from the Dirty exchange to the J813sWriteRecords call);
- * - the record-write call of each other caller (J813sCaptureCrashlog, AppleDisplayJ813SessionGateRun,
- *   AppleDisplayJ813OwnerStart, AppleDisplayJ813OwnerCollect, AppleDisplayJ813OwnerBurst,
- *   AppleDisplayJ813OwnerStop), each as its own function's call expression.
+ * - the record-write call of each other caller (J813sCaptureCrashlog, AppleDisplayDirectSessionGateRun,
+ *   AppleDisplayDirectOwnerStart, AppleDisplayDirectOwnerCollect, AppleDisplayDirectOwnerBurst,
+ *   AppleDisplayDirectOwnerStop), each as its own function's call expression.
  * It writes them into record-flush.inc, which this file includes after the kernel model below.
  *
  * The registry model counts ZwSetValueKey per value name and ZwFlushKey against the value last written (every
@@ -134,23 +134,23 @@ static void reg_reset(void)
 
 /* ---- the run, and the service thread's other calls -------------------------------------------------------- */
 
-#define ASI_J813_OWNER_RECORD_SIZE 0x1800u
-typedef struct _J813S_RUN {
+#define ASI_DIRECT_OWNER_RECORD_SIZE 0x1800u
+typedef struct _DIRECT_SESSION_RUN {
     UCHAR *Record;
     PDEVICE_OBJECT Pdo;
     ULONG Arm;
-    UCHAR OwnerRecord[ASI_J813_OWNER_RECORD_SIZE];
+    UCHAR OwnerRecord[ASI_DIRECT_OWNER_RECORD_SIZE];
     volatile LONG Dirty;
-    UCHAR BurstRecord[ASI_J813_OWNER_RECORD_SIZE];
-} J813S_RUN, *PJ813S_RUN;
+    UCHAR BurstRecord[ASI_DIRECT_OWNER_RECORD_SIZE];
+} J813S_RUN, *PDIRECT_SESSION_RUN;
 
 static SIZE_T model_serialize_size = 0x400u;
 static ULONG model_serialize_calls, model_unlock_calls, model_deliver_calls;
 static uint64_t model_now_us;
-static SIZE_T J813sSerialize(PJ813S_RUN Run) { (void)Run; model_serialize_calls++; return model_serialize_size; }
+static SIZE_T J813sSerialize(PDIRECT_SESSION_RUN Run) { (void)Run; model_serialize_calls++; return model_serialize_size; }
 static uint64_t J813sNowUs(void *Opaque) { (void)Opaque; return model_now_us; }
-static VOID J813sUnlock(PJ813S_RUN Run) { (void)Run; model_unlock_calls++; }
-static VOID J813sDeliver(PJ813S_RUN Run) { (void)Run; model_deliver_calls++; }
+static VOID J813sUnlock(PDIRECT_SESSION_RUN Run) { (void)Run; model_unlock_calls++; }
+static VOID J813sDeliver(PDIRECT_SESSION_RUN Run) { (void)Run; model_deliver_calls++; }
 
 #include "record-flush.inc"
 
@@ -187,7 +187,7 @@ static void run_init(void)
     memset(&run, 0, sizeof(run));
     run.Record = session_record;
     run.Pdo = &pdo;
-    run.Arm = ASI_J813_GATE_ARM_G; /* gate 6: an owner arm, so both records are written */
+    run.Arm = ASI_DIRECT_GATE_ARM_G; /* gate 6: an owner arm, so both records are written */
 }
 
 #define SESSION L"AppleDisplayDirectSessionV1"
@@ -280,14 +280,14 @@ static void c3_dirty(void)
     end_case("the service thread's write of a dirty run");
 }
 
-/* Case 27: the stop write (SP's AppleDisplayJ813OwnerStop) keeps its flushes. */
+/* Case 27: the stop write (SP's AppleDisplayDirectOwnerStop) keeps its flushes. */
 static void c3_stop(void)
 {
     begin_case("c3_stop");
     run_init();
     check(NT_SUCCESS(record_call_stop(&run, 0x400u)), "the stop write succeeds");
     check(reg_flushes(SESSION) == 1u && reg_flushes(OWNER) == 1u, "the stop write: ZwFlushKey x2");
-    end_case("AppleDisplayJ813OwnerStop's record write");
+    end_case("AppleDisplayDirectOwnerStop's record write");
 }
 
 /* Case 28: every other caller keeps its flushes. */

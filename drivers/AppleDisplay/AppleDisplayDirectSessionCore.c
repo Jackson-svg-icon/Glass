@@ -9,18 +9,18 @@ static uint32_t board_stream_sid(const struct asi_dcp_board_config *board,
     if (board == NULL)
         board = &asi_dcp_board_j813;
     switch (stream) {
-    case ASI_J813_STREAM_DCP:
+    case ASI_DIRECT_STREAM_DCP:
         return board->sid_dcp;
-    case ASI_J813_STREAM_PIODMA:
+    case ASI_DIRECT_STREAM_PIODMA:
         return board->sid_piodma;
-    case ASI_J813_STREAM_SCANOUT:
+    case ASI_DIRECT_STREAM_SCANOUT:
         return board->sid_scanout;
     default:
         return 0;
     }
 }
 
-static const char *session_swap_tag(const struct asi_j813_session *s,
+static const char *session_swap_tag(const struct asi_direct_session *s,
                                     enum asi_dcp_h17g_method m)
 {
     if (s != NULL && s->board != NULL &&
@@ -33,7 +33,7 @@ static const char *session_swap_tag(const struct asi_j813_session *s,
     return asi_dcp_h17g_method_tag(m);
 }
 
-static const char *session_done_tag(const struct asi_j813_session *s)
+static const char *session_done_tag(const struct asi_direct_session *s)
 {
     return (s != NULL && s->board != NULL &&
             s->board->proto == ASI_DCP_PROTO_V27_2)
@@ -41,42 +41,42 @@ static const char *session_done_tag(const struct asi_j813_session *s)
                : "D590";
 }
 
-static struct ntasi_rtkit_runtime *rtkit_of(struct asi_j813_session *s)
+static struct ntasi_rtkit_runtime *rtkit_of(struct asi_direct_session *s)
 {
     return &s->rtkit.rtkit;
 }
 
-static void fail(struct asi_j813_session *s, int status, int cause)
+static void fail(struct asi_direct_session *s, int status, int cause)
 {
-    if (s->status == ASI_J813_SESSION_OK) {
+    if (s->status == ASI_DIRECT_SESSION_OK) {
         s->status = status;
         s->cause = cause;
     }
 }
 
-static uint64_t now_us(struct asi_j813_session *s)
+static uint64_t now_us(struct asi_direct_session *s)
 {
     return s->ops.now_us(s->opaque);
 }
 
-static void enter(struct asi_j813_session *s, uint32_t step)
+static void enter(struct asi_direct_session *s, uint32_t step)
 {
     s->step = step;
-    if (step <= ASI_J813_STEP_RUNNING)
+    if (step <= ASI_DIRECT_STEP_RUNNING)
         s->step_us[step] = now_us(s) - s->start_us;
 }
 
 /* Item 78: one timeline event, after the start only (the start chain is
  * fixed and would flood the ring). */
-static void note_event(struct asi_j813_session *s, uint32_t kind,
+static void note_event(struct asi_direct_session *s, uint32_t kind,
                        const char tag[4], uint32_t value)
 {
-    struct asi_j813_event *e;
+    struct asi_direct_event *e;
     uint64_t t;
 
     if (!s->started)
         return;
-    e = &s->timeline[s->events % ASI_J813_TIMELINE];
+    e = &s->timeline[s->events % ASI_DIRECT_TIMELINE];
     t = (now_us(s) - s->start_us) / 10u;
     e->t10us = t > UINT32_MAX ? UINT32_MAX : (uint32_t)t;
     e->kind = (uint8_t)kind;
@@ -86,7 +86,7 @@ static void note_event(struct asi_j813_session *s, uint32_t kind,
 }
 
 const struct asi_dcp_h17g_window
-    asi_j813_dcp_registers[ASI_DCP_H17G_REGISTER_WINDOWS] = {
+    asi_direct_dcp_registers[ASI_DCP_H17G_REGISTER_WINDOWS] = {
         {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
         {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},
         {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
@@ -100,13 +100,13 @@ const struct asi_dcp_h17g_window
 
 static uint32_t asc_cpu_read32(void *opaque, uint32_t offset)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     return s->ops.cpu_read32(s->opaque, offset);
 }
 
 static void asc_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     (void)value;
     s->cpu_writes_refused++;
     s->cpu_write_last_offset = offset;
@@ -114,13 +114,13 @@ static void asc_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 
 static uint32_t asc_mailbox_read32(void *opaque, uint32_t offset)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     return s->ops.mailbox_read32(s->opaque, offset);
 }
 
 static uint64_t asc_mailbox_read64(void *opaque, uint32_t offset)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     uint64_t value = s->ops.mailbox_read64(s->opaque, offset);
 
     /* Items 88, 94: ntasi_asc_receive() reads RECV0 (the payload), then
@@ -129,31 +129,31 @@ static uint64_t asc_mailbox_read64(void *opaque, uint32_t offset)
         s->rx_payload = value;
     else if (offset == NTASI_ASC_MBOX_I2A_RECV1 &&
              (uint32_t)value == NTASI_RTKIT_EP_SYSLOG)
-        asi_j813_session_note_syslog(s, s->rx_payload);
+        asi_direct_session_note_syslog(s, s->rx_payload);
     return value;
 }
 
 static void asc_mailbox_write64(void *opaque, uint32_t offset, uint64_t value)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     s->ops.mailbox_write64(s->opaque, offset, value);
 }
 
 static void asc_read_barrier(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     s->ops.dma_read_barrier(s->opaque);
 }
 
 static void asc_write_barrier(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     s->ops.dma_write_barrier(s->opaque);
 }
 
 static void asc_service(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     (void)s->ops.pump(s->opaque);
 }
 
@@ -173,7 +173,7 @@ static const struct ntasi_asc_ops asc_ops = {
 static int dart_allocate_table(void *opaque, uint64_t **cpu_address,
                                uint64_t *physical_address)
 {
-    struct asi_j813_stream_context *c = opaque;
+    struct asi_direct_stream_context *c = opaque;
     return c->session->ops.allocate_table(c->session->opaque, cpu_address,
                                           physical_address);
 }
@@ -181,14 +181,14 @@ static int dart_allocate_table(void *opaque, uint64_t **cpu_address,
 static void dart_release_table(void *opaque, uint64_t *cpu_address,
                                uint64_t physical_address)
 {
-    struct asi_j813_stream_context *c = opaque;
+    struct asi_direct_stream_context *c = opaque;
     c->session->ops.release_table(c->session->opaque, cpu_address,
                                   physical_address);
 }
 
 static void dart_publish_barrier(void *opaque)
 {
-    struct asi_j813_stream_context *c = opaque;
+    struct asi_direct_stream_context *c = opaque;
     c->session->ops.publish_barrier(c->session->opaque);
 }
 
@@ -198,10 +198,10 @@ static void dart_publish_barrier(void *opaque)
  * never touches a slot the firmware or the pipe is using, :1403-1500).
  * Without a pending range, or outside those bounds, it refuses: the
  * handoff call fails and nothing is flushed. Never the whole stream. */
-#define ASI_J813_SLOT_SHIFT 25u /* one L1 slot: 2048 x 16 KiB = 32 MiB */
+#define ASI_DIRECT_SLOT_SHIFT 25u /* one L1 slot: 2048 x 16 KiB = 32 MiB */
 
 /* Rulings E, F: record why the owner stops, once; nothing is retried. */
-static void dart_stop(struct asi_j813_session *s, uint8_t reason,
+static void dart_stop(struct asi_direct_session *s, uint8_t reason,
                       uint32_t stream, uint32_t command, uint32_t elapsed_us,
                       uint32_t chunk)
 {
@@ -212,8 +212,8 @@ static void dart_stop(struct asi_j813_session *s, uint8_t reason,
     s->stop_command = command;
     s->stop_elapsed_us = elapsed_us;
     s->stop_chunk = chunk;
-    asi_j813_session_dart_snapshot(s, &s->dart_stop,
-                                   reason == ASI_J813_STOP_TIMEOUT ? 8u : 9u,
+    asi_direct_session_dart_snapshot(s, &s->dart_stop,
+                                   reason == ASI_DIRECT_STOP_TIMEOUT ? 8u : 9u,
                                    chunk);
 }
 
@@ -224,10 +224,10 @@ static void dart_stop(struct asi_j813_session *s, uint8_t reason,
  * bit, apple-dart.c e50ba38:3819-3841). STATUS bit 12 of sid 0, the stream
  * the owner maps, stays always compared: its meaning is not established.
  * Reads only; nothing is written or cleared, and the baseline is unchanged. */
-#define ASI_J813_DART_STATUS_BIT12 UINT32_C(0x1000)
+#define ASI_DIRECT_DART_STATUS_BIT12 UINT32_C(0x1000)
 static int dart_moved(const struct asi_dcp_board_config *board,
-                      const struct asi_j813_dart_snapshot *b,
-                      const struct asi_j813_dart_snapshot *n)
+                      const struct asi_direct_dart_snapshot *b,
+                      const struct asi_direct_dart_snapshot *n)
 {
     const uint32_t sid0 = UINT32_C(1) << board->sid_scanout;
     const uint32_t sid23 = UINT32_C(1) << board->sid_dcp;
@@ -240,7 +240,7 @@ static int dart_moved(const struct asi_dcp_board_config *board,
            n->disp0_diag != b->disp0_diag || n->dcp_bitmap != b->dcp_bitmap ||
            n->dcp_block != b->dcp_block || n->dcp_diag != b->dcp_diag ||
            ((n->sid0_status ^ b->sid0_status) &
-            ASI_J813_DART_STATUS_BIT12) != 0 ||
+            ASI_DIRECT_DART_STATUS_BIT12) != 0 ||
            (sid0_pending &&
             (n->sid0_status != b->sid0_status || n->sid0_lo != b->sid0_lo ||
              n->sid0_hi != b->sid0_hi)) ||
@@ -248,9 +248,9 @@ static int dart_moved(const struct asi_dcp_board_config *board,
             (n->sid23_status != b->sid23_status ||
              n->sid23_lo != b->sid23_lo || n->sid23_hi != b->sid23_hi));
 }
-static int scanout_invalidate(struct asi_j813_stream_context *c)
+static int scanout_invalidate(struct asi_direct_stream_context *c)
 {
-    struct asi_j813_session *s = c->session;
+    struct asi_direct_session *s = c->session;
     uint64_t first = c->range_first, last = c->range_last, slot, t0;
     uint32_t command;
     int status;
@@ -259,13 +259,13 @@ static int scanout_invalidate(struct asi_j813_stream_context *c)
         return -1; /* E: nothing after a stop */
     if (!c->range_pending || first > last || first < s->board->arena_base ||
         last >= s->board->arena_base + s->board->arena_length ||
-        ((first - s->board->arena_base) >> ASI_J813_SLOT_SHIFT) !=
-            ((last - s->board->arena_base) >> ASI_J813_SLOT_SHIFT)) {
+        ((first - s->board->arena_base) >> ASI_DIRECT_SLOT_SHIFT) !=
+            ((last - s->board->arena_base) >> ASI_DIRECT_SLOT_SHIFT)) {
         s->range_refused++;
         return -1;
     }
     c->range_pending = 0;
-    slot = (first - s->board->arena_base) >> ASI_J813_SLOT_SHIFT;
+    slot = (first - s->board->arena_base) >> ASI_DIRECT_SLOT_SHIFT;
     if ((s->live_slots & (UINT32_C(1) << slot)) != 0) {
         s->range_refused++;
         return -1; /* R4: the pipe may be scanning it */
@@ -285,9 +285,9 @@ static int scanout_invalidate(struct asi_j813_stream_context *c)
         s->range_last_start = (uint32_t)((first >> 14) << 2);
         s->range_last_end = (uint32_t)((last >> 14) << 2);
     }
-    if (status == ASI_J813_INVALIDATE_TIMEOUT) {
+    if (status == ASI_DIRECT_INVALIDATE_TIMEOUT) {
         /* E: stop: no retry, no whole-stream fallback, no unlock. */
-        dart_stop(s, ASI_J813_STOP_TIMEOUT, c->sid, command,
+        dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, c->sid, command,
                   (uint32_t)(s->ops.now_us(s->opaque) - t0),
                   s->board->require_range_inv ? s->range_invalidates
                                               : s->whole_sid0);
@@ -295,14 +295,14 @@ static int scanout_invalidate(struct asi_j813_stream_context *c)
     }
     if (status == 0 && s->dart_baseline.taken != 0) {
         /* F: after every chunk, the DART record against the baseline. */
-        struct asi_j813_dart_snapshot now;
+        struct asi_direct_dart_snapshot now;
 
         memset(&now, 0, sizeof(now));
-        asi_j813_session_dart_snapshot(
+        asi_direct_session_dart_snapshot(
             s, &now, 1u,
             s->board->require_range_inv ? s->range_invalidates : s->whole_sid0);
         if (dart_moved(s->board, &s->dart_baseline, &now)) {
-            dart_stop(s, ASI_J813_STOP_MOVED, c->sid, command, 0,
+            dart_stop(s, ASI_DIRECT_STOP_MOVED, c->sid, command, 0,
                       s->board->require_range_inv ? s->range_invalidates
                                                   : s->whole_sid0);
             return -1;
@@ -313,9 +313,9 @@ static int scanout_invalidate(struct asi_j813_stream_context *c)
 
 static int dart_invalidate(void *opaque)
 {
-    struct asi_j813_stream_context *c = opaque;
+    struct asi_direct_stream_context *c = opaque;
 
-    struct asi_j813_session *s = c->session;
+    struct asi_direct_session *s = c->session;
     uint64_t t0;
     int status;
 
@@ -325,8 +325,8 @@ static int dart_invalidate(void *opaque)
         return -1;
     t0 = s->ops.now_us(s->opaque);
     status = s->ops.invalidate(s->opaque, c->sid);
-    if (status == ASI_J813_INVALIDATE_TIMEOUT) {
-        dart_stop(s, ASI_J813_STOP_TIMEOUT, c->sid, 0x100u | c->sid,
+    if (status == ASI_DIRECT_INVALIDATE_TIMEOUT) {
+        dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, c->sid, 0x100u | c->sid,
                   (uint32_t)(s->ops.now_us(s->opaque) - t0), 0);
         return -1;
     }
@@ -340,8 +340,8 @@ static const struct ntasi_dart_handoff_ops dart_ops = {
     .invalidate = dart_invalidate,
 };
 
-void asi_j813_session_dart_snapshot(struct asi_j813_session *session,
-                                    struct asi_j813_dart_snapshot *snap,
+void asi_direct_session_dart_snapshot(struct asi_direct_session *session,
+                                    struct asi_direct_dart_snapshot *snap,
                                     uint32_t kind, uint32_t batch)
 {
     uint32_t taken;
@@ -357,15 +357,15 @@ void asi_j813_session_dart_snapshot(struct asi_j813_session *session,
                               session->start_us) / 10u);
     snap->status = session->ops.dart_errors != NULL
                        ? session->ops.dart_errors(session->opaque, snap)
-                       : ASI_J813_SESSION_ERR_STATE;
+                       : ASI_DIRECT_SESSION_ERR_STATE;
 }
 
 /* Range build, inventory: the DCP-driven unmaps on streams 23 and 16 stay
  * whole-stream; count each one. */
-static int unmap_counted(struct asi_j813_session *s, uint32_t stream,
+static int unmap_counted(struct asi_direct_session *s, uint32_t stream,
                          uint64_t iova, uint64_t length)
 {
-    uint32_t k = s->unmap_seq % ASI_J813_UNMAP_LOG;
+    uint32_t k = s->unmap_seq % ASI_DIRECT_UNMAP_LOG;
     uint32_t phase = s->dart_d590.taken != 0 ? 3u
                      : s->map_batches < 2u   ? s->map_batches
                                              : 2u;
@@ -381,16 +381,16 @@ static int unmap_counted(struct asi_j813_session *s, uint32_t stream,
 
 /* ---- Pages for the RTKit and AFK transports ---- */
 
-static int take_pages(struct asi_j813_session *s, size_t size,
-                      struct asi_j813_pages *pages)
+static int take_pages(struct asi_direct_session *s, size_t size,
+                      struct asi_direct_pages *pages)
 {
     memset(pages, 0, sizeof(*pages));
-    if (size == 0 || size % ASI_J813_SESSION_PAGE_SIZE != 0 ||
+    if (size == 0 || size % ASI_DIRECT_SESSION_PAGE_SIZE != 0 ||
         s->ops.allocate_pages(s->opaque, size, pages) != 0)
         return -1;
     if (pages->cpu_address == NULL || pages->physical_pages == NULL ||
         pages->size < size ||
-        pages->page_count != size / ASI_J813_SESSION_PAGE_SIZE) {
+        pages->page_count != size / ASI_DIRECT_SESSION_PAGE_SIZE) {
         s->ops.release_pages(s->opaque, pages);
         memset(pages, 0, sizeof(*pages));
         return -1;
@@ -402,11 +402,11 @@ static int rtkit_allocate_pages(void *opaque, uint8_t endpoint, size_t size,
                                 size_t alignment,
                                 struct asi_dcp_rtkit_page_allocation *out)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_pages pages;
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_pages pages;
 
     (void)endpoint;
-    if (alignment > ASI_J813_SESSION_PAGE_SIZE || take_pages(s, size, &pages))
+    if (alignment > ASI_DIRECT_SESSION_PAGE_SIZE || take_pages(s, size, &pages))
         return -1;
     out->cpu_address = pages.cpu_address;
     out->size = pages.size;
@@ -419,8 +419,8 @@ static int rtkit_allocate_pages(void *opaque, uint8_t endpoint, size_t size,
 static void rtkit_release_pages(void *opaque, uint8_t endpoint,
                                 struct asi_dcp_rtkit_page_allocation *in)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_pages pages = {in->cpu_address, in->size,
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_pages pages = {in->cpu_address, in->size,
                                    in->physical_pages, in->page_count,
                                    in->cookie};
     (void)endpoint;
@@ -430,7 +430,7 @@ static void rtkit_release_pages(void *opaque, uint8_t endpoint,
 static void rtkit_crashed(void *opaque,
                           const struct ntasi_rtkit_shared_buffer *crashlog)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
 
     s->crashed = 1;
     if (s->ops.crashed != NULL)
@@ -446,10 +446,10 @@ static const struct asi_dcp_rtkit_transport_ops rtkit_ops = {
 static int afk_allocate_pages(void *opaque, size_t size, size_t alignment,
                               struct asi_dcp_afk_page_allocation *out)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_pages pages;
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_pages pages;
 
-    if (alignment > ASI_J813_SESSION_PAGE_SIZE || take_pages(s, size, &pages))
+    if (alignment > ASI_DIRECT_SESSION_PAGE_SIZE || take_pages(s, size, &pages))
         return -1;
     out->cpu_address = pages.cpu_address;
     out->size = pages.size;
@@ -462,8 +462,8 @@ static int afk_allocate_pages(void *opaque, size_t size, size_t alignment,
 static void afk_release_pages(void *opaque,
                               struct asi_dcp_afk_page_allocation *in)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_pages pages = {in->cpu_address, in->size,
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_pages pages = {in->cpu_address, in->size,
                                    in->physical_pages, in->page_count,
                                    in->cookie};
     s->ops.release_pages(s->opaque, &pages);
@@ -471,7 +471,7 @@ static void afk_release_pages(void *opaque,
 
 static int afk_send(void *opaque, uint8_t endpoint, uint64_t payload)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     return ntasi_rtkit_runtime_send_application(rtkit_of(s), endpoint,
                                                 payload) ==
                    NTASI_RTKIT_RUNTIME_OK
@@ -481,13 +481,13 @@ static int afk_send(void *opaque, uint8_t endpoint, uint64_t payload)
 
 static void afk_read_barrier(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     s->ops.dma_read_barrier(s->opaque);
 }
 
 static void afk_write_barrier(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     s->ops.dma_write_barrier(s->opaque);
 }
 
@@ -514,7 +514,7 @@ static void sample(uint32_t value, uint32_t *reports, uint32_t *min,
 }
 
 
-static void afk_error(struct asi_j813_session *s, int status, uint64_t payload)
+static void afk_error(struct asi_direct_session *s, int status, uint64_t payload)
 {
     if (s->afk_errors++ == 0) {
         s->afk_first_error = status;
@@ -525,11 +525,11 @@ static void afk_error(struct asi_j813_session *s, int status, uint64_t payload)
 /* Linux afk_recv() loop: copy nothing, consume every entry so the firmware
  * never finds its ring full. EPIC announces and powerlog reports are not
  * acted on here; the channel and type of the last one are kept. */
-static void afk_drain(struct asi_j813_session *s)
+static void afk_drain(struct asi_direct_session *s)
 {
     uint32_t n;
 
-    for (n = 0; n < ASI_J813_SESSION_AFK_DRAIN_LIMIT; n++) {
+    for (n = 0; n < ASI_DIRECT_SESSION_AFK_DRAIN_LIMIT; n++) {
         struct ntasi_afk_runtime_entry entry;
         int status = asi_dcp_afk_transport_rx_peek(&s->afk, &entry);
 
@@ -540,7 +540,7 @@ static void afk_drain(struct asi_j813_session *s)
             return;
         }
         /* Item 88: where it sat (rx_peek keeps it inside the ring). */
-        asi_j813_session_note_rx(
+        asi_direct_session_note_rx(
             s,
             (uint32_t)(entry.payload - s->afk.afk.rx.data) - NTASI_AFK_QE_SIZE,
             entry.size, entry.channel, entry.type);
@@ -575,7 +575,7 @@ static void afk_drain(struct asi_j813_session *s)
     }
 }
 
-static void afk_message(struct asi_j813_session *s, uint64_t payload)
+static void afk_message(struct asi_direct_session *s, uint64_t payload)
 {
     uint8_t type = ntasi_afk_rbep_type(payload);
     int status;
@@ -601,21 +601,21 @@ static void afk_message(struct asi_j813_session *s, uint64_t payload)
     }
 }
 
-static int owed_reply(struct asi_j813_session *s, uint64_t payload);
+static int owed_reply(struct asi_direct_session *s, uint64_t payload);
 
 /* Every application message not consumed by a dcpep wait lands here. */
-static void route_application(struct asi_j813_session *s,
+static void route_application(struct asi_direct_session *s,
                               const struct ntasi_asc_message *message)
 {
     switch (message->endpoint) {
-    case ASI_J813_EP_SYSTEM:
+    case ASI_DIRECT_EP_SYSTEM:
         afk_message(s, message->payload);
         break;
-    case ASI_J813_EP_REMOTE_ALLOC:
+    case ASI_DIRECT_EP_REMOTE_ALLOC:
         /* Never answered (Linux drops it: dcp_fail_stop is true on H17P). */
         s->remote_alloc_messages++;
         break;
-    case ASI_J813_EP_IOMFB:
+    case ASI_DIRECT_EP_IOMFB:
         if (s->dcpep.initialized != 0) {
             if (s->owed.active && owed_reply(s, message->payload))
                 break; /* item 73: the abandoned call's late reply */
@@ -633,7 +633,7 @@ static void route_application(struct asi_j813_session *s,
  * not announce one at boot, is the DCP's crash. Marks the session and the
  * RTKit runtime crashed (so every later poll and call fails at once instead
  * of waiting out a deadline) and reports it once. Returns 1 when crashed. */
-static int crash_seen(struct asi_j813_session *s)
+static int crash_seen(struct asi_direct_session *s)
 {
     struct ntasi_rtkit_runtime *rt = rtkit_of(s);
 
@@ -647,7 +647,7 @@ static int crash_seen(struct asi_j813_session *s)
         rt->crashed = true;
         s->crashed = 1;
         /* D1: the DARTs as the crash left them (reads only). */
-        asi_j813_session_dart_snapshot(s, &s->dart_crash, 4u, s->map_batches);
+        asi_direct_session_dart_snapshot(s, &s->dart_crash, 4u, s->map_batches);
         if (s->ops.crashed != NULL)
             s->ops.crashed(s->opaque, &rt->crashlog);
     } else {
@@ -656,7 +656,7 @@ static int crash_seen(struct asi_j813_session *s)
     s->crash_us = now_us(s) - s->start_us;
     if (s->crash_us == 0)
         s->crash_us = 1;
-    note_event(s, ASI_J813_EV_CRASH, "CRSH", (uint32_t)rt->last_rx_payload);
+    note_event(s, ASI_DIRECT_EV_CRASH, "CRSH", (uint32_t)rt->last_rx_payload);
     return 1;
 }
 
@@ -665,7 +665,7 @@ static int crash_seen(struct asi_j813_session *s)
  * the only one on the channel, so the ACK can be no one else's. Its reply
  * region is still ours (nothing was sent since), so it is read as the
  * synchronous wait would have read it. */
-static int owed_reply(struct asi_j813_session *s, uint64_t payload)
+static int owed_reply(struct asi_direct_session *s, uint64_t payload)
 {
     enum asi_dcpep_rx_route route;
     uint32_t out_off, length;
@@ -693,7 +693,7 @@ static int owed_reply(struct asi_j813_session *s, uint64_t payload)
     late = now_us(s) - s->owed.since_us;
     if (late > s->max_late_us)
         s->max_late_us = late;
-    note_event(s, ASI_J813_EV_LATE,
+    note_event(s, ASI_DIRECT_EV_LATE,
                session_swap_tag(s, (enum asi_dcp_h17g_method)s->owed.method),
                (uint32_t)(late / 1000u));
     if (s->owed.draining) {
@@ -737,7 +737,7 @@ static int owed_reply(struct asi_j813_session *s, uint64_t payload)
 
 static int dcpep_pump(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
 
     /* Item 72: a crash ends the call wait now; it is not an abandoned call
      * and leaves the channel clean. */
@@ -757,7 +757,7 @@ static int dcpep_callback(void *opaque, const char tag[4],
                           const uint8_t *input, uint32_t input_len,
                           uint8_t *output, uint32_t output_len)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     uint32_t before = s->client.nits_reports;
     int status = asi_dcp_h17g_client_callback(&s->client, tag, input,
                                               input_len, output, output_len);
@@ -765,11 +765,11 @@ static int dcpep_callback(void *opaque, const char tag[4],
     if (s->window != NULL && s->client.nits_reports != before)
         sample(s->client.reported_nits, s->window->d300_reports,
                s->window->d300_min, s->window->d300_last);
-    note_event(s, ASI_J813_EV_CALLBACK, tag, s->client.last_swap_id);
+    note_event(s, ASI_DIRECT_EV_CALLBACK, tag, s->client.last_swap_id);
     if (s->started && status == ASI_DCP_H17G_CLIENT_OK &&
         memcmp(tag, session_done_tag(s), 4) == 0) {
-        struct asi_j813_frame_done *d =
-            &s->frame_done[s->frame_done_count % ASI_J813_FRAME_DONE_RING];
+        struct asi_direct_frame_done *d =
+            &s->frame_done[s->frame_done_count % ASI_DIRECT_FRAME_DONE_RING];
         uint64_t t = (now_us(s) - s->start_us) / 10u;
 
         d->t10us = t > UINT32_MAX ? UINT32_MAX : (uint32_t)t;
@@ -798,7 +798,7 @@ static int client_call(void *opaque, const char wire_tag[4],
                        const void *input, uint32_t in_len, uint32_t out_len,
                        uint8_t *output)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     return asi_dcp_dcpep_runtime_call(&s->dcpep, wire_tag, input, in_len,
                                       out_len, output, out_len) ==
                    ASI_DCP_DCPEP_RUNTIME_OK
@@ -806,16 +806,16 @@ static int client_call(void *opaque, const char wire_tag[4],
                : -1;
 }
 
-static struct asi_j813_session_buffer *buffer_slot(struct asi_j813_session *s)
+static struct asi_direct_session_buffer *buffer_slot(struct asi_direct_session *s)
 {
-    for (uint32_t i = 0; i < ASI_J813_SESSION_MAX_BUFFERS; i++) {
+    for (uint32_t i = 0; i < ASI_DIRECT_SESSION_MAX_BUFFERS; i++) {
         if (!s->buffers[i].used)
             return &s->buffers[i];
     }
     return NULL;
 }
 
-static int buffer_failed(struct asi_j813_session *s, int status)
+static int buffer_failed(struct asi_direct_session *s, int status)
 {
     s->buffer_failures++;
     s->last_buffer_failure = status;
@@ -828,23 +828,23 @@ static int buffer_failed(struct asi_j813_session *s, int status)
 static int client_alloc_buffer(void *opaque, uint64_t size, uint64_t *paddr,
                                uint64_t *dva, void **cookie)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_session_buffer *b = buffer_slot(s);
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_session_buffer *b = buffer_slot(s);
     uint64_t iova;
     int status;
 
-    if (b == NULL || size == 0 || size % ASI_J813_SESSION_PAGE_SIZE != 0 ||
+    if (b == NULL || size == 0 || size % ASI_DIRECT_SESSION_PAGE_SIZE != 0 ||
         size > s->board->arena_length)
-        return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
+        return buffer_failed(s, ASI_DIRECT_SESSION_ERR_ARGUMENT);
     memset(b, 0, sizeof(*b));
     if (take_pages(s, (size_t)size, &b->pages) != 0)
-        return buffer_failed(s, ASI_J813_SESSION_ERR_SHMEM);
+        return buffer_failed(s, ASI_DIRECT_SESSION_ERR_SHMEM);
     status = ntasi_dart_handoff_find_common_range(
-        &s->dart[ASI_J813_STREAM_DCP], &s->dart[ASI_J813_STREAM_PIODMA],
+        &s->dart[ASI_DIRECT_STREAM_DCP], &s->dart[ASI_DIRECT_STREAM_PIODMA],
         b->pages.page_count, &iova);
     if (status == NTASI_DART_HANDOFF_OK)
         status = ntasi_dart_handoff_map_pages_at(
-            &s->dart[ASI_J813_STREAM_DCP], iova, b->pages.physical_pages,
+            &s->dart[ASI_DIRECT_STREAM_DCP], iova, b->pages.physical_pages,
             b->pages.page_count);
     if (status != NTASI_DART_HANDOFF_OK) {
         if (status == NTASI_DART_HANDOFF_ERR_INVALIDATE) {
@@ -874,43 +874,43 @@ static int client_alloc_buffer(void *opaque, uint64_t size, uint64_t *paddr,
 static int client_map_physical(void *opaque, uint64_t paddr, uint64_t size,
                                uint64_t *dva, void **cookie)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_session_buffer *b = buffer_slot(s);
-    const uint64_t mask = ASI_J813_SESSION_PAGE_SIZE - 1u;
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_session_buffer *b = buffer_slot(s);
+    const uint64_t mask = ASI_DIRECT_SESSION_PAGE_SIZE - 1u;
     uint64_t base, end, iova, mapped = 0;
     size_t pages;
     int status;
 
     if (b == NULL || size == 0 || size > UINT64_MAX - mask ||
         paddr > UINT64_MAX - size - mask)
-        return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
+        return buffer_failed(s, ASI_DIRECT_SESSION_ERR_ARGUMENT);
     base = paddr & ~mask;
     end = (paddr + size + mask) & ~mask;
     if (end - base > s->board->arena_length)
-        return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
-    pages = (size_t)((end - base) / ASI_J813_SESSION_PAGE_SIZE);
+        return buffer_failed(s, ASI_DIRECT_SESSION_ERR_ARGUMENT);
+    pages = (size_t)((end - base) / ASI_DIRECT_SESSION_PAGE_SIZE);
     status = ntasi_dart_handoff_find_common_range(
-        &s->dart[ASI_J813_STREAM_DCP], &s->dart[ASI_J813_STREAM_DCP], pages,
+        &s->dart[ASI_DIRECT_STREAM_DCP], &s->dart[ASI_DIRECT_STREAM_DCP], pages,
         &iova);
     while (status == NTASI_DART_HANDOFF_OK && mapped < end - base) {
         uint64_t chunk[64];
         size_t n = 0;
 
-        while (n < 64u && mapped + (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE <
+        while (n < 64u && mapped + (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE <
                               end - base) {
-            chunk[n] = base + mapped + (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE;
+            chunk[n] = base + mapped + (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE;
             n++;
         }
         status = ntasi_dart_handoff_map_pages_at(
-            &s->dart[ASI_J813_STREAM_DCP], iova + mapped, chunk, n);
+            &s->dart[ASI_DIRECT_STREAM_DCP], iova + mapped, chunk, n);
         if (status == NTASI_DART_HANDOFF_OK ||
             status == NTASI_DART_HANDOFF_ERR_INVALIDATE)
-            mapped += (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE;
+            mapped += (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE;
     }
     memset(b, 0, sizeof(*b));
     if (status != NTASI_DART_HANDOFF_OK) {
         if (mapped != 0 &&
-            unmap_counted(s, ASI_J813_STREAM_DCP, iova,
+            unmap_counted(s, ASI_DIRECT_STREAM_DCP, iova,
                                      mapped) != NTASI_DART_HANDOFF_OK) {
             b->used = 1;
             b->physical = 1;
@@ -933,13 +933,13 @@ static int client_map_physical(void *opaque, uint64_t paddr, uint64_t size,
 /* D454: the firmware is done with the buffer. */
 static void client_release(void *opaque, void *cookie)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_session_buffer *b = cookie;
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_session_buffer *b = cookie;
 
     if (b == NULL || !b->used || b->release_pending)
         return;
     if (b->piodma_mapped) {
-        if (unmap_counted(s, ASI_J813_STREAM_PIODMA,
+        if (unmap_counted(s, ASI_DIRECT_STREAM_PIODMA,
                                      b->iova, b->length) !=
             NTASI_DART_HANDOFF_OK) {
             b->release_pending = 1;
@@ -947,7 +947,7 @@ static void client_release(void *opaque, void *cookie)
         }
         b->piodma_mapped = 0;
     }
-    if (unmap_counted(s, ASI_J813_STREAM_DCP, b->iova,
+    if (unmap_counted(s, ASI_DIRECT_STREAM_DCP, b->iova,
                                  b->length) != NTASI_DART_HANDOFF_OK) {
         b->release_pending = 1;
         return;
@@ -960,17 +960,17 @@ static void client_release(void *opaque, void *cookie)
 /* D201: the same pages at the same DVA in the PIODMA stream. */
 static int client_map_piodma(void *opaque, void *cookie, uint64_t dva)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_session_buffer *b = cookie;
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_session_buffer *b = cookie;
     int status;
 
     if (b == NULL || !b->used || b->physical || b->release_pending ||
         dva != b->iova)
-        return buffer_failed(s, ASI_J813_SESSION_ERR_ARGUMENT);
+        return buffer_failed(s, ASI_DIRECT_SESSION_ERR_ARGUMENT);
     if (b->piodma_mapped)
         return 0;
     status = ntasi_dart_handoff_map_pages_at(
-        &s->dart[ASI_J813_STREAM_PIODMA], b->iova, b->pages.physical_pages,
+        &s->dart[ASI_DIRECT_STREAM_PIODMA], b->iova, b->pages.physical_pages,
         b->pages.page_count);
     if (status == NTASI_DART_HANDOFF_ERR_INVALIDATE) {
         b->piodma_mapped = 1;
@@ -985,12 +985,12 @@ static int client_map_piodma(void *opaque, void *cookie, uint64_t dva)
 /* D202. */
 static void client_unmap_piodma(void *opaque, void *cookie)
 {
-    struct asi_j813_session *s = opaque;
-    struct asi_j813_session_buffer *b = cookie;
+    struct asi_direct_session *s = opaque;
+    struct asi_direct_session_buffer *b = cookie;
 
     if (b == NULL || !b->used || !b->piodma_mapped || b->release_pending)
         return;
-    if (unmap_counted(s, ASI_J813_STREAM_PIODMA, b->iova,
+    if (unmap_counted(s, ASI_DIRECT_STREAM_PIODMA, b->iova,
                                  b->length) != NTASI_DART_HANDOFF_OK) {
         b->release_pending = 1;
         return;
@@ -1000,25 +1000,25 @@ static void client_unmap_piodma(void *opaque, void *cookie)
 
 static uint64_t client_wall_clock_ms(void *opaque)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     return s->ops.wall_clock_ms(s->opaque);
 }
 
 static int client_prop_alloc(void *opaque, size_t size, void **buffer)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     return s->ops.prop_alloc(s->opaque, size, buffer);
 }
 
 static void client_prop_free(void *opaque, void *buffer)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     s->ops.prop_free(s->opaque, buffer);
 }
 
 static void client_swap_event(void *opaque, uint32_t id, int completed)
 {
-    struct asi_j813_session *s = opaque;
+    struct asi_direct_session *s = opaque;
     if (s->scanout_event != NULL)
         s->scanout_event(s->scanout_opaque, id, completed);
 }
@@ -1044,9 +1044,9 @@ static int advertised(const struct ntasi_rtkit_runtime *rt, uint8_t endpoint)
     return (rt->advertised_endpoints[endpoint / 32u] >> (endpoint % 32u)) & 1u;
 }
 
-int asi_j813_session_init(struct asi_j813_session *session,
-                          const struct asi_j813_session_ops *ops, void *opaque,
-                          const struct asi_j813_session_config *config)
+int asi_direct_session_init(struct asi_direct_session *session,
+                          const struct asi_direct_session_ops *ops, void *opaque,
+                          const struct asi_direct_session_config *config)
 {
     const struct asi_dcp_board_config *board;
 
@@ -1062,32 +1062,32 @@ int asi_j813_session_init(struct asi_j813_session *session,
         ops->wall_clock_ms == NULL || ops->prop_alloc == NULL ||
         ops->prop_free == NULL || config->poll_limit == 0 ||
         config->clock_hz == 0 ||
-        (config->last_step != 0 && config->last_step != ASI_J813_STEP_POWER))
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        (config->last_step != 0 && config->last_step != ASI_DIRECT_STEP_POWER))
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     board = config->board != NULL ? config->board : &asi_dcp_board_j813;
     if (board->require_range_inv && ops->invalidate_range == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
-    for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         if (config->roots[i] == NULL)
-            return ASI_J813_SESSION_ERR_ARGUMENT;
+            return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     }
     memset(session, 0, sizeof(*session));
     session->ops = *ops;
     session->opaque = opaque;
     session->config = *config;
     session->board = board;
-    for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         session->streams[i].session = session;
         session->streams[i].sid = board_stream_sid(board, i);
     }
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
 /* Bounded wait for the AFK start ack while routing everything else. A
  * missing ack is recorded and not fatal: systemep_init() ignores it. */
-static int wait_afk_started(struct asi_j813_session *s)
+static int wait_afk_started(struct asi_direct_session *s)
 {
-    uint64_t deadline = now_us(s) + ASI_J813_SESSION_AFK_START_US;
+    uint64_t deadline = now_us(s) + ASI_DIRECT_SESSION_AFK_START_US;
     uint32_t quiet = 0;
 
     while (s->afk.afk.state != NTASI_AFK_STATE_STARTED &&
@@ -1110,32 +1110,32 @@ static int wait_afk_started(struct asi_j813_session *s)
     return NTASI_RTKIT_RUNTIME_OK;
 }
 
-int asi_j813_session_start(struct asi_j813_session *session)
+int asi_direct_session_start(struct asi_direct_session *session)
 {
-    struct asi_j813_session *s = session;
+    struct asi_direct_session *s = session;
     struct ntasi_rtkit_runtime *rt;
     int status;
 
     if (s == NULL || s->ops.now_us == NULL || s->started ||
-        s->step != ASI_J813_STEP_IDLE)
-        return ASI_J813_SESSION_ERR_STATE;
+        s->step != ASI_DIRECT_STEP_IDLE)
+        return ASI_DIRECT_SESSION_ERR_STATE;
     s->start_us = now_us(s);
 
     /* Every root slot of the arena must be empty in all three streams. */
-    enter(s, ASI_J813_STEP_ARENA);
-    for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
+    enter(s, ASI_DIRECT_STEP_ARENA);
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         uint32_t busy = 0;
 
-        if (asi_j813_arena_check_ex(s->board, s->config.roots[i], &busy) !=
-            ASI_J813_OK) {
+        if (asi_direct_arena_check_ex(s->board, s->config.roots[i], &busy) !=
+            ASI_DIRECT_OK) {
             s->first_busy_slot = (i << 16) | busy;
-            fail(s, ASI_J813_SESSION_ERR_ARENA, (int)i);
+            fail(s, ASI_DIRECT_SESSION_ERR_ARENA, (int)i);
             return s->status;
         }
     }
 
-    enter(s, ASI_J813_STEP_DART);
-    for (uint32_t i = 0; i < ASI_J813_STREAM_COUNT; i++) {
+    enter(s, ASI_DIRECT_STEP_DART);
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {
             s->config.roots[i]};
 
@@ -1144,7 +1144,7 @@ int asi_j813_session_start(struct asi_j813_session *session)
                                          s->board->arena_length, &dart_ops,
                                          &s->streams[i]);
         if (status != NTASI_DART_HANDOFF_OK) {
-            fail(s, ASI_J813_SESSION_ERR_DART, status);
+            fail(s, ASI_DIRECT_SESSION_ERR_DART, status);
             return s->status;
         }
     }
@@ -1152,15 +1152,15 @@ int asi_j813_session_start(struct asi_j813_session *session)
     /* RTKit WAKE with Linux's t8142 behaviour: no CPU_CONTROL write, INIT
      * then HELLO, placed buffers recorded without a reply, OSLog silent,
      * system endpoints started in ascending order. */
-    enter(s, ASI_J813_STEP_RTKIT);
+    enter(s, ASI_DIRECT_STEP_RTKIT);
     status = ntasi_asc_init_variant(&s->asc, &asc_ops, &ntasi_asc_hw_v4, s,
                                     s->config.poll_limit);
     if (status == NTASI_ASC_OK)
         status = asi_dcp_rtkit_transport_init(
-            &s->rtkit, &s->dart[ASI_J813_STREAM_DCP], &s->asc, &rtkit_ops, s,
+            &s->rtkit, &s->dart[ASI_DIRECT_STREAM_DCP], &s->asc, &rtkit_ops, s,
             s->config.poll_limit);
     if (status != 0) {
-        fail(s, ASI_J813_SESSION_ERR_ARGUMENT, status);
+        fail(s, ASI_DIRECT_SESSION_ERR_ARGUMENT, status);
         return s->status;
     }
     rt = rtkit_of(s);
@@ -1168,81 +1168,81 @@ int asi_j813_session_start(struct asi_j813_session *session)
     rt->compat_flags = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
     status = asi_dcp_rtkit_transport_boot(&s->rtkit);
     if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
-        fail(s, s->crashed ? ASI_J813_SESSION_ERR_CRASHED
-                           : ASI_J813_SESSION_ERR_RTKIT,
+        fail(s, s->crashed ? ASI_DIRECT_SESSION_ERR_CRASHED
+                           : ASI_DIRECT_SESSION_ERR_RTKIT,
              status);
         return s->status;
     }
 
-    enter(s, ASI_J813_STEP_ENDPOINTS);
-    if (!advertised(rt, ASI_J813_EP_SYSTEM) ||
+    enter(s, ASI_DIRECT_STEP_ENDPOINTS);
+    if (!advertised(rt, ASI_DIRECT_EP_SYSTEM) ||
         (s->board->proto != ASI_DCP_PROTO_V27_2 &&
-         !advertised(rt, ASI_J813_EP_REMOTE_ALLOC)) ||
-        !advertised(rt, ASI_J813_EP_IOMFB)) {
-        fail(s, ASI_J813_SESSION_ERR_ENDPOINT, 0);
+         !advertised(rt, ASI_DIRECT_EP_REMOTE_ALLOC)) ||
+        !advertised(rt, ASI_DIRECT_EP_IOMFB)) {
+        fail(s, ASI_DIRECT_SESSION_ERR_ENDPOINT, 0);
         return s->status;
     }
 
     /* Linux sends to application endpoints only with the IOP ON and fails
      * the boot unless the AP power ack says ON. */
-    enter(s, ASI_J813_STEP_POWER);
+    enter(s, ASI_DIRECT_STEP_POWER);
     if ((rt->iop_power & 0xffu) != NTASI_RTKIT_POWER_ON ||
         !rt->ap_power_acked || rt->ap_power != NTASI_RTKIT_POWER_ON) {
-        fail(s, ASI_J813_SESSION_ERR_POWER, (int)rt->iop_power);
+        fail(s, ASI_DIRECT_SESSION_ERR_POWER, (int)rt->iop_power);
         return s->status;
     }
     s->serviceable = 1;
     s->crashlog_at_boot =
         (rt->inherited_buffers & (UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG)) != 0;
-    if (s->config.last_step == ASI_J813_STEP_POWER) {
+    if (s->config.last_step == ASI_DIRECT_STEP_POWER) {
         /* Gate 5b: RTKit only, no application endpoint. */
         s->stopped_early = 1;
-        return ASI_J813_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     }
 
-    enter(s, ASI_J813_STEP_AFK);
+    enter(s, ASI_DIRECT_STEP_AFK);
     status = asi_dcp_afk_transport_init(&s->afk,
-                                        &s->dart[ASI_J813_STREAM_DCP],
-                                        ASI_J813_EP_SYSTEM, &afk_ops, s);
+                                        &s->dart[ASI_DIRECT_STREAM_DCP],
+                                        ASI_DIRECT_EP_SYSTEM, &afk_ops, s);
     if (status == ASI_DCP_AFK_TRANSPORT_OK)
-        status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_J813_EP_SYSTEM);
+        status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_DIRECT_EP_SYSTEM);
     if (status == NTASI_RTKIT_RUNTIME_OK)
         status = asi_dcp_afk_transport_start(&s->afk);
     if (status != 0) {
-        fail(s, ASI_J813_SESSION_ERR_RTKIT, status);
+        fail(s, ASI_DIRECT_SESSION_ERR_RTKIT, status);
         return s->status;
     }
     status = wait_afk_started(s);
     if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
-        fail(s, s->crashed ? ASI_J813_SESSION_ERR_CRASHED
-                           : ASI_J813_SESSION_ERR_RTKIT,
+        fail(s, s->crashed ? ASI_DIRECT_SESSION_ERR_CRASHED
+                           : ASI_DIRECT_SESSION_ERR_RTKIT,
              status);
         return s->status;
     }
 
     /* "Without this one the display DART faults" (iomfb.c:3455; H17P/v27.0 only,
      * not advertised on T6031 v27.2 DCP). */
-    enter(s, ASI_J813_STEP_REMOTE_ALLOC);
-    if (advertised(rt, ASI_J813_EP_REMOTE_ALLOC)) {
-        status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_J813_EP_REMOTE_ALLOC);
+    enter(s, ASI_DIRECT_STEP_REMOTE_ALLOC);
+    if (advertised(rt, ASI_DIRECT_EP_REMOTE_ALLOC)) {
+        status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_DIRECT_EP_REMOTE_ALLOC);
         if (status != NTASI_RTKIT_RUNTIME_OK) {
-            fail(s, ASI_J813_SESSION_ERR_RTKIT, status);
+            fail(s, ASI_DIRECT_SESSION_ERR_RTKIT, status);
             return s->status;
         }
     }
 
-    enter(s, ASI_J813_STEP_IOMFB_EP);
-    status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_J813_EP_IOMFB);
+    enter(s, ASI_DIRECT_STEP_IOMFB_EP);
+    status = ntasi_rtkit_runtime_start_endpoint(rt, ASI_DIRECT_EP_IOMFB);
     if (status != NTASI_RTKIT_RUNTIME_OK) {
-        fail(s, ASI_J813_SESSION_ERR_RTKIT, status);
+        fail(s, ASI_DIRECT_SESSION_ERR_RTKIT, status);
         return s->status;
     }
 
-    enter(s, ASI_J813_STEP_SHMEM);
+    enter(s, ASI_DIRECT_STEP_SHMEM);
     status = asi_dcp_rtkit_transport_allocate_application(
-        &s->rtkit, ASI_J813_EP_IOMFB, ASI_J813_SESSION_SHMEM_SIZE, &s->shmem);
+        &s->rtkit, ASI_DIRECT_EP_IOMFB, ASI_DIRECT_SESSION_SHMEM_SIZE, &s->shmem);
     if (status != ASI_DCP_RTKIT_TRANSPORT_OK) {
-        fail(s, ASI_J813_SESSION_ERR_SHMEM, status);
+        fail(s, ASI_DIRECT_SESSION_ERR_SHMEM, status);
         return s->status;
     }
     if (s->board->proto == ASI_DCP_PROTO_V27_2) {
@@ -1269,32 +1269,32 @@ int asi_j813_session_start(struct asi_j813_session *session)
             &s->dcpep, rt, s->shmem.cpu_address, s->shmem.size,
             s->shmem.device_address, &dcpep_ops, s);
     if (status != 0) {
-        fail(s, ASI_J813_SESSION_ERR_ARGUMENT, status);
+        fail(s, ASI_DIRECT_SESSION_ERR_ARGUMENT, status);
         return s->status;
     }
 
     /* SET_SHMEM ((dva << 16) | 0x40), then INITIALIZED within 1 s. */
-    enter(s, ASI_J813_STEP_INIT_COMPLETE);
+    enter(s, ASI_DIRECT_STEP_INIT_COMPLETE);
     status = asi_dcp_dcpep_runtime_initialize(&s->dcpep);
     if (status != ASI_DCP_DCPEP_RUNTIME_OK || s->crashed) {
-        fail(s, s->crashed ? ASI_J813_SESSION_ERR_CRASHED
-                           : ASI_J813_SESSION_ERR_DCPEP,
+        fail(s, s->crashed ? ASI_DIRECT_SESSION_ERR_CRASHED
+                           : ASI_DIRECT_SESSION_ERR_DCPEP,
              status);
         return s->status;
     }
 
     /* A401 .. A412 under one absolute deadline (Linux start_done, 3 s). The
      * quiet-poll limit makes a callback storm progress, not a timeout. */
-    enter(s, ASI_J813_STEP_CLIENT);
+    enter(s, ASI_DIRECT_STEP_CLIENT);
     s->client.timing_match_width = s->board->panel_width;
     s->client.timing_match_height = s->board->panel_height;
     s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
-    s->dcpep.call_deadline_us = now_us(s) + ASI_J813_SESSION_START_US;
+    s->dcpep.call_deadline_us = now_us(s) + ASI_DIRECT_SESSION_START_US;
     status = asi_dcp_h17g_client_start(&s->client);
     s->dcpep.call_deadline_us = 0;
     if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
-        fail(s, s->crashed ? ASI_J813_SESSION_ERR_CRASHED
-                           : ASI_J813_SESSION_ERR_CLIENT,
+        fail(s, s->crashed ? ASI_DIRECT_SESSION_ERR_CRASHED
+                           : ASI_DIRECT_SESSION_ERR_CLIENT,
              s->client.start_status != 0 ? s->client.start_status : status);
         return s->status;
     }
@@ -1318,34 +1318,34 @@ int asi_j813_session_start(struct asi_j813_session *session)
         }
         s->dcpep.call_deadline_us = 0;
         if (s->crashed) {
-            fail(s, ASI_J813_SESSION_ERR_CRASHED, 0);
+            fail(s, ASI_DIRECT_SESSION_ERR_CRASHED, 0);
             return s->status;
         }
     }
 
-    enter(s, ASI_J813_STEP_RUNNING);
+    enter(s, ASI_DIRECT_STEP_RUNNING);
     s->started = 1;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_session_service(struct asi_j813_session *session,
+int asi_direct_session_service(struct asi_direct_session *session,
                              uint32_t budget, uint32_t *handled)
 {
-    struct asi_j813_session *s = session;
+    struct asi_direct_session *s = session;
     uint32_t taken = 0;
     uint32_t previous_source;
-    int result = ASI_J813_SESSION_OK;
+    int result = ASI_DIRECT_SESSION_OK;
 
     if (handled != NULL)
         *handled = 0;
     if (s == NULL || !s->serviceable)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (s->dart_stopped != 0) /* E, F: the owner stopped: no mailbox */
-        return s->dart_stopped == ASI_J813_STOP_TIMEOUT
-                   ? ASI_J813_SESSION_ERR_DART_TIMEOUT
-                   : ASI_J813_SESSION_ERR_DART_MOVED;
+        return s->dart_stopped == ASI_DIRECT_STOP_TIMEOUT
+                   ? ASI_DIRECT_SESSION_ERR_DART_TIMEOUT
+                   : ASI_DIRECT_SESSION_ERR_DART_MOVED;
     previous_source = s->dispatch_source;
-    s->dispatch_source = ASI_J813_DISPATCH_SERVICE;
+    s->dispatch_source = ASI_DIRECT_DISPATCH_SERVICE;
     while (budget-- != 0) {
         struct ntasi_asc_message message;
         int status = ntasi_rtkit_runtime_service(rtkit_of(s), &message);
@@ -1353,8 +1353,8 @@ int asi_j813_session_service(struct asi_j813_session *session,
         if (status == NTASI_RTKIT_RUNTIME_NO_MESSAGE)
             break;
         if (status < 0 || crash_seen(s)) {
-            result = crash_seen(s) ? ASI_J813_SESSION_ERR_CRASHED
-                                : ASI_J813_SESSION_ERR_RTKIT;
+            result = crash_seen(s) ? ASI_DIRECT_SESSION_ERR_CRASHED
+                                : ASI_DIRECT_SESSION_ERR_RTKIT;
             fail(s, result, status);
             break;
         }
@@ -1370,13 +1370,13 @@ int asi_j813_session_service(struct asi_j813_session *session,
 
 /* ---- Swaps (gate 5d) ---- */
 
-static uint64_t since_start(struct asi_j813_session *s)
+static uint64_t since_start(struct asi_direct_session *s)
 {
     return now_us(s) - s->start_us;
 }
 
 /* One top-level call with Linux's 500 ms swap deadline. */
-static int swap_call(struct asi_j813_session *s, enum asi_dcp_h17g_method m,
+static int swap_call(struct asi_direct_session *s, enum asi_dcp_h17g_method m,
                      const void *in, uint32_t in_len, uint8_t *out,
                      uint32_t out_len)
 {
@@ -1401,9 +1401,9 @@ static int swap_call(struct asi_j813_session *s, enum asi_dcp_h17g_method m,
     if (tag == NULL || want_in != in_len || want_out != out_len)
         return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
     s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
-    s->dcpep.call_deadline_us = now_us(s) + ASI_J813_SWAP_CALL_US;
+    s->dcpep.call_deadline_us = now_us(s) + ASI_DIRECT_SWAP_CALL_US;
     offset = s->dcpep.command_offset;
-    note_event(s, ASI_J813_EV_SEND, tag,
+    note_event(s, ASI_DIRECT_EV_SEND, tag,
                m == ASI_DCP_H17G_SWAP_SUBMIT && in_len >= 0x9cu
                    ? (uint32_t)((const uint8_t *)in)[0x98] |
                          (uint32_t)((const uint8_t *)in)[0x99] << 8 |
@@ -1449,18 +1449,18 @@ static int swap_call(struct asi_j813_session *s, enum asi_dcp_h17g_method m,
         }
     }
     if (status == ASI_DCP_DCPEP_RUNTIME_OK)
-        note_event(s, ASI_J813_EV_REPLY, tag,
+        note_event(s, ASI_DIRECT_EV_REPLY, tag,
                    out_len >= 4u ? (uint32_t)out[0] | (uint32_t)out[1] << 8 |
                                        (uint32_t)out[2] << 16 |
                                        (uint32_t)out[3] << 24
                                  : 0u);
     else
-        note_event(s, ASI_J813_EV_FAIL, tag,
+        note_event(s, ASI_DIRECT_EV_FAIL, tag,
                    (uint32_t)status);
     return status;
 }
 
-static int swap_fail(struct asi_j813_swap_result *r, int status, int call)
+static int swap_fail(struct asi_direct_swap_result *r, int status, int call)
 {
     r->status = status;
     r->call_status = call;
@@ -1468,7 +1468,7 @@ static int swap_fail(struct asi_j813_swap_result *r, int status, int call)
 }
 
 /* A406/A456, then pack (blank or present), then A408/A458. */
-static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
+static int swap_run(struct asi_direct_session *s, struct asi_direct_swap_result *r,
                     const struct asi_dcp_h17g_swap *present)
 {
     uint8_t start_in[ASI_DCP_H17G_START_SIZE];
@@ -1482,13 +1482,13 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
     memset(r, 0, sizeof(*r));
     r->start_us = since_start(s);
     if (crash_seen(s))
-        return swap_fail(r, ASI_J813_SESSION_ERR_CRASHED, 0);
+        return swap_fail(r, ASI_DIRECT_SESSION_ERR_CRASHED, 0);
     if (!s->started || s->dcpep.channel_dirty)
-        return swap_fail(r, ASI_J813_SESSION_ERR_STATE, 0);
+        return swap_fail(r, ASI_DIRECT_SESSION_ERR_STATE, 0);
     if (s->dart_stopped != 0) /* E, F: no DCP exchange after a stop */
-        return swap_fail(r, s->dart_stopped == ASI_J813_STOP_TIMEOUT
-                                ? ASI_J813_SESSION_ERR_DART_TIMEOUT
-                                : ASI_J813_SESSION_ERR_DART_MOVED,
+        return swap_fail(r, s->dart_stopped == ASI_DIRECT_STOP_TIMEOUT
+                                ? ASI_DIRECT_SESSION_ERR_DART_TIMEOUT
+                                : ASI_DIRECT_SESSION_ERR_DART_MOVED,
                          0);
     /* Range build, R4: from here the pipe may scan these slots. */
     if (present != NULL) {
@@ -1499,7 +1499,7 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
                 iova < s->board->arena_base + s->board->arena_length)
                 s->live_slots |= UINT32_C(1)
                                  << ((iova - s->board->arena_base) >>
-                                     ASI_J813_SLOT_SHIFT);
+                                     ASI_DIRECT_SLOT_SHIFT);
         }
     }
     if (s->open_swap_id != 0) {
@@ -1518,8 +1518,8 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
         status = swap_call(s, ASI_DCP_H17G_SWAP_START, start_in,
                            sizeof(start_in), start_out, sizeof(start_out));
         if (status != ASI_DCP_DCPEP_RUNTIME_OK)
-            return swap_fail(r, crash_seen(s) ? ASI_J813_SESSION_ERR_CRASHED
-                                              : ASI_J813_SESSION_ERR_SWAP,
+            return swap_fail(r, crash_seen(s) ? ASI_DIRECT_SESSION_ERR_CRASHED
+                                              : ASI_DIRECT_SESSION_ERR_SWAP,
                              status);
         if ((is_v27 ? asi_dcp_v27_start_reply(start_out, sizeof(start_out),
                                               &r->swap_id, &r->start_ret) !=
@@ -1528,7 +1528,7 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
                                                &r->swap_id, &r->start_ret) !=
                           ASI_DCP_H17G_OK) ||
             r->start_ret != 0)
-            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+            return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, 0);
     }
 
     if (is_v27) {
@@ -1552,7 +1552,7 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
                                                 &swap);
         }
         if (status != ASI_DCP_V27_OK)
-            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, status);
+            return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, status);
     } else {
         if (present == NULL) {
             status = asi_dcp_h17g_blank_pack(s->swap_record, submit_len,
@@ -1573,37 +1573,37 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
             status = asi_dcp_h17g_swap_pack(s->swap_record, submit_len, &swap);
         }
         if (status != ASI_DCP_H17G_OK)
-            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, status);
+            return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, status);
     }
 
     /* Publish/reserve before A408/A458 can dispatch a reentrant completion. */
     if (s->scanout_prepare != NULL &&
         s->scanout_prepare(s->scanout_opaque, r->swap_id) != 0)
-        return swap_fail(r, ASI_J813_SESSION_ERR_STATE, 0);
+        return swap_fail(r, ASI_DIRECT_SESSION_ERR_STATE, 0);
     r->completions_before = s->client.swap_completions;
     status = swap_call(s, ASI_DCP_H17G_SWAP_SUBMIT, s->swap_record,
                        submit_len, submit_out, sizeof(submit_out));
     if (status != ASI_DCP_DCPEP_RUNTIME_OK)
-        return swap_fail(r, crash_seen(s) ? ASI_J813_SESSION_ERR_CRASHED
-                                          : ASI_J813_SESSION_ERR_SWAP,
+        return swap_fail(r, crash_seen(s) ? ASI_DIRECT_SESSION_ERR_CRASHED
+                                          : ASI_DIRECT_SESSION_ERR_SWAP,
                          status);
     if (is_v27) {
         struct asi_dcp_v27_submit_reply v27_reply;
 
         if (asi_dcp_v27_submit_reply_parse(submit_out, sizeof(submit_out),
                                            &v27_reply) != ASI_DCP_V27_OK)
-            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+            return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, 0);
         r->submit_ret = v27_reply.firmware_status;
     } else {
         struct asi_dcp_h17g_submit_reply reply;
 
         if (asi_dcp_h17g_submit_reply_parse(submit_out, sizeof(submit_out),
                                             &reply) != ASI_DCP_H17G_OK)
-            return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+            return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, 0);
         r->submit_ret = reply.firmware_status;
     }
     if (r->submit_ret != 0)
-        return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+        return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, 0);
     if (present == NULL) {
         s->last_swap_submit_ticks = 0;
     } else if (is_v27 && s->active_refresh_hz == 120u &&
@@ -1627,29 +1627,29 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
         r->completed = 1;
         r->complete_us = r->submit_us;
     }
-    r->status = ASI_J813_SESSION_OK;
-    return ASI_J813_SESSION_OK;
+    r->status = ASI_DIRECT_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_session_blank(struct asi_j813_session *session,
-                           struct asi_j813_swap_result *result)
+int asi_direct_session_blank(struct asi_direct_session *session,
+                           struct asi_direct_swap_result *result)
 {
     if (session == NULL || result == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     return swap_run(session, result, NULL);
 }
 
-int asi_j813_session_present_scanout(struct asi_j813_session *session,
-                                     const struct asi_j813_scanout *fb,
+int asi_direct_session_present_scanout(struct asi_direct_session *session,
+                                     const struct asi_direct_scanout *fb,
                                      uint32_t nits,
-                                     struct asi_j813_swap_result *result)
+                                     struct asi_direct_swap_result *result)
 {
     struct asi_dcp_h17g_swap swap;
     struct asi_dcp_h17g_plane *plane;
     uint64_t bytes;
 
     if (session == NULL || fb == NULL || result == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     bytes = (uint64_t)fb->stride * fb->height;
     /* Item 20: the DCP's own DFB size, a 64-byte stride of 4-byte pixels,
      * inside the probe's run, inside the DVA window. */
@@ -1658,14 +1658,14 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
         fb->height != session->client.dfb_height ||
         fb->stride < fb->width * 4u || (fb->stride & 63u) != 0 ||
         bytes > fb->length || fb->iova < session->board->dva_base ||
-        (fb->iova & (ASI_J813_SESSION_PAGE_SIZE - 1u)) != 0 ||
+        (fb->iova & (ASI_DIRECT_SESSION_PAGE_SIZE - 1u)) != 0 ||
         fb->iova - session->board->dva_base >= (UINT64_C(1) << 36) ||
-        (fb->format != ASI_J813_SCANOUT_L10R &&
-         fb->format != ASI_J813_SCANOUT_BGRA8) ||
+        (fb->format != ASI_DIRECT_SCANOUT_L10R &&
+         fb->format != ASI_DIRECT_SCANOUT_BGRA8) ||
         nits == 0 || nits > session->board->panel_max_nits) {
         memset(result, 0, sizeof(*result));
-        result->status = ASI_J813_SESSION_ERR_SCANOUT;
-        return ASI_J813_SESSION_ERR_SCANOUT;
+        result->status = ASI_DIRECT_SESSION_ERR_SCANOUT;
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
     }
     memset(&swap, 0, sizeof(swap));
     /* Firmware 27.x ProMotion 120 Hz requires continuous-time swap timestamps
@@ -1704,7 +1704,7 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
         fb->colorspace != 0u
             ? (enum asi_dcp_h17g_colorspace)fb->colorspace
             : ASI_DCP_H17G_COLORSPACE_P3_D65;
-    plane->surface.format = fb->format == ASI_J813_SCANOUT_BGRA8
+    plane->surface.format = fb->format == ASI_DIRECT_SCANOUT_BGRA8
                                 ? ASI_DCP_H17G_FORMAT_BGRA8
                                 : ASI_DCP_H17G_FORMAT_L10R;
     plane->surface.xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
@@ -1736,13 +1736,13 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
     return swap_run(session, result, &swap);
 }
 
-void asi_j813_session_set_cursor_plane(struct asi_j813_session *session,
+void asi_direct_session_set_cursor_plane(struct asi_direct_session *session,
                                        uint32_t slot,
                                        const struct asi_dcp_h17g_plane *plane)
 {
     uint32_t primary_slot = (session != NULL && session->board != NULL)
                                 ? session->board->primary_slot
-                                : ASI_J813_PRIMARY_SLOT;
+                                : ASI_DIRECT_PRIMARY_SLOT;
     if (session == NULL || slot >= ASI_DCP_H17G_SURFACES ||
         slot == primary_slot)
         return;
@@ -1757,14 +1757,14 @@ void asi_j813_session_set_cursor_plane(struct asi_j813_session *session,
     }
 }
 
-int asi_j813_session_map_cursor_pages(struct asi_j813_session *session,
+int asi_direct_session_map_cursor_pages(struct asi_direct_session *session,
                                       uint64_t physical, uint64_t length,
                                       uint64_t *iova)
 {
-    struct asi_j813_session *s = session;
+    struct asi_direct_session *s = session;
     struct ntasi_dart_handoff_runtime *dart;
-    struct asi_j813_stream_context *sc;
-    const uint64_t mask = ASI_J813_SESSION_PAGE_SIZE - 1u;
+    struct asi_direct_stream_context *sc;
+    const uint64_t mask = ASI_DIRECT_SESSION_PAGE_SIZE - 1u;
     uint64_t base;
     uint64_t chunk[32];
     size_t pages, n;
@@ -1772,62 +1772,62 @@ int asi_j813_session_map_cursor_pages(struct asi_j813_session *session,
 
     if (s == NULL || iova == NULL || physical == 0 || length == 0 ||
         ((physical | length) & mask) != 0 ||
-        length > ASI_J813_CURSOR_ARENA_MAX_BYTES ||
+        length > ASI_DIRECT_CURSOR_ARENA_MAX_BYTES ||
         physical > UINT64_MAX - length)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!s->started || s->dart_stopped != 0)
-        return ASI_J813_SESSION_ERR_STATE;
-    pages = (size_t)(length / ASI_J813_SESSION_PAGE_SIZE);
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    pages = (size_t)(length / ASI_DIRECT_SESSION_PAGE_SIZE);
     if (pages == 0 || pages > 32u)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
-    dart = &s->dart[ASI_J813_STREAM_SCANOUT];
-    sc = &s->streams[ASI_J813_STREAM_SCANOUT];
-    base = s->board->arena_base + ASI_J813_CURSOR_ARENA_OFFSET;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    dart = &s->dart[ASI_DIRECT_STREAM_SCANOUT];
+    sc = &s->streams[ASI_DIRECT_STREAM_SCANOUT];
+    base = s->board->arena_base + ASI_DIRECT_CURSOR_ARENA_OFFSET;
     if ((s->live_slots & UINT32_C(1)) != 0 ||
         ntasi_dart_handoff_range_available(dart, base, pages) !=
             NTASI_DART_HANDOFF_OK)
-        return ASI_J813_SESSION_ERR_SCANOUT;
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
     for (n = 0; n < pages; n++)
-        chunk[n] = physical + (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE;
+        chunk[n] = physical + (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE;
     sc->range_first = base;
     sc->range_last = base + length - 1u;
     sc->range_pending = 1;
     status = ntasi_dart_handoff_map_pages_at(dart, base, chunk, pages);
     sc->range_pending = 0;
     if (status != NTASI_DART_HANDOFF_OK)
-        return ASI_J813_SESSION_ERR_SCANOUT;
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
     *iova = base;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_session_map_scanout(struct asi_j813_session *session,
+int asi_direct_session_map_scanout(struct asi_direct_session *session,
                                  uint64_t physical, uint64_t length,
                                  uint64_t *iova)
 {
-    struct asi_j813_session *s = session;
+    struct asi_direct_session *s = session;
     struct ntasi_dart_handoff_runtime *dart;
-    struct asi_j813_stream_context *sc;
-    const uint64_t mask = ASI_J813_SESSION_PAGE_SIZE - 1u;
+    struct asi_direct_stream_context *sc;
+    const uint64_t mask = ASI_DIRECT_SESSION_PAGE_SIZE - 1u;
     uint64_t base, mapped = 0;
     size_t pages;
     int status;
 
     if (s == NULL || iova == NULL || physical == 0 || length == 0 ||
         ((physical | length) & mask) != 0 ||
-        length > ASI_J813_SCANOUT_MAP_MAX ||
+        length > ASI_DIRECT_SCANOUT_MAP_MAX ||
         physical > UINT64_MAX - length)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!s->started)
-        return ASI_J813_SESSION_ERR_STATE;
-    dart = &s->dart[ASI_J813_STREAM_SCANOUT];
-    sc = &s->streams[ASI_J813_STREAM_SCANOUT];
-    pages = (size_t)(length / ASI_J813_SESSION_PAGE_SIZE);
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    dart = &s->dart[ASI_DIRECT_STREAM_SCANOUT];
+    sc = &s->streams[ASI_DIRECT_STREAM_SCANOUT];
+    pages = (size_t)(length / ASI_DIRECT_SESSION_PAGE_SIZE);
     /* Item 70: each scanout buffer at the start of its own DART window (one
      * L2 table per buffer, never shared or straddled), as gate 7's attach. */
     status = NTASI_DART_HANDOFF_ERR_CAPACITY;
     if (pages <= NTASI_DART_HANDOFF_TABLE_ENTRIES) {
         const uint64_t window = (uint64_t)NTASI_DART_HANDOFF_TABLE_ENTRIES *
-                                ASI_J813_SESSION_PAGE_SIZE;
+                                ASI_DIRECT_SESSION_PAGE_SIZE;
         uint64_t w;
 
         for (w = 0; (w + 1u) * NTASI_DART_HANDOFF_TABLE_ENTRIES <=
@@ -1846,25 +1846,25 @@ int asi_j813_session_map_scanout(struct asi_j813_session *session,
         size_t n = 0;
 
         while (n < 64u &&
-               mapped + (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE < length) {
+               mapped + (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE < length) {
             chunk[n] = physical + mapped +
-                       (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE;
+                       (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE;
             n++;
         }
         /* R2: exactly this chunk, [base + mapped, + n pages - 1]. */
         sc->range_first = base + mapped;
         sc->range_last = base + mapped +
-                         (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE - 1u;
+                         (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE - 1u;
         sc->range_pending = 1;
         status = ntasi_dart_handoff_map_pages_at(dart, base + mapped, chunk, n);
         sc->range_pending = 0;
         if (status == NTASI_DART_HANDOFF_OK ||
             status == NTASI_DART_HANDOFF_ERR_INVALIDATE)
-            mapped += (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE;
+            mapped += (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE;
     }
     /* D1: after this batch of invalidates (reads only): front, then back. */
     s->map_batches++;
-    asi_j813_session_dart_snapshot(
+    asi_direct_session_dart_snapshot(
         s, &s->dart_batch[s->map_batches >= 2u ? 1u : 0u], 1u, s->map_batches);
     if (status != NTASI_DART_HANDOFF_OK) {
         if (mapped != 0) {
@@ -1875,32 +1875,32 @@ int asi_j813_session_map_scanout(struct asi_j813_session *session,
             (void)ntasi_dart_handoff_unmap(dart, base, mapped);
             sc->range_pending = 0;
         }
-        return ASI_J813_SESSION_ERR_SCANOUT;
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
     }
     *iova = base;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_session_wait_swap(struct asi_j813_session *session,
-                               struct asi_j813_swap_result *r,
+int asi_direct_session_wait_swap(struct asi_direct_session *session,
+                               struct asi_direct_swap_result *r,
                                uint64_t timeout_us)
 {
-    struct asi_j813_session *s = session;
+    struct asi_direct_session *s = session;
     uint64_t deadline;
     uint32_t quiet = 0;
 
     if (s == NULL || r == NULL || !r->submitted)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (crash_seen(s))
-        return ASI_J813_SESSION_ERR_CRASHED; /* item 72: it will never come */
+        return ASI_DIRECT_SESSION_ERR_CRASHED; /* item 72: it will never come */
     deadline = now_us(s) + timeout_us;
     while (!r->completed && now_us(s) < deadline) {
         struct ntasi_asc_message message;
         int status = ntasi_rtkit_runtime_service(rtkit_of(s), &message);
 
         if (status < 0 || crash_seen(s))
-            return crash_seen(s) ? ASI_J813_SESSION_ERR_CRASHED
-                                 : ASI_J813_SESSION_ERR_RTKIT;
+            return crash_seen(s) ? ASI_DIRECT_SESSION_ERR_CRASHED
+                                 : ASI_DIRECT_SESSION_ERR_RTKIT;
         if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
             route_application(s, &message);
             quiet = 0;
@@ -1917,8 +1917,8 @@ int asi_j813_session_wait_swap(struct asi_j813_session *session,
     }
     /* D1: the first swap's D590 (prediction part i). */
     if (r->completed && s->dart_d590.taken == 0)
-        asi_j813_session_dart_snapshot(s, &s->dart_d590, 6u, s->map_batches);
-    return r->completed ? ASI_J813_SESSION_OK : ASI_J813_SESSION_ERR_STATE;
+        asi_direct_session_dart_snapshot(s, &s->dart_d590, 6u, s->map_batches);
+    return r->completed ? ASI_DIRECT_SESSION_OK : ASI_DIRECT_SESSION_ERR_STATE;
 }
 
 /* ---- Gate record ---- */
@@ -1938,7 +1938,7 @@ static void put64le(uint8_t *p, size_t off, uint64_t v)
 }
 
 static void put_swap(uint8_t *p, size_t off,
-                     const struct asi_j813_swap_result *r)
+                     const struct asi_direct_swap_result *r)
 {
     put32le(p, off + 0x00, r->swap_id);
     put32le(p, off + 0x04, (uint32_t)r->status);
@@ -2005,22 +2005,22 @@ static void put_shared(uint8_t *p, size_t off,
  *       reports, after last
  *   3fc syslog length; 400 syslog bytes
  */
-size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
-                            const struct asi_j813_session *session,
+size_t asi_direct_gate_record(const struct asi_direct_gate *gate,
+                            const struct asi_direct_session *session,
                             uint8_t *out, size_t capacity)
 {
     size_t total;
     size_t off;
 
     if (gate == NULL || out == NULL ||
-        gate->syslog_length > ASI_J813_GATE_SYSLOG_MAX)
+        gate->syslog_length > ASI_DIRECT_GATE_SYSLOG_MAX)
         return 0;
-    total = ASI_J813_GATE_FIXED_SIZE + gate->syslog_length;
+    total = ASI_DIRECT_GATE_FIXED_SIZE + gate->syslog_length;
     if (capacity < total)
         return 0;
     memset(out, 0, total);
-    put32le(out, 0x000, ASI_J813_GATE_MAGIC);
-    put32le(out, 0x004, ASI_J813_GATE_VERSION);
+    put32le(out, 0x000, ASI_DIRECT_GATE_MAGIC);
+    put32le(out, 0x004, ASI_DIRECT_GATE_VERSION);
     put32le(out, 0x008, (uint32_t)total);
     put32le(out, 0x00c, gate->arm);
     put32le(out, 0x010, (uint32_t)gate->platform_status);
@@ -2036,8 +2036,8 @@ size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
     put32le(out, 0x038, gate->tables);
     put64le(out, 0x03c, gate->allocated_bytes);
     put64le(out, 0x044, gate->gate_us);
-    for (unsigned i = 0; i < ASI_J813_STREAM_COUNT; i++) {
-        const struct asi_j813_gate_stream *g = &gate->streams[i];
+    for (unsigned i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        const struct asi_direct_gate_stream *g = &gate->streams[i];
         off = 0x04c + (size_t)i * 0x28u;
         put32le(out, off, (uint32_t)g->attach_status);
         put32le(out, off + 4, g->tcr);
@@ -2071,12 +2071,12 @@ size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
     put32le(out, off + 0x0c, gate->sleep.after_mnits_reports);
     put32le(out, off + 0x10, gate->sleep.after_last_millinits);
     put32le(out, 0x3fc, gate->syslog_length);
-    memcpy(out + ASI_J813_GATE_FIXED_SIZE, gate->syslog, gate->syslog_length);
+    memcpy(out + ASI_DIRECT_GATE_FIXED_SIZE, gate->syslog, gate->syslog_length);
     if (session == NULL)
         return total;
 
     {
-        const struct asi_j813_session *s = session;
+        const struct asi_direct_session *s = session;
         const struct ntasi_rtkit_runtime *rt = &s->rtkit.rtkit;
         const struct asi_dcp_dcpep_runtime *d = &s->dcpep;
         const struct asi_dcp_h17g_client *c = &s->client;
@@ -2091,7 +2091,7 @@ size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
                                 (uint32_t)s->stopped_early << 3);
         put32le(out, 0x0dc, s->cpu_writes_refused);
         put32le(out, 0x0e0, s->cpu_write_last_offset);
-        for (unsigned i = 0; i <= ASI_J813_STEP_RUNNING; i++)
+        for (unsigned i = 0; i <= ASI_DIRECT_STEP_RUNNING; i++)
             put64le(out, 0x0e4 + (size_t)i * 8u, s->step_us[i]);
 
         off = 0x14c;
@@ -2196,9 +2196,9 @@ size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
     return total;
 }
 
-int asi_j813_gate_check_probe_ex(const struct asi_dcp_board_config *board,
-                                 const struct asi_j813_probe_result *probe,
-                                 uint64_t root_physical[ASI_J813_STREAM_COUNT])
+int asi_direct_gate_check_probe_ex(const struct asi_dcp_board_config *board,
+                                 const struct asi_direct_probe_result *probe,
+                                 uint64_t root_physical[ASI_DIRECT_STREAM_COUNT])
 {
     const uint32_t empty = NTASI_ASC_MBOX_CONTROL_EMPTY;
     const uint32_t full = NTASI_ASC_MBOX_CONTROL_FULL;
@@ -2207,65 +2207,65 @@ int asi_j813_gate_check_probe_ex(const struct asi_dcp_board_config *board,
     if (board == NULL)
         board = &asi_dcp_board_j813;
     if (probe == NULL || root_physical == NULL || !probe->armed ||
-        probe->status != ASI_J813_OK || !probe->registers_read ||
+        probe->status != ASI_DIRECT_OK || !probe->registers_read ||
         (probe->asc_cpu_control & ASI_J813_ASC_CPU_CONTROL_RUN) == 0 ||
         (probe->mbox_a2i_control & (empty | full)) != empty ||
         (probe->mbox_i2a_control & (empty | full)) != empty)
-        return ASI_J813_GATE_ERR_PROBE;
-    for (unsigned i = 0; i < ASI_J813_PROBE_STREAMS; i++) {
-        const struct asi_j813_probe_stream *ps = &probe->streams[i];
+        return ASI_DIRECT_GATE_ERR_PROBE;
+    for (unsigned i = 0; i < ASI_DIRECT_PROBE_STREAMS; i++) {
+        const struct asi_direct_probe_stream *ps = &probe->streams[i];
         unsigned stream;
 
         if (ps->sid == board->sid_dcp)
-            stream = ASI_J813_STREAM_DCP;
+            stream = ASI_DIRECT_STREAM_DCP;
         else if (ps->sid == board->sid_piodma)
-            stream = ASI_J813_STREAM_PIODMA;
+            stream = ASI_DIRECT_STREAM_PIODMA;
         else if (ps->sid == board->sid_scanout)
-            stream = ASI_J813_STREAM_SCANOUT;
+            stream = ASI_DIRECT_STREAM_SCANOUT;
         else
-            return ASI_J813_GATE_ERR_PROBE;
+            return ASI_DIRECT_GATE_ERR_PROBE;
         if ((seen >> stream) & 1u || ps->attach_status != 0 || !ps->walked ||
-            ps->walk_status != ASI_J813_OK || ps->os_ram_pages != 0 ||
+            ps->walk_status != ASI_DIRECT_OK || ps->os_ram_pages != 0 ||
             ps->root_physical == 0)
-            return ASI_J813_GATE_ERR_PROBE;
+            return ASI_DIRECT_GATE_ERR_PROBE;
         seen |= 1u << stream;
         root_physical[stream] = ps->root_physical;
     }
-    return seen == 7u ? ASI_J813_GATE_OK : ASI_J813_GATE_ERR_PROBE;
+    return seen == 7u ? ASI_DIRECT_GATE_OK : ASI_DIRECT_GATE_ERR_PROBE;
 }
 
-int asi_j813_gate_check_probe(const struct asi_j813_probe_result *probe,
-                              uint64_t root_physical[ASI_J813_STREAM_COUNT])
+int asi_direct_gate_check_probe(const struct asi_direct_probe_result *probe,
+                              uint64_t root_physical[ASI_DIRECT_STREAM_COUNT])
 {
-    return asi_j813_gate_check_probe_ex(&asi_dcp_board_j813, probe,
+    return asi_direct_gate_check_probe_ex(&asi_dcp_board_j813, probe,
                                         root_physical);
 }
 
-int asi_j813_gate_observe(struct asi_j813_session *session,
-                          struct asi_j813_gate *gate, uint64_t duration_us)
+int asi_direct_gate_observe(struct asi_direct_session *session,
+                          struct asi_direct_gate *gate, uint64_t duration_us)
 {
     uint64_t until;
 
     if (session == NULL || gate == NULL || !session->serviceable)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     until = now_us(session) + duration_us;
     while (now_us(session) < until) {
         uint32_t handled = 0;
 
         gate->service_status =
-            asi_j813_session_service(session, 64, &handled);
+            asi_direct_session_service(session, 64, &handled);
         gate->service_rounds++;
         gate->service_messages += handled;
-        if (gate->service_status != ASI_J813_SESSION_OK)
+        if (gate->service_status != ASI_DIRECT_SESSION_OK)
             return gate->service_status;
         if (handled == 0)
             (void)session->ops.pump(session->opaque);
     }
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
 /* Serve the mailbox for `duration_us`; reports land in session->window. */
-static int sleep_watch(struct asi_j813_session *s, struct asi_j813_gate *g,
+static int sleep_watch(struct asi_direct_session *s, struct asi_direct_gate *g,
                        uint64_t duration_us)
 {
     uint64_t until = now_us(s) + duration_us;
@@ -2273,18 +2273,18 @@ static int sleep_watch(struct asi_j813_session *s, struct asi_j813_gate *g,
     while (now_us(s) < until) {
         uint32_t handled = 0;
 
-        g->service_status = asi_j813_session_service(s, 64, &handled);
+        g->service_status = asi_direct_session_service(s, 64, &handled);
         g->service_rounds++;
         g->service_messages += handled;
-        if (g->service_status != ASI_J813_SESSION_OK)
+        if (g->service_status != ASI_DIRECT_SESSION_OK)
             return g->service_status;
         if (handled == 0)
             (void)s->ops.pump(s->opaque);
     }
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-static int sleep_end(struct asi_j813_session *s, struct asi_j813_gate *g,
+static int sleep_end(struct asi_direct_session *s, struct asi_direct_gate *g,
                      int status)
 {
     s->window = NULL;
@@ -2292,27 +2292,27 @@ static int sleep_end(struct asi_j813_session *s, struct asi_j813_gate *g,
     return status;
 }
 
-int asi_j813_gate_screen_sleep(struct asi_j813_session *session,
-                               struct asi_j813_gate *gate,
-                               const struct asi_j813_scanout *scanout)
+int asi_direct_gate_screen_sleep(struct asi_direct_session *session,
+                               struct asi_direct_gate *gate,
+                               const struct asi_direct_scanout *scanout)
 {
-    struct asi_j813_session *s = session;
-    struct asi_j813_report_window hold, after;
+    struct asi_direct_session *s = session;
+    struct asi_direct_report_window hold, after;
     uint32_t nits;
     int status;
 
     if (s == NULL || gate == NULL || scanout == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     memset(&gate->sleep, 0, sizeof(gate->sleep));
     gate->sleep.ran = 1;
     gate->sleep.scanout = *scanout;
     if (!s->started)
-        return sleep_end(s, gate, ASI_J813_SESSION_ERR_STATE);
+        return sleep_end(s, gate, ASI_DIRECT_SESSION_ERR_STATE);
 
     /* The level the firmware runs at now (item 21). */
     s->window = NULL;
-    status = sleep_watch(s, gate, ASI_J813_GATE_BEFORE_BLANK_US);
-    if (status != ASI_J813_SESSION_OK)
+    status = sleep_watch(s, gate, ASI_DIRECT_GATE_BEFORE_BLANK_US);
+    if (status != ASI_DIRECT_SESSION_OK)
         return sleep_end(s, gate, status);
     gate->sleep.nits_before = s->client.nits_valid ? s->client.reported_nits : 0;
     gate->sleep.millinits_before = s->mnits_reports ? s->last_millinits : 0;
@@ -2320,45 +2320,45 @@ int asi_j813_gate_screen_sleep(struct asi_j813_session *session,
     if (nits == 0 && gate->sleep.millinits_before != 0)
         nits = gate->sleep.millinits_before / 1000u;
     if (nits == 0)
-        nits = ASI_J813_RESTORE_DEFAULT_NITS;
+        nits = ASI_DIRECT_RESTORE_DEFAULT_NITS;
     if (nits > s->board->panel_max_nits)
         nits = s->board->panel_max_nits;
     gate->sleep.restore_nits = nits;
 
     /* Blank window: from the blank's A406 to the end of the hold. */
-    hold = (struct asi_j813_report_window){
+    hold = (struct asi_direct_report_window){
         &gate->sleep.hold_reports, &gate->sleep.hold_min_nits,
         &gate->sleep.hold_last_nits, &gate->sleep.hold_mnits_reports,
         &gate->sleep.hold_min_millinits, NULL};
     s->window = &hold;
-    status = asi_j813_session_blank(s, &gate->sleep.blank);
-    if (status != ASI_J813_SESSION_OK)
+    status = asi_direct_session_blank(s, &gate->sleep.blank);
+    if (status != ASI_DIRECT_SESSION_OK)
         return sleep_end(s, gate, status);
-    (void)asi_j813_session_wait_swap(s, &gate->sleep.blank,
-                                     ASI_J813_SWAP_COMPLETE_US);
-    status = sleep_watch(s, gate, ASI_J813_GATE_HOLD_US);
-    if (status != ASI_J813_SESSION_OK)
+    (void)asi_direct_session_wait_swap(s, &gate->sleep.blank,
+                                     ASI_DIRECT_SWAP_COMPLETE_US);
+    status = sleep_watch(s, gate, ASI_DIRECT_GATE_HOLD_US);
+    if (status != ASI_DIRECT_SESSION_OK)
         return sleep_end(s, gate, status);
 
     /* Restore window: from the restore's A406 to the end of the watch. */
-    after = (struct asi_j813_report_window){
+    after = (struct asi_direct_report_window){
         &gate->sleep.after_reports, NULL, &gate->sleep.nits_after,
         &gate->sleep.after_mnits_reports, NULL,
         &gate->sleep.after_last_millinits};
     s->window = &after;
-    status = asi_j813_session_present_scanout(s, scanout, nits,
+    status = asi_direct_session_present_scanout(s, scanout, nits,
                                               &gate->sleep.restore);
-    if (status != ASI_J813_SESSION_OK)
+    if (status != ASI_DIRECT_SESSION_OK)
         return sleep_end(s, gate, status);
-    (void)asi_j813_session_wait_swap(s, &gate->sleep.restore,
-                                     ASI_J813_SWAP_COMPLETE_US);
-    status = sleep_watch(s, gate, ASI_J813_GATE_WATCH_US);
+    (void)asi_direct_session_wait_swap(s, &gate->sleep.restore,
+                                     ASI_DIRECT_SWAP_COMPLETE_US);
+    status = sleep_watch(s, gate, ASI_DIRECT_GATE_WATCH_US);
     return sleep_end(s, gate, status);
 }
 
 /* ---- Gate 6 owner ---- */
 
-static uint32_t current_level(const struct asi_j813_session *s)
+static uint32_t current_level(const struct asi_direct_session *s)
 {
     uint32_t nits = 0;
 
@@ -2367,18 +2367,18 @@ static uint32_t current_level(const struct asi_j813_session *s)
     if (nits == 0 && s->mnits_reports != 0)
         nits = s->last_millinits / 1000u;
     if (nits == 0)
-        nits = ASI_J813_RESTORE_DEFAULT_NITS;
+        nits = ASI_DIRECT_RESTORE_DEFAULT_NITS;
     return nits > s->board->panel_max_nits ? s->board->panel_max_nits : nits;
 }
 
-int asi_j813_owner_init(struct asi_j813_owner *o, struct asi_j813_session *s,
-                        struct asi_j813_gate *g,
-                        const struct asi_j813_scanout *scanout)
+int asi_direct_owner_init(struct asi_direct_owner *o, struct asi_direct_session *s,
+                        struct asi_direct_gate *g,
+                        const struct asi_direct_scanout *scanout)
 {
     if (o == NULL || s == NULL || g == NULL || scanout == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!s->started)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     memset(o, 0, sizeof(*o));
     memset(&g->sleep, 0, sizeof(g->sleep));
     o->panel_on = 1;
@@ -2386,41 +2386,41 @@ int asi_j813_owner_init(struct asi_j813_owner *o, struct asi_j813_session *s,
     o->saved_nits = current_level(s);
     g->sleep.ran = 1;
     g->sleep.scanout = *scanout;
-    o->off_window = (struct asi_j813_report_window){
+    o->off_window = (struct asi_direct_report_window){
         &g->sleep.hold_reports, &g->sleep.hold_min_nits,
         &g->sleep.hold_last_nits, &g->sleep.hold_mnits_reports,
         &g->sleep.hold_min_millinits, NULL};
-    o->on_window = (struct asi_j813_report_window){
+    o->on_window = (struct asi_direct_report_window){
         &g->sleep.after_reports, NULL, &g->sleep.nits_after,
         &g->sleep.after_mnits_reports, NULL, &g->sleep.after_last_millinits};
     s->window = &o->on_window;
     o->late_seen = s->late_submits_accepted;
     /* D1: the baseline, before anything of the owner reaches a DART. */
-    asi_j813_session_dart_snapshot(s, &s->dart_baseline, 3u, 0);
-    return ASI_J813_SESSION_OK;
+    asi_direct_session_dart_snapshot(s, &s->dart_baseline, 3u, 0);
+    return ASI_DIRECT_SESSION_OK;
 }
 
-static int flip_wait(struct asi_j813_owner *o, struct asi_j813_session *s);
-static struct asi_j813_rect rect_full(const struct asi_j813_scanout *b);
-static void note_failure(struct asi_j813_owner *o, struct asi_j813_session *s,
-                         uint32_t kind, const struct asi_j813_swap_result *r);
+static int flip_wait(struct asi_direct_owner *o, struct asi_direct_session *s);
+static struct asi_direct_rect rect_full(const struct asi_direct_scanout *b);
+static void note_failure(struct asi_direct_owner *o, struct asi_direct_session *s,
+                         uint32_t kind, const struct asi_direct_swap_result *r);
 
-int asi_j813_owner_panel_power(struct asi_j813_owner *o,
-                               struct asi_j813_session *s,
-                               struct asi_j813_gate *g, int on)
+int asi_direct_owner_panel_power(struct asi_direct_owner *o,
+                               struct asi_direct_session *s,
+                               struct asi_direct_gate *g, int on)
 {
     int status;
 
     if (s != NULL && s->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY; /* exclusive external scanout */
+        return ASI_DIRECT_SESSION_ERR_BUSY; /* exclusive external scanout */
     if (o == NULL || s == NULL || g == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (on)
         o->d0_requests++;
     else
         o->d3_requests++;
     if (!s->started) {
-        o->last_status = ASI_J813_SESSION_ERR_STATE;
+        o->last_status = ASI_DIRECT_SESSION_ERR_STATE;
         return o->last_status;
     }
     /* Item 73: after a late-accepted A408 the panel may not be what the
@@ -2428,11 +2428,11 @@ int asi_j813_owner_panel_power(struct asi_j813_owner *o,
     if ((on != 0) == (o->panel_on != 0) &&
         o->late_seen == s->late_submits_accepted) {
         o->redundant_requests++;
-        return ASI_J813_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     }
     if (o->flip.enabled) {
         status = flip_wait(o, s);
-        if (status != ASI_J813_SESSION_OK) {
+        if (status != ASI_DIRECT_SESSION_OK) {
             o->last_status = status;
             return status;
         }
@@ -2449,16 +2449,16 @@ int asi_j813_owner_panel_power(struct asi_j813_owner *o,
         g->sleep.hold_last_nits = 0;
         g->sleep.hold_mnits_reports = g->sleep.hold_min_millinits = 0;
         s->window = &o->off_window;
-        status = asi_j813_session_blank(s, &g->sleep.blank);
-        if (status != ASI_J813_SESSION_OK) {
-            note_failure(o, s, ASI_J813_FAILURE_POWER, &g->sleep.blank);
+        status = asi_direct_session_blank(s, &g->sleep.blank);
+        if (status != ASI_DIRECT_SESSION_OK) {
+            note_failure(o, s, ASI_DIRECT_FAILURE_POWER, &g->sleep.blank);
             s->window = &o->on_window;
             o->blank_failures++;
             o->last_status = status;
             return status;
         }
-        (void)asi_j813_session_wait_swap(s, &g->sleep.blank,
-                                         ASI_J813_SWAP_COMPLETE_US);
+        (void)asi_direct_session_wait_swap(s, &g->sleep.blank,
+                                         ASI_DIRECT_SWAP_COMPLETE_US);
         o->saved_nits = level;
         o->panel_on = 0;
         o->blanks++;
@@ -2466,73 +2466,73 @@ int asi_j813_owner_panel_power(struct asi_j813_owner *o,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
-        status = asi_j813_session_present_scanout(
+        status = asi_direct_session_present_scanout(
             s, o->surface_attached ? &o->surface : &o->scanout, o->saved_nits,
             &g->sleep.restore);
-        if (status != ASI_J813_SESSION_OK) {
-            note_failure(o, s, ASI_J813_FAILURE_POWER, &g->sleep.restore);
+        if (status != ASI_DIRECT_SESSION_OK) {
+            note_failure(o, s, ASI_DIRECT_FAILURE_POWER, &g->sleep.restore);
             s->window = &o->off_window;
             o->restore_failures++;
             o->last_status = status;
             return status;
         }
-        (void)asi_j813_session_wait_swap(s, &g->sleep.restore,
-                                         ASI_J813_SWAP_COMPLETE_US);
+        (void)asi_direct_session_wait_swap(s, &g->sleep.restore,
+                                         ASI_DIRECT_SWAP_COMPLETE_US);
         o->panel_on = 1;
         o->restores++;
     }
     o->last_change_us = since_start(s);
-    o->last_status = ASI_J813_SESSION_OK;
+    o->last_status = ASI_DIRECT_SESSION_OK;
     o->late_seen = s->late_submits_accepted;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_owner_attach_surface(struct asi_j813_owner *o,
-                                  struct asi_j813_session *s,
-                                  struct asi_j813_gate *g, uint64_t physical,
+int asi_direct_owner_attach_surface(struct asi_direct_owner *o,
+                                  struct asi_direct_session *s,
+                                  struct asi_direct_gate *g, uint64_t physical,
                                   uint32_t width, uint32_t height,
                                   uint32_t stride)
 {
-    return asi_j813_owner_attach_surfaces(o, s, g, physical, 0, 0, width,
+    return asi_direct_owner_attach_surfaces(o, s, g, physical, 0, 0, width,
                                           height, stride);
 }
 
-int asi_j813_owner_attach_surfaces(struct asi_j813_owner *o,
-                                   struct asi_j813_session *s,
-                                   struct asi_j813_gate *g, uint64_t physical,
+int asi_direct_owner_attach_surfaces(struct asi_direct_owner *o,
+                                   struct asi_direct_session *s,
+                                   struct asi_direct_gate *g, uint64_t physical,
                                    uint64_t back_physical,
                                    uint64_t back_length, uint32_t width,
                                    uint32_t height, uint32_t stride)
 {
-    struct asi_j813_scanout surface;
+    struct asi_direct_scanout surface;
     uint64_t length;
     int status;
 
     (void)g;
     if (s != NULL && s->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY; /* exclusive external scanout */
+        return ASI_DIRECT_SESSION_ERR_BUSY; /* exclusive external scanout */
     if (o == NULL || s == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     /* Item 77: after a crash, no DART write and no swap. */
     if (crash_seen(s)) {
-        o->attach_status = ASI_J813_SESSION_ERR_CRASHED;
+        o->attach_status = ASI_DIRECT_SESSION_ERR_CRASHED;
         return o->attach_status;
     }
     memset(&surface, 0, sizeof(surface));
     {
         uint64_t bytes = (uint64_t)stride * height;
-        length = (bytes + ASI_J813_SESSION_PAGE_SIZE - 1u) &
-                 ~(uint64_t)(ASI_J813_SESSION_PAGE_SIZE - 1u);
+        length = (bytes + ASI_DIRECT_SESSION_PAGE_SIZE - 1u) &
+                 ~(uint64_t)(ASI_DIRECT_SESSION_PAGE_SIZE - 1u);
     }
     /* Item 37: the DCP's own DFB size, 4-byte pixels, 64-byte stride. */
     if (width == 0 || height == 0 || width != s->client.dfb_width ||
         height != s->client.dfb_height || stride < width * 4u ||
         (stride & 63u) != 0) {
-        o->attach_status = ASI_J813_SESSION_ERR_SCANOUT;
+        o->attach_status = ASI_DIRECT_SESSION_ERR_SCANOUT;
         return o->attach_status;
     }
-    status = asi_j813_session_map_scanout(s, physical, length, &surface.iova);
-    if (status != ASI_J813_SESSION_OK) {
+    status = asi_direct_session_map_scanout(s, physical, length, &surface.iova);
+    if (status != ASI_DIRECT_SESSION_OK) {
         o->attach_status = status;
         return status;
     }
@@ -2540,45 +2540,45 @@ int asi_j813_owner_attach_surfaces(struct asi_j813_owner *o,
     surface.width = width;
     surface.height = height;
     surface.stride = stride;
-    surface.format = ASI_J813_SCANOUT_BGRA8;
+    surface.format = ASI_DIRECT_SCANOUT_BGRA8;
     o->surface_physical = physical;
     /* Items 69, 70: the back buffer is mapped now, before the DCP scans
      * anything we mapped; it becomes buffer 1 once the attach is accepted. */
     if (back_physical != 0) {
-        struct asi_j813_flip *f = &o->flip;
+        struct asi_direct_flip *f = &o->flip;
 
         f->buffer[1] = surface;
         if (back_length != length && back_length != (uint64_t)stride * height) {
-            f->enable_status = ASI_J813_SESSION_ERR_SCANOUT;
+            f->enable_status = ASI_DIRECT_SESSION_ERR_SCANOUT;
         } else {
-            f->enable_status = asi_j813_session_map_scanout(
+            f->enable_status = asi_direct_session_map_scanout(
                 s, back_physical, length, &f->buffer[1].iova);
         }
-        if (f->enable_status == ASI_J813_SESSION_OK)
+        if (f->enable_status == ASI_DIRECT_SESSION_OK)
             f->physical[1] = back_physical;
     }
     if (!o->panel_on) {
         /* Item 38: shown by the next restore. */
         o->surface = surface;
         o->surface_attached = 1;
-        o->attach_status = ASI_J813_SESSION_OK;
+        o->attach_status = ASI_DIRECT_SESSION_OK;
     } else {
-        status = asi_j813_session_present_scanout(s, &surface, o->saved_nits,
+        status = asi_direct_session_present_scanout(s, &surface, o->saved_nits,
                                                   &o->attach);
-        if (status == ASI_J813_SESSION_OK) {
-            (void)asi_j813_session_wait_swap(s, &o->attach,
-                                             ASI_J813_SWAP_COMPLETE_US);
+        if (status == ASI_DIRECT_SESSION_OK) {
+            (void)asi_direct_session_wait_swap(s, &o->attach,
+                                             ASI_DIRECT_SWAP_COMPLETE_US);
             o->surface = surface;
             o->surface_attached = 1;
         } else {
-            note_failure(o, s, ASI_J813_FAILURE_ATTACH, &o->attach);
+            note_failure(o, s, ASI_DIRECT_FAILURE_ATTACH, &o->attach);
         }
         o->attach_status = status;
-        if (status != ASI_J813_SESSION_OK)
+        if (status != ASI_DIRECT_SESSION_OK)
             return status;
     }
-    if (back_physical != 0 && o->flip.enable_status == ASI_J813_SESSION_OK) {
-        struct asi_j813_flip *f = &o->flip;
+    if (back_physical != 0 && o->flip.enable_status == ASI_DIRECT_SESSION_OK) {
+        struct asi_direct_flip *f = &o->flip;
 
         f->buffer[0] = o->surface;
         f->physical[0] = o->surface_physical;
@@ -2587,21 +2587,21 @@ int asi_j813_owner_attach_surfaces(struct asi_j813_owner *o,
         f->lacks[1] = rect_full(&f->buffer[1]);
         f->enabled = 1;
     }
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_owner_set_brightness(struct asi_j813_owner *o,
-                                  struct asi_j813_session *s,
-                                  struct asi_j813_gate *g, uint32_t nits)
+int asi_direct_owner_set_brightness(struct asi_direct_owner *o,
+                                  struct asi_direct_session *s,
+                                  struct asi_direct_gate *g, uint32_t nits)
 {
-    struct asi_j813_swap_result result;
+    struct asi_direct_swap_result result;
     int status;
 
     (void)g;
     if (s != NULL && s->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY; /* exclusive external scanout */
+        return ASI_DIRECT_SESSION_ERR_BUSY; /* exclusive external scanout */
     if (o == NULL || s == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     /* Item 39: never 0 on a present, never past the panel. */
     if (nits == 0)
         nits = 1;
@@ -2611,28 +2611,28 @@ int asi_j813_owner_set_brightness(struct asi_j813_owner *o,
     if (!o->panel_on) {
         o->saved_nits = nits;
         o->brightness_deferred++;
-        o->last_brightness_status = ASI_J813_SESSION_OK;
-        return ASI_J813_SESSION_OK;
+        o->last_brightness_status = ASI_DIRECT_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     }
     if (o->flip.enabled) {
         status = flip_wait(o, s);
-        if (status != ASI_J813_SESSION_OK) {
+        if (status != ASI_DIRECT_SESSION_OK) {
             o->brightness_failures++;
             o->last_brightness_status = status;
             return status;
         }
     }
-    status = asi_j813_session_present_scanout(
+    status = asi_direct_session_present_scanout(
         s, o->surface_attached ? &o->surface : &o->scanout, nits, &result);
-    if (status == ASI_J813_SESSION_OK) {
-        (void)asi_j813_session_wait_swap(s, &result,
-                                         ASI_J813_SWAP_COMPLETE_US);
+    if (status == ASI_DIRECT_SESSION_OK) {
+        (void)asi_direct_session_wait_swap(s, &result,
+                                         ASI_DIRECT_SWAP_COMPLETE_US);
         o->saved_nits = nits; /* item 40: the last accepted level */
         o->brightness_sets++;
         o->late_seen = s->late_submits_accepted;
     } else {
         o->brightness_failures++;
-        note_failure(o, s, ASI_J813_FAILURE_BRIGHTNESS, &result);
+        note_failure(o, s, ASI_DIRECT_FAILURE_BRIGHTNESS, &result);
     }
     o->last_brightness_status = status;
     return status;
@@ -2640,19 +2640,19 @@ int asi_j813_owner_set_brightness(struct asi_j813_owner *o,
 
 /* ---- Gate 8: flips (failure model items 55-67) ---- */
 
-static int rect_empty(const struct asi_j813_rect *r)
+static int rect_empty(const struct asi_direct_rect *r)
 {
     return r->right <= r->left || r->bottom <= r->top;
 }
 
-static struct asi_j813_rect rect_full(const struct asi_j813_scanout *b)
+static struct asi_direct_rect rect_full(const struct asi_direct_scanout *b)
 {
-    struct asi_j813_rect r = {0, 0, (int32_t)b->width, (int32_t)b->height};
+    struct asi_direct_rect r = {0, 0, (int32_t)b->width, (int32_t)b->height};
     return r;
 }
 
-static struct asi_j813_rect rect_clip(struct asi_j813_rect r,
-                                      const struct asi_j813_scanout *b)
+static struct asi_direct_rect rect_clip(struct asi_direct_rect r,
+                                      const struct asi_direct_scanout *b)
 {
     if (r.left < 0)
         r.left = 0;
@@ -2667,7 +2667,7 @@ static struct asi_j813_rect rect_clip(struct asi_j813_rect r,
     return r;
 }
 
-static void rect_add(struct asi_j813_rect *a, const struct asi_j813_rect *b)
+static void rect_add(struct asi_direct_rect *a, const struct asi_direct_rect *b)
 {
     if (rect_empty(b))
         return;
@@ -2686,10 +2686,10 @@ static void rect_add(struct asi_j813_rect *a, const struct asi_j813_rect *b)
 }
 
 /* Item 71: keep the first failed swap, whatever asked for it. */
-static void note_failure(struct asi_j813_owner *o, struct asi_j813_session *s,
-                         uint32_t kind, const struct asi_j813_swap_result *r)
+static void note_failure(struct asi_direct_owner *o, struct asi_direct_session *s,
+                         uint32_t kind, const struct asi_direct_swap_result *r)
 {
-    if (o->first_failure_kind != ASI_J813_FAILURE_NONE)
+    if (o->first_failure_kind != ASI_DIRECT_FAILURE_NONE)
         return;
     o->first_failure_kind = kind;
     o->first_failure_us = since_start(s);
@@ -2698,7 +2698,7 @@ static void note_failure(struct asi_j813_owner *o, struct asi_j813_session *s,
 }
 
 /* Item 71: no more swaps from the flip path; presents go to the front. */
-static void flip_degrade(struct asi_j813_owner *o)
+static void flip_degrade(struct asi_direct_owner *o)
 {
     o->flip.degraded = 1;
 }
@@ -2706,32 +2706,32 @@ static void flip_degrade(struct asi_j813_owner *o)
 /* Item 56: the in-flight flip's D590, servicing the mailbox ourselves
  * (item 62). On completion the target is the front and the surface every
  * later restore or brightness swap presents (item 60). */
-static int flip_wait(struct asi_j813_owner *o, struct asi_j813_session *s)
+static int flip_wait(struct asi_direct_owner *o, struct asi_direct_session *s)
 {
-    struct asi_j813_flip *f = &o->flip;
+    struct asi_direct_flip *f = &o->flip;
     uint64_t t0, waited;
     uint32_t previous_source, bucket;
     int status;
 
     if (!f->in_flight)
-        return ASI_J813_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     f->waits++;
     t0 = now_us(s);
-    note_event(s, ASI_J813_EV_WAIT, session_done_tag(s), f->pending.swap_id);
+    note_event(s, ASI_DIRECT_EV_WAIT, session_done_tag(s), f->pending.swap_id);
     previous_source = s->dispatch_source;
-    s->dispatch_source = ASI_J813_DISPATCH_FLIP_WAIT;
-    status = asi_j813_session_wait_swap(s, &f->pending, ASI_J813_FLIP_WAIT_US);
+    s->dispatch_source = ASI_DIRECT_DISPATCH_FLIP_WAIT;
+    status = asi_direct_session_wait_swap(s, &f->pending, ASI_DIRECT_FLIP_WAIT_US);
     s->dispatch_source = previous_source;
     waited = now_us(s) - t0;
     bucket = waited >= 40000u ? 40u : (uint32_t)(waited / 1000u);
     f->wait_histogram[bucket]++;
-    if (waited > ASI_J813_NOMINAL_FRAME_US)
+    if (waited > ASI_DIRECT_NOMINAL_FRAME_US)
         f->waits_over_nominal_frame++;
     if (waited > f->max_wait_us)
         f->max_wait_us = waited;
-    if (status == ASI_J813_SESSION_ERR_CRASHED ||
-        status == ASI_J813_SESSION_ERR_RTKIT) {
-        note_failure(o, s, ASI_J813_FAILURE_WAIT, &f->pending);
+    if (status == ASI_DIRECT_SESSION_ERR_CRASHED ||
+        status == ASI_DIRECT_SESSION_ERR_RTKIT) {
+        note_failure(o, s, ASI_DIRECT_FAILURE_WAIT, &f->pending);
         f->in_flight = 0;
         flip_degrade(o);
         return status;
@@ -2739,11 +2739,11 @@ static int flip_wait(struct asi_j813_owner *o, struct asi_j813_session *s)
     if (!f->pending.completed) {
         f->wait_timeouts++;
         if (s->dcpep.channel_dirty || crash_seen(s)) { /* items 71, 72 */
-            note_failure(o, s, ASI_J813_FAILURE_WAIT, &f->pending);
+            note_failure(o, s, ASI_DIRECT_FAILURE_WAIT, &f->pending);
             f->in_flight = 0;
             flip_degrade(o);
         }
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     }
     f->in_flight = 0;
     f->front = f->target;
@@ -2751,38 +2751,38 @@ static int flip_wait(struct asi_j813_owner *o, struct asi_j813_session *s)
     f->last_complete_us = f->pending.complete_us;
     o->surface = f->buffer[f->front];
     o->surface_physical = f->physical[f->front];
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_owner_flip_enable(struct asi_j813_owner *o,
-                               struct asi_j813_session *s,
+int asi_direct_owner_flip_enable(struct asi_direct_owner *o,
+                               struct asi_direct_session *s,
                                uint64_t back_physical, uint64_t length)
 {
-    struct asi_j813_flip *f;
-    struct asi_j813_scanout back;
+    struct asi_direct_flip *f;
+    struct asi_direct_scanout back;
     int status;
 
     if (s != NULL && s->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY; /* exclusive external scanout */
+        return ASI_DIRECT_SESSION_ERR_BUSY; /* exclusive external scanout */
     if (o == NULL || s == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     f = &o->flip;
     if (f->enabled)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (crash_seen(s)) { /* item 77 */
-        f->enable_status = ASI_J813_SESSION_ERR_CRASHED;
+        f->enable_status = ASI_DIRECT_SESSION_ERR_CRASHED;
         return f->enable_status;
     }
     /* Item 61: only on top of an attached Windows framebuffer, with a back
      * buffer of the same size. */
     if (!o->surface_attached ||
         length != (uint64_t)o->surface.stride * o->surface.height) {
-        f->enable_status = ASI_J813_SESSION_ERR_SCANOUT;
+        f->enable_status = ASI_DIRECT_SESSION_ERR_SCANOUT;
         return f->enable_status;
     }
     back = o->surface;
-    status = asi_j813_session_map_scanout(s, back_physical, length, &back.iova);
-    if (status != ASI_J813_SESSION_OK) {
+    status = asi_direct_session_map_scanout(s, back_physical, length, &back.iova);
+    if (status != ASI_DIRECT_SESSION_OK) {
         f->enable_status = status;
         return status;
     }
@@ -2796,53 +2796,53 @@ int asi_j813_owner_flip_enable(struct asi_j813_owner *o,
     f->lacks[0] = rect_full(&f->buffer[0]);
     f->lacks[1] = rect_full(&f->buffer[1]);
     f->enabled = 1;
-    f->enable_status = ASI_J813_SESSION_OK;
-    return ASI_J813_SESSION_OK;
+    f->enable_status = ASI_DIRECT_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_owner_flip_settle(struct asi_j813_owner *o,
-                               struct asi_j813_session *s)
+int asi_direct_owner_flip_settle(struct asi_direct_owner *o,
+                               struct asi_direct_session *s)
 {
     if (o == NULL || s == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!o->flip.enabled)
-        return ASI_J813_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     return flip_wait(o, s);
 }
 
-int asi_j813_owner_flip_begin(struct asi_j813_owner *o,
-                              struct asi_j813_session *s,
-                              const struct asi_j813_rect *damage,
-                              uint32_t *index, struct asi_j813_rect *copy,
+int asi_direct_owner_flip_begin(struct asi_direct_owner *o,
+                              struct asi_direct_session *s,
+                              const struct asi_direct_rect *damage,
+                              uint32_t *index, struct asi_direct_rect *copy,
                               int *copy_valid)
 {
-    struct asi_j813_flip *f;
-    struct asi_j813_rect d;
+    struct asi_direct_flip *f;
+    struct asi_direct_rect d;
     uint32_t b;
     int status;
 
     if (s != NULL && s->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY; /* exclusive external scanout */
+        return ASI_DIRECT_SESSION_ERR_BUSY; /* exclusive external scanout */
     if (o == NULL || s == NULL || index == NULL || copy == NULL ||
         copy_valid == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     f = &o->flip;
     if (!f->enabled || f->drawing)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     d = damage != NULL ? rect_clip(*damage, &f->buffer[0])
                        : rect_full(&f->buffer[0]);
-    for (b = 0; b < ASI_J813_FLIP_BUFFERS; ++b)
+    for (b = 0; b < ASI_DIRECT_FLIP_BUFFERS; ++b)
         rect_add(&f->lacks[b], &d);
     if ((s->dcpep.channel_dirty || crash_seen(s)) && !f->degraded) {
-        note_failure(o, s, ASI_J813_FAILURE_WAIT, NULL);
+        note_failure(o, s, ASI_DIRECT_FAILURE_WAIT, NULL);
         f->in_flight = 0;
         flip_degrade(o);
     }
     if (!f->degraded) {
         status = flip_wait(o, s);
-        if (status == ASI_J813_SESSION_ERR_BUSY && f->degraded)
-            status = ASI_J813_SESSION_OK; /* item 71: draw the front now */
-        if (status != ASI_J813_SESSION_OK && !f->degraded)
+        if (status == ASI_DIRECT_SESSION_ERR_BUSY && f->degraded)
+            status = ASI_DIRECT_SESSION_OK; /* item 71: draw the front now */
+        if (status != ASI_DIRECT_SESSION_OK && !f->degraded)
             return status; /* item 56: skipped, the damage stays owed */
     }
     /* Item 73: degraded, and a late-accepted A408 (possibly a flip) since
@@ -2851,12 +2851,12 @@ int asi_j813_owner_flip_begin(struct asi_j813_owner *o,
      * shows. */
     if (f->degraded && o->panel_on && !s->dcpep.channel_dirty &&
         !crash_seen(s) && o->late_seen != s->late_submits_accepted) {
-        struct asi_j813_swap_result r;
+        struct asi_direct_swap_result r;
 
-        if (asi_j813_session_present_scanout(s, &f->buffer[f->front],
+        if (asi_direct_session_present_scanout(s, &f->buffer[f->front],
                                              o->saved_nits, &r) ==
-            ASI_J813_SESSION_OK) {
-            (void)asi_j813_session_wait_swap(s, &r, ASI_J813_SWAP_COMPLETE_US);
+            ASI_DIRECT_SESSION_OK) {
+            (void)asi_direct_session_wait_swap(s, &r, ASI_DIRECT_SWAP_COMPLETE_US);
             o->late_seen = s->late_submits_accepted;
             f->resyncs++;
         }
@@ -2870,26 +2870,26 @@ int asi_j813_owner_flip_begin(struct asi_j813_owner *o,
     *index = b;
     *copy = f->lacks[b];
     *copy_valid = !rect_empty(&f->lacks[b]);
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_owner_flip_commit(struct asi_j813_owner *o,
-                               struct asi_j813_session *s, int drawn)
+int asi_direct_owner_flip_commit(struct asi_direct_owner *o,
+                               struct asi_direct_session *s, int drawn)
 {
-    struct asi_j813_flip *f;
-    struct asi_j813_rect *owed;
+    struct asi_direct_flip *f;
+    struct asi_direct_rect *owed;
     int status;
 
     if (o == NULL || s == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     f = &o->flip;
     if (!f->enabled || !f->drawing)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     f->drawing = 0;
     owed = &f->lacks[f->back];
     if (!drawn) {
         f->copy_failures++;
-        return ASI_J813_SESSION_OK; /* the region stays owed */
+        return ASI_DIRECT_SESSION_OK; /* the region stays owed */
     }
     f->draws++;
     if (!rect_empty(owed))
@@ -2898,83 +2898,83 @@ int asi_j813_owner_flip_commit(struct asi_j813_owner *o,
     owed->left = owed->top = owed->right = owed->bottom = 0;
     if (f->draw_front) {
         f->front_draws++;
-        return ASI_J813_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     }
     /* Item 55: the drawn buffer goes in with the current level (item 40). */
-    status = asi_j813_session_present_scanout(s, &f->buffer[f->back],
+    status = asi_direct_session_present_scanout(s, &f->buffer[f->back],
                                               o->saved_nits, &f->pending);
-    if (status != ASI_J813_SESSION_OK) {
+    if (status != ASI_DIRECT_SESSION_OK) {
         f->failures++;
-        note_failure(o, s, ASI_J813_FAILURE_FLIP, &f->pending);
+        note_failure(o, s, ASI_DIRECT_FAILURE_FLIP, &f->pending);
         flip_degrade(o); /* item 71: from now on, draw the front */
         return status;
     }
     f->in_flight = 1;
     f->target = f->back;
     f->flips++;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_owner_flip_disable(struct asi_j813_owner *o,
-                                struct asi_j813_session *s)
+int asi_direct_owner_flip_disable(struct asi_direct_owner *o,
+                                struct asi_direct_session *s)
 {
-    struct asi_j813_flip *f;
-    struct asi_j813_swap_result result;
+    struct asi_direct_flip *f;
+    struct asi_direct_swap_result result;
     int status;
 
     if (s != NULL && s->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY; /* exclusive external scanout */
+        return ASI_DIRECT_SESSION_ERR_BUSY; /* exclusive external scanout */
     if (o == NULL || s == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     f = &o->flip;
     if (!f->enabled)
-        return ASI_J813_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     status = flip_wait(o, s);
-    if (status != ASI_J813_SESSION_OK)
+    if (status != ASI_DIRECT_SESSION_OK)
         return status;
     /* Item 66: the POST buffer back on the panel before AppleDisplay goes. */
     if (f->front != 0 && o->panel_on) {
-        status = asi_j813_session_present_scanout(s, &f->buffer[0],
+        status = asi_direct_session_present_scanout(s, &f->buffer[0],
                                                   o->saved_nits, &result);
-        if (status != ASI_J813_SESSION_OK)
+        if (status != ASI_DIRECT_SESSION_OK)
             return status;
-        (void)asi_j813_session_wait_swap(s, &result, ASI_J813_SWAP_COMPLETE_US);
+        (void)asi_direct_session_wait_swap(s, &result, ASI_DIRECT_SWAP_COMPLETE_US);
     }
     f->front = 0;
     o->surface = f->buffer[0];
     o->surface_physical = f->physical[0];
     f->enabled = 0;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
 /* 20 words: the v6 prefix (17 words) followed by display PIODMA sid16
  * status/address. The three appended words occupied reserved v6 space. */
 static void put_snapshot(uint8_t *out, size_t at,
-                         const struct asi_j813_dart_snapshot *d)
+                         const struct asi_direct_dart_snapshot *d)
 {
-    const uint32_t v[ASI_J813_DART_SNAPSHOT_WORDS] = {
+    const uint32_t v[ASI_DIRECT_DART_SNAPSHOT_WORDS] = {
         d->taken, (uint32_t)d->status, d->t10us, d->batch, d->kind,
         d->disp0_bitmap, d->disp0_block, d->disp0_diag, d->sid0_status,
         d->sid0_lo, d->sid0_hi, d->dcp_bitmap, d->dcp_block, d->dcp_diag,
         d->sid23_status, d->sid23_lo, d->sid23_hi,
         d->sid16_status, d->sid16_lo, d->sid16_hi};
 
-    for (uint32_t w = 0; w < ASI_J813_DART_SNAPSHOT_WORDS; w++)
+    for (uint32_t w = 0; w < ASI_DIRECT_DART_SNAPSHOT_WORDS; w++)
         put32le(out, at + 4u * w, v[w]);
 }
 
-size_t asi_j813_owner_record(const struct asi_j813_owner *o,
-                             const struct asi_j813_gate *g,
-                             const struct asi_j813_session *s, uint8_t *out,
+size_t asi_direct_owner_record(const struct asi_direct_owner *o,
+                             const struct asi_direct_gate *g,
+                             const struct asi_direct_session *s, uint8_t *out,
                              size_t capacity)
 {
     if (o == NULL || g == NULL || out == NULL ||
-        capacity < ASI_J813_OWNER_RECORD_SIZE)
+        capacity < ASI_DIRECT_OWNER_RECORD_SIZE)
         return 0;
-    memset(out, 0, ASI_J813_OWNER_RECORD_SIZE);
-    put32le(out, 0x00, ASI_J813_OWNER_MAGIC);
-    put32le(out, 0x04, ASI_J813_OWNER_VERSION);
-    put32le(out, 0x08, ASI_J813_OWNER_RECORD_SIZE);
+    memset(out, 0, ASI_DIRECT_OWNER_RECORD_SIZE);
+    put32le(out, 0x00, ASI_DIRECT_OWNER_MAGIC);
+    put32le(out, 0x04, ASI_DIRECT_OWNER_VERSION);
+    put32le(out, 0x08, ASI_DIRECT_OWNER_RECORD_SIZE);
     put32le(out, 0x0c, o->panel_on);
     put32le(out, 0x10, o->d3_requests);
     put32le(out, 0x14, o->d0_requests);
@@ -3032,8 +3032,8 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
     put32le(out, 0xf4, o->max_sched_late_us);
     put32le(out, 0xf8, o->max_record_write_us);
     if (s != NULL) {
-        uint32_t n = s->events < ASI_J813_TIMELINE ? s->events
-                                                   : ASI_J813_TIMELINE;
+        uint32_t n = s->events < ASI_DIRECT_TIMELINE ? s->events
+                                                   : ASI_DIRECT_TIMELINE;
 
         put32le(out, 0xe0, s->events);
         put32le(out, 0xe4, (s->late_replies & 0xffffu) |
@@ -3045,8 +3045,8 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
                                : (uint32_t)((s->crash_us + 999u) / 1000u));
         /* Oldest first. */
         for (uint32_t i = 0; i < n; i++) {
-            const struct asi_j813_event *e =
-                &s->timeline[(s->events - n + i) % ASI_J813_TIMELINE];
+            const struct asi_direct_event *e =
+                &s->timeline[(s->events - n + i) % ASI_DIRECT_TIMELINE];
             size_t off = 0x100u + (size_t)i * 16u;
 
             put32le(out, off, e->t10us);
@@ -3071,7 +3071,7 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
     put32le(out, 0x7b0, (uint32_t)o->burst_latched);
     put32le(out, 0x7b4, (uint32_t)o->burst_last);
     if (s != NULL) {
-        const struct asi_j813_dart_snapshot *snap[8] = {
+        const struct asi_direct_dart_snapshot *snap[8] = {
             &s->dart_baseline, &s->dart_batch[0], &s->dart_batch[1],
             &s->dart_d590,     &s->dart_crash,    &s->dart_collect,
             &s->dart_burst,    &s->dart_stop};
@@ -3085,8 +3085,8 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
         put32le(out, 0x790, s->live_slots);
         put32le(out, 0x794, s->whole_sid0);
         put32le(out, 0x798, s->map_batches);
-        put32le(out, 0x79c, s->runtime_unmaps[ASI_J813_STREAM_DCP] |
-                                s->runtime_unmaps[ASI_J813_STREAM_PIODMA]
+        put32le(out, 0x79c, s->runtime_unmaps[ASI_DIRECT_STREAM_DCP] |
+                                s->runtime_unmaps[ASI_DIRECT_STREAM_PIODMA]
                                     << 16);
         put32le(out, 0x7c0, s->dart_stopped);
         put32le(out, 0x7c4, s->stop_chunk);
@@ -3097,9 +3097,9 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
         /* 880: escape refusals, then by caller check: not admin, no token,
          * low impersonation level, query error. */
         put32le(out, 0x880, o->burst_refusals);
-        for (uint32_t k = 1; k < ASI_J813_CALLERS; k++)
+        for (uint32_t k = 1; k < ASI_DIRECT_CALLERS; k++)
             put32le(out, 0x880u + 4u * k, o->burst_caller_refusals[k]);
-        for (uint32_t k = 0; k < ASI_J813_UNMAP_LOG; k++) {
+        for (uint32_t k = 0; k < ASI_DIRECT_UNMAP_LOG; k++) {
             put32le(out, 0x800u + 8u * k,
                     s->unmap_log[k].stream |
                         (uint32_t)s->unmap_log[k].phase << 16);
@@ -3108,18 +3108,18 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
     }
     /* v7: keep v6 offsets stable; 0x900 wait histogram, 0xa00 a dedicated
      * oldest-first D590 dispatch ring, 0x1600 correlated service gap. */
-    put32le(out, 0x900, ASI_J813_NOMINAL_FRAME_US);
+    put32le(out, 0x900, ASI_DIRECT_NOMINAL_FRAME_US);
     put32le(out, 0x904, o->flip.waits_over_nominal_frame);
-    for (uint32_t i = 0; i < ASI_J813_FLIP_WAIT_BUCKETS; i++)
+    for (uint32_t i = 0; i < ASI_DIRECT_FLIP_WAIT_BUCKETS; i++)
         put32le(out, 0x910u + 4u * i, o->flip.wait_histogram[i]);
     if (s != NULL) {
-        uint32_t n = s->frame_done_count < ASI_J813_FRAME_DONE_RING
-                         ? s->frame_done_count : ASI_J813_FRAME_DONE_RING;
+        uint32_t n = s->frame_done_count < ASI_DIRECT_FRAME_DONE_RING
+                         ? s->frame_done_count : ASI_DIRECT_FRAME_DONE_RING;
 
         put32le(out, 0x908, s->frame_done_count);
         for (uint32_t i = 0; i < n; i++) {
-            const struct asi_j813_frame_done *d = &s->frame_done[
-                (s->frame_done_count - n + i) % ASI_J813_FRAME_DONE_RING];
+            const struct asi_direct_frame_done *d = &s->frame_done[
+                (s->frame_done_count - n + i) % ASI_DIRECT_FRAME_DONE_RING];
             size_t off = 0xa00u + 12u * i;
 
             put32le(out, off, d->t10us);
@@ -3135,7 +3135,7 @@ size_t asi_j813_owner_record(const struct asi_j813_owner *o,
     put32le(out, 0x1620, o->gap_sched_late_us);
     put32le(out, 0x1624, o->gap_lock_wait_us);
     put32le(out, 0x1628, o->collect_sequence);
-    return ASI_J813_OWNER_RECORD_SIZE;
+    return ASI_DIRECT_OWNER_RECORD_SIZE;
 }
 
 /* ---- Range build, item 6: the burst ---- */
@@ -3146,161 +3146,161 @@ static uint32_t burst_get32(const uint8_t *p)
            (uint32_t)p[3] << 24;
 }
 
-static uint32_t burst_pending(const struct asi_j813_session *s)
+static uint32_t burst_pending(const struct asi_direct_session *s)
 {
     return (s->owed.active ? 1u : 0u) | (s->open_swap_id != 0 ? 2u : 0u) |
            (s->dcpep.channel_dirty ? 4u : 0u);
 }
 
 /* The exchange: re-present the buffer on screen (A406, A408, D590). */
-static int burst_exchange(struct asi_j813_owner *o, struct asi_j813_session *s,
-                          struct asi_j813_swap_result *r)
+static int burst_exchange(struct asi_direct_owner *o, struct asi_direct_session *s,
+                          struct asi_direct_swap_result *r)
 {
-    const struct asi_j813_scanout *shown =
+    const struct asi_direct_scanout *shown =
         o->flip.enabled ? &o->flip.buffer[o->flip.front] : &o->surface;
     int status;
 
-    status = asi_j813_session_present_scanout(
+    status = asi_direct_session_present_scanout(
         s, shown, o->last_brightness_nits != 0 ? o->last_brightness_nits
                                                 : s->board->panel_max_nits,
         r);
-    if (status != ASI_J813_SESSION_OK || !r->submitted)
-        return status != ASI_J813_SESSION_OK ? status : ASI_J813_SESSION_ERR_SWAP;
-    return asi_j813_session_wait_swap(s, r, ASI_J813_BURST_WAIT_US);
+    if (status != ASI_DIRECT_SESSION_OK || !r->submitted)
+        return status != ASI_DIRECT_SESSION_OK ? status : ASI_DIRECT_SESSION_ERR_SWAP;
+    return asi_direct_session_wait_swap(s, r, ASI_DIRECT_BURST_WAIT_US);
 }
 
-int asi_j813_owner_burst(struct asi_j813_owner *o, struct asi_j813_session *s,
+int asi_direct_owner_burst(struct asi_direct_owner *o, struct asi_direct_session *s,
                          uint32_t caller, uint8_t *io, size_t size)
 {
-    struct asi_j813_swap_result r;
+    struct asi_direct_swap_result r;
     uint32_t mode, number, flushes = 0;
-    int32_t result = ASI_J813_BURST_OK;
-    struct asi_j813_dart_snapshot *snap = NULL, scratch;
+    int32_t result = ASI_DIRECT_BURST_OK;
+    struct asi_direct_dart_snapshot *snap = NULL, scratch;
 
-    if (o == NULL || s == NULL || io == NULL || size != ASI_J813_BURST_IO_SIZE)
-        return ASI_J813_BURST_ERR_INPUT;
+    if (o == NULL || s == NULL || io == NULL || size != ASI_DIRECT_BURST_IO_SIZE)
+        return ASI_DIRECT_BURST_ERR_INPUT;
     memset(&r, 0, sizeof(r));
     memset(&scratch, 0, sizeof(scratch));
     number = burst_get32(io + 8);
     mode = burst_get32(io + 12);
-    memset(io + 0x10, 0, ASI_J813_BURST_IO_SIZE - 0x10u);
-    if (caller != ASI_J813_CALLER_ADMIN) {
+    memset(io + 0x10, 0, ASI_DIRECT_BURST_IO_SIZE - 0x10u);
+    if (caller != ASI_DIRECT_CALLER_ADMIN) {
         /* B2, fail closed: not an administrator, no token, a token below
          * SecurityImpersonation, or a failed query. */
-        o->burst_caller_refusals[caller < ASI_J813_CALLERS
+        o->burst_caller_refusals[caller < ASI_DIRECT_CALLERS
                                      ? caller
-                                     : ASI_J813_CALLER_ERROR]++;
-        result = ASI_J813_BURST_ERR_ADMIN;
+                                     : ASI_DIRECT_CALLER_ERROR]++;
+        result = ASI_DIRECT_BURST_ERR_ADMIN;
         goto out;
     }
     if (!o->burst_enabled) {
-        result = ASI_J813_BURST_ERR_OFF; /* B1: inert, nothing touched */
+        result = ASI_DIRECT_BURST_ERR_OFF; /* B1: inert, nothing touched */
         goto out;
     }
-    if (burst_get32(io) != ASI_J813_BURST_MAGIC ||
-        burst_get32(io + 4) != ASI_J813_BURST_VERSION || mode == 0 ||
-        mode > ASI_J813_BURST_MODE_COLLECT) {
-        result = ASI_J813_BURST_ERR_INPUT;
+    if (burst_get32(io) != ASI_DIRECT_BURST_MAGIC ||
+        burst_get32(io + 4) != ASI_DIRECT_BURST_VERSION || mode == 0 ||
+        mode > ASI_DIRECT_BURST_MODE_COLLECT) {
+        result = ASI_DIRECT_BURST_ERR_INPUT;
         goto out;
     }
-    if (mode == ASI_J813_BURST_MODE_COLLECT) {
+    if (mode == ASI_DIRECT_BURST_MODE_COLLECT) {
         snap = &s->dart_collect; /* read-only, any time */
-        asi_j813_session_dart_snapshot(s, snap, 5u, o->burst_batches);
+        asi_direct_session_dart_snapshot(s, snap, 5u, o->burst_batches);
         goto out;
     }
     if (o->burst_latched != 0) {
-        result = ASI_J813_BURST_ERR_LATCHED;
+        result = ASI_DIRECT_BURST_ERR_LATCHED;
         goto out;
     }
     if (crash_seen(s)) {
-        result = o->burst_latched = ASI_J813_BURST_ERR_CRASHED;
+        result = o->burst_latched = ASI_DIRECT_BURST_ERR_CRASHED;
         goto out;
     }
     if (s->dart_stopped != 0) {
-        result = o->burst_latched = s->dart_stopped == ASI_J813_STOP_TIMEOUT
-                                        ? ASI_J813_BURST_ERR_TIMEOUT
-                                        : ASI_J813_BURST_ERR_MOVED;
+        result = o->burst_latched = s->dart_stopped == ASI_DIRECT_STOP_TIMEOUT
+                                        ? ASI_DIRECT_BURST_ERR_TIMEOUT
+                                        : ASI_DIRECT_BURST_ERR_MOVED;
         goto out;
     }
     switch (mode) {
-    case ASI_J813_BURST_MODE_QUIET:
+    case ASI_DIRECT_BURST_MODE_QUIET:
         if (o->burst_controls != 0 || o->burst_batches != 0) {
-            result = ASI_J813_BURST_ERR_ORDER;
+            result = ASI_DIRECT_BURST_ERR_ORDER;
             break;
         }
         /* Item 4 of the rulings: no flip in flight, no command pending. */
         if (o->flip.enabled) {
-            (void)asi_j813_owner_flip_settle(o, s);
-            (void)asi_j813_owner_flip_disable(o, s);
+            (void)asi_direct_owner_flip_settle(o, s);
+            (void)asi_direct_owner_flip_disable(o, s);
         }
         if (o->flip.in_flight || o->flip.enabled || burst_pending(s) != 0) {
-            result = ASI_J813_BURST_ERR_NOT_QUIET;
+            result = ASI_DIRECT_BURST_ERR_NOT_QUIET;
             break;
         }
         o->burst_quiet = 1;
         snap = &scratch;
-        asi_j813_session_dart_snapshot(s, snap, 7u, 0);
+        asi_direct_session_dart_snapshot(s, snap, 7u, 0);
         break;
-    case ASI_J813_BURST_MODE_CONTROL:
+    case ASI_DIRECT_BURST_MODE_CONTROL:
         if (!o->burst_quiet || o->burst_batches != 0 ||
             number != o->burst_controls + 1u ||
-            o->burst_controls >= ASI_J813_BURST_CONTROLS) {
-            result = ASI_J813_BURST_ERR_ORDER;
+            o->burst_controls >= ASI_DIRECT_BURST_CONTROLS) {
+            result = ASI_DIRECT_BURST_ERR_ORDER;
             break;
         }
-        if (burst_exchange(o, s, &r) != ASI_J813_SESSION_OK) {
-            result = o->burst_latched = ASI_J813_BURST_ERR_VOID;
+        if (burst_exchange(o, s, &r) != ASI_DIRECT_SESSION_OK) {
+            result = o->burst_latched = ASI_DIRECT_BURST_ERR_VOID;
             break;
         }
         o->burst_controls++;
         snap = &scratch;
-        asi_j813_session_dart_snapshot(s, snap, 7u, number);
+        asi_direct_session_dart_snapshot(s, snap, 7u, number);
         break;
     default: /* BATCH */
-        if (o->burst_batches >= ASI_J813_BURST_MAX) {
-            result = ASI_J813_BURST_ERR_DONE;
+        if (o->burst_batches >= ASI_DIRECT_BURST_MAX) {
+            result = ASI_DIRECT_BURST_ERR_DONE;
             break;
         }
-        if (o->burst_controls != ASI_J813_BURST_CONTROLS ||
+        if (o->burst_controls != ASI_DIRECT_BURST_CONTROLS ||
             number != o->burst_batches + 1u) {
-            result = ASI_J813_BURST_ERR_ORDER;
+            result = ASI_DIRECT_BURST_ERR_ORDER;
             break;
         }
         /* B6: exactly the pre-range form, through the same platform op. */
         s->burst_batch_now = number;
-        for (; flushes < ASI_J813_BURST_FLUSHES; flushes++) {
+        for (; flushes < ASI_DIRECT_BURST_FLUSHES; flushes++) {
             uint64_t t0 = s->ops.now_us(s->opaque);
             int st;
 
             s->whole_sid0++;
             st = s->ops.invalidate(s->opaque, s->board->sid_scanout);
-            if (st == ASI_J813_INVALIDATE_TIMEOUT) {
+            if (st == ASI_DIRECT_INVALIDATE_TIMEOUT) {
                 /* E: the burst ends here; a finding of its own. */
-                dart_stop(s, ASI_J813_STOP_TIMEOUT, s->board->sid_scanout,
+                dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, s->board->sid_scanout,
                           0x100u | s->board->sid_scanout,
                           (uint32_t)(s->ops.now_us(s->opaque) - t0),
                           number << 8 | (flushes + 1u));
                 flushes++;
-                result = o->burst_latched = ASI_J813_BURST_ERR_TIMEOUT;
+                result = o->burst_latched = ASI_DIRECT_BURST_ERR_TIMEOUT;
                 break;
             }
             if (st != 0) {
                 flushes++;
-                result = o->burst_latched = ASI_J813_BURST_ERR_FLUSH;
+                result = o->burst_latched = ASI_DIRECT_BURST_ERR_FLUSH;
                 break;
             }
         }
-        if (result == ASI_J813_BURST_OK &&
-            burst_exchange(o, s, &r) != ASI_J813_SESSION_OK)
-            result = o->burst_latched = ASI_J813_BURST_ERR_EXCHANGE;
-        if (result == ASI_J813_BURST_OK)
+        if (result == ASI_DIRECT_BURST_OK &&
+            burst_exchange(o, s, &r) != ASI_DIRECT_SESSION_OK)
+            result = o->burst_latched = ASI_DIRECT_BURST_ERR_EXCHANGE;
+        if (result == ASI_DIRECT_BURST_OK)
             o->burst_batches++;
         snap = &s->dart_burst;
-        asi_j813_session_dart_snapshot(s, snap, 2u, number);
+        asi_direct_session_dart_snapshot(s, snap, 2u, number);
         break;
     }
 out:
-    if (result != ASI_J813_BURST_OK)
+    if (result != ASI_DIRECT_BURST_OK)
         o->burst_refusals++;
     o->burst_last = result;
     put32le(io, 0x10, (uint32_t)result);
@@ -3321,60 +3321,60 @@ out:
 
 /* ---- DCP crashlog capture (items 74-76) ---- */
 
-int asi_j813_crashlog_locate_ex(const struct asi_dcp_board_config *board,
-                                const struct asi_j813_probe_result *probe,
+int asi_direct_crashlog_locate_ex(const struct asi_dcp_board_config *board,
+                                const struct asi_direct_probe_result *probe,
                                 uint64_t iova, uint64_t size,
-                                struct asi_j813_crashlog_where *where)
+                                struct asi_direct_crashlog_where *where)
 {
-    const struct asi_j813_probe_stream *dcp = NULL;
+    const struct asi_direct_probe_stream *dcp = NULL;
     uint32_t index = 0;
 
     if (board == NULL)
         board = &asi_dcp_board_j813;
     if (probe == NULL || where == NULL)
-        return ASI_J813_ERR_ARGUMENT;
+        return ASI_DIRECT_ERR_ARGUMENT;
     memset(where, 0, sizeof(*where));
     where->iova = iova;
     where->size = size;
-    if (size == 0 || size > ASI_J813_CRASHLOG_MAX || iova == 0 ||
+    if (size == 0 || size > ASI_DIRECT_CRASHLOG_MAX || iova == 0 ||
         iova > UINT64_MAX - size || ((iova | size) & 0xfffu) != 0)
-        return ASI_J813_ERR_ARGUMENT;
-    for (uint32_t i = 0; i < ASI_J813_PROBE_STREAMS; i++) {
+        return ASI_DIRECT_ERR_ARGUMENT;
+    for (uint32_t i = 0; i < ASI_DIRECT_PROBE_STREAMS; i++) {
         if (probe->streams[i].sid == board->sid_dcp &&
-            probe->streams[i].dart_role == ASI_J813_DCP_DART) {
+            probe->streams[i].dart_role == ASI_DIRECT_DCP_DART) {
             dcp = &probe->streams[i];
             index = i;
             break;
         }
     }
-    if (dcp == NULL || !dcp->walked || dcp->walk_status != ASI_J813_OK)
-        return ASI_J813_ERR_INCOMPLETE;
-    for (uint32_t r = 0; r < probe->run_count && r < ASI_J813_PROBE_MAX_RUNS;
+    if (dcp == NULL || !dcp->walked || dcp->walk_status != ASI_DIRECT_OK)
+        return ASI_DIRECT_ERR_INCOMPLETE;
+    for (uint32_t r = 0; r < probe->run_count && r < ASI_DIRECT_PROBE_MAX_RUNS;
          r++) {
-        const struct asi_j813_probe_run *run = &probe->runs[r];
+        const struct asi_direct_probe_run *run = &probe->runs[r];
 
         if (run->stream != index || run->length == 0 ||
             run->iova > UINT64_MAX - run->length || iova < run->iova ||
             iova + size > run->iova + run->length)
             continue;
         if (run->os_ram)
-            return ASI_J813_ERR_TABLE_IN_OS_RAM;
+            return ASI_DIRECT_ERR_TABLE_IN_OS_RAM;
         if (run->physical_address == 0 ||
             run->physical_address > UINT64_MAX - run->length)
-            return ASI_J813_ERR_NOT_FOUND;
+            return ASI_DIRECT_ERR_NOT_FOUND;
         where->physical = run->physical_address + (iova - run->iova);
         where->run_iova = run->iova;
         where->run_length = run->length;
-        return ASI_J813_OK;
+        return ASI_DIRECT_OK;
     }
-    return ASI_J813_ERR_NOT_FOUND;
+    return ASI_DIRECT_ERR_NOT_FOUND;
 }
 
-int asi_j813_crashlog_locate(const struct asi_j813_probe_result *probe,
+int asi_direct_crashlog_locate(const struct asi_direct_probe_result *probe,
                              uint64_t iova, uint64_t size,
-                             struct asi_j813_crashlog_where *where)
+                             struct asi_direct_crashlog_where *where)
 {
-    return asi_j813_crashlog_locate_ex(&asi_dcp_board_j813, probe, iova, size,
+    return asi_direct_crashlog_locate_ex(&asi_dcp_board_j813, probe, iova, size,
                                        where);
 }
 
@@ -3384,13 +3384,13 @@ static uint32_t get32le(const uint8_t *p)
            (uint32_t)p[3] << 24;
 }
 
-uint32_t asi_j813_crashlog_used(const uint8_t *data, uint32_t captured)
+uint32_t asi_direct_crashlog_used(const uint8_t *data, uint32_t captured)
 {
     uint32_t size, count;
 
     if (data == NULL || captured < 4u)
         return captured;
-    if (get32le(data) == ASI_J813_CRASHLOG_CLHE) {
+    if (get32le(data) == ASI_DIRECT_CRASHLOG_CLHE) {
         if (captured < 0x20u)
             return captured;
         size = get32le(data + 8);
@@ -3400,13 +3400,13 @@ uint32_t asi_j813_crashlog_used(const uint8_t *data, uint32_t captured)
     }
     /* Item 83: a container keeps its own size; a size that does not even
      * cover its header and table keeps the whole read (evidence). */
-    if (get32le(data) == ASI_J813_CRASHLOG_CLGH &&
-        captured >= ASI_J813_CRASHLOG_CLGH_HEADER) {
+    if (get32le(data) == ASI_DIRECT_CRASHLOG_CLGH &&
+        captured >= ASI_DIRECT_CRASHLOG_CLGH_HEADER) {
         size = get32le(data + 8);
         count = get32le(data + 16);
-        if (count <= ASI_J813_CRASHLOG_CLGH_MAX_ENTRIES &&
-            size >= ASI_J813_CRASHLOG_CLGH_HEADER +
-                        count * ASI_J813_CRASHLOG_CLGH_ENTRY &&
+        if (count <= ASI_DIRECT_CRASHLOG_CLGH_MAX_ENTRIES &&
+            size >= ASI_DIRECT_CRASHLOG_CLGH_HEADER +
+                        count * ASI_DIRECT_CRASHLOG_CLGH_ENTRY &&
             size < captured)
             return size;
     }
@@ -3418,52 +3418,52 @@ uint32_t asi_j813_crashlog_used(const uint8_t *data, uint32_t captured)
  * header at exactly size - 0x20; a bare one (item 76) may end in any footer
  * or at the exact end. */
 static int crashlog_walk_log(const uint8_t *data, uint32_t avail, int nested,
-                             struct asi_j813_crashlog_shape *shape)
+                             struct asi_direct_crashlog_shape *shape)
 {
     uint32_t size, off, sections = 0, flags = 0;
 
     if (avail < 0x20u)
-        return ASI_J813_ERR_SIZE;
+        return ASI_DIRECT_ERR_SIZE;
     size = get32le(data + 8);
     if (size < 0x20u || size > avail)
-        return ASI_J813_ERR_SIZE;
+        return ASI_DIRECT_ERR_SIZE;
     for (off = 0x20u; off < size;) {
         uint32_t tag, len;
 
         if (size - off < 16u)
-            return ASI_J813_ERR_SIZE;
+            return ASI_DIRECT_ERR_SIZE;
         tag = get32le(data + off);
         len = get32le(data + off + 12u);
-        if (tag == ASI_J813_CRASHLOG_CLHE) {
+        if (tag == ASI_DIRECT_CRASHLOG_CLHE) {
             if (nested) {
                 if (size - off != 0x20u)
-                    return ASI_J813_ERR_SIZE; /* the size field is wrong */
+                    return ASI_DIRECT_ERR_SIZE; /* the size field is wrong */
                 if (memcmp(data + off, data, 0x20u) != 0)
-                    return ASI_J813_ERR_INCOMPLETE; /* torn */
+                    return ASI_DIRECT_ERR_INCOMPLETE; /* torn */
             }
-            flags |= ASI_J813_CRASHLOG_HAS_FOOTER;
+            flags |= ASI_DIRECT_CRASHLOG_HAS_FOOTER;
             break;
         }
         if (len < 16u || len > size - off)
-            return ASI_J813_ERR_SIZE;
+            return ASI_DIRECT_ERR_SIZE;
         switch (tag) {
-        case UINT32_C(0x43737472): flags |= ASI_J813_CRASHLOG_HAS_CSTR; break;
-        case UINT32_C(0x43766572): flags |= ASI_J813_CRASHLOG_HAS_CVER; break;
-        case UINT32_C(0x4374696d): flags |= ASI_J813_CRASHLOG_HAS_CTIM; break;
-        case UINT32_C(0x436d6278): flags |= ASI_J813_CRASHLOG_HAS_CMBX; break;
-        case UINT32_C(0x43726738): flags |= ASI_J813_CRASHLOG_HAS_CRG8; break;
-        case UINT32_C(0x43637374): flags |= ASI_J813_CRASHLOG_HAS_CCST; break;
+        case UINT32_C(0x43737472): flags |= ASI_DIRECT_CRASHLOG_HAS_CSTR; break;
+        case UINT32_C(0x43766572): flags |= ASI_DIRECT_CRASHLOG_HAS_CVER; break;
+        case UINT32_C(0x4374696d): flags |= ASI_DIRECT_CRASHLOG_HAS_CTIM; break;
+        case UINT32_C(0x436d6278): flags |= ASI_DIRECT_CRASHLOG_HAS_CMBX; break;
+        case UINT32_C(0x43726738): flags |= ASI_DIRECT_CRASHLOG_HAS_CRG8; break;
+        case UINT32_C(0x43637374): flags |= ASI_DIRECT_CRASHLOG_HAS_CCST; break;
         default: break;
         }
         sections++;
         off += len;
     }
-    if (nested && (flags & ASI_J813_CRASHLOG_HAS_FOOTER) == 0)
-        return ASI_J813_ERR_INCOMPLETE; /* no footer */
+    if (nested && (flags & ASI_DIRECT_CRASHLOG_HAS_FOOTER) == 0)
+        return ASI_DIRECT_ERR_INCOMPLETE; /* no footer */
     shape->sections += sections;
     shape->flags |= flags;
     shape->logs++;
-    return ASI_J813_OK;
+    return ASI_DIRECT_OK;
 }
 
 /* Items 81, 82: the container at data[base, base + avail), `depth` deep
@@ -3471,94 +3471,94 @@ static int crashlog_walk_log(const uint8_t *data, uint32_t avail, int nested,
  * past the entry table, so none can point back at its own container. */
 static int crashlog_walk_container(const uint8_t *data, uint32_t base,
                                    uint32_t avail, uint32_t depth,
-                                   struct asi_j813_crashlog_shape *shape)
+                                   struct asi_direct_crashlog_shape *shape)
 {
     const uint8_t *c = data + base;
     uint32_t size, count, table;
 
-    if (depth > ASI_J813_CRASHLOG_CLGH_MAX_DEPTH)
-        return ASI_J813_ERR_UNSUPPORTED;
+    if (depth > ASI_DIRECT_CRASHLOG_CLGH_MAX_DEPTH)
+        return ASI_DIRECT_ERR_UNSUPPORTED;
     if (depth > shape->depth)
         shape->depth = depth;
-    if (avail < ASI_J813_CRASHLOG_CLGH_HEADER)
-        return ASI_J813_ERR_SIZE;
+    if (avail < ASI_DIRECT_CRASHLOG_CLGH_HEADER)
+        return ASI_DIRECT_ERR_SIZE;
     size = get32le(c + 8);
     count = get32le(c + 16);
-    if (count > ASI_J813_CRASHLOG_CLGH_MAX_ENTRIES)
-        return ASI_J813_ERR_COUNT;
-    table = ASI_J813_CRASHLOG_CLGH_HEADER + count * ASI_J813_CRASHLOG_CLGH_ENTRY;
+    if (count > ASI_DIRECT_CRASHLOG_CLGH_MAX_ENTRIES)
+        return ASI_DIRECT_ERR_COUNT;
+    table = ASI_DIRECT_CRASHLOG_CLGH_HEADER + count * ASI_DIRECT_CRASHLOG_CLGH_ENTRY;
     if (size < table || size > avail)
-        return ASI_J813_ERR_SIZE;
+        return ASI_DIRECT_ERR_SIZE;
     for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *e = c + ASI_J813_CRASHLOG_CLGH_HEADER +
-                           i * ASI_J813_CRASHLOG_CLGH_ENTRY;
+        const uint8_t *e = c + ASI_DIRECT_CRASHLOG_CLGH_HEADER +
+                           i * ASI_DIRECT_CRASHLOG_CLGH_ENTRY;
         uint32_t off = get32le(e + 16), len = get32le(e + 20), tag;
         int status;
 
-        if (++shape->entries > ASI_J813_CRASHLOG_CLGH_MAX_TOTAL)
-            return ASI_J813_ERR_COUNT;
+        if (++shape->entries > ASI_DIRECT_CRASHLOG_CLGH_MAX_TOTAL)
+            return ASI_DIRECT_ERR_COUNT;
         if (off < table || off > size || len == 0 || len > size - off)
-            return ASI_J813_ERR_SIZE;
+            return ASI_DIRECT_ERR_SIZE;
         /* Earlier entries already passed the bounds check: no overflow. */
         for (uint32_t j = 0; j < i; j++) {
-            const uint8_t *o = c + ASI_J813_CRASHLOG_CLGH_HEADER +
-                               j * ASI_J813_CRASHLOG_CLGH_ENTRY;
+            const uint8_t *o = c + ASI_DIRECT_CRASHLOG_CLGH_HEADER +
+                               j * ASI_DIRECT_CRASHLOG_CLGH_ENTRY;
             uint32_t o_off = get32le(o + 16), o_len = get32le(o + 20);
 
             if (off < o_off + o_len && o_off < off + len)
-                return ASI_J813_ERR_AMBIGUOUS;
+                return ASI_DIRECT_ERR_AMBIGUOUS;
         }
         tag = len >= 4u ? get32le(c + off) : 0u;
-        if (tag == ASI_J813_CRASHLOG_CLGH)
+        if (tag == ASI_DIRECT_CRASHLOG_CLGH)
             status = crashlog_walk_container(data, base + off, len, depth + 1u,
                                              shape);
-        else if (tag == ASI_J813_CRASHLOG_CLHE)
+        else if (tag == ASI_DIRECT_CRASHLOG_CLHE)
             status = crashlog_walk_log(c + off, len, 1, shape);
         else {
-            shape->flags |= ASI_J813_CRASHLOG_HAS_OTHER; /* skipped */
-            status = ASI_J813_OK;
+            shape->flags |= ASI_DIRECT_CRASHLOG_HAS_OTHER; /* skipped */
+            status = ASI_DIRECT_OK;
         }
-        if (status != ASI_J813_OK)
+        if (status != ASI_DIRECT_OK)
             return status;
     }
-    return ASI_J813_OK;
+    return ASI_DIRECT_OK;
 }
 
-int asi_j813_crashlog_parse(const uint8_t *data, uint32_t length,
-                            struct asi_j813_crashlog_shape *shape)
+int asi_direct_crashlog_parse(const uint8_t *data, uint32_t length,
+                            struct asi_direct_crashlog_shape *shape)
 {
     uint32_t tag;
     int status;
 
     if (shape == NULL)
-        return ASI_J813_ERR_ARGUMENT;
+        return ASI_DIRECT_ERR_ARGUMENT;
     memset(shape, 0, sizeof(*shape));
     if (data == NULL || length < 4u)
-        return ASI_J813_ERR_WIRE;
+        return ASI_DIRECT_ERR_WIRE;
     tag = get32le(data);
-    if (tag == ASI_J813_CRASHLOG_CLHE) {
-        shape->layout = ASI_J813_CRASHLOG_LAYOUT_CLHE;
+    if (tag == ASI_DIRECT_CRASHLOG_CLHE) {
+        shape->layout = ASI_DIRECT_CRASHLOG_LAYOUT_CLHE;
         if (length < 0x20u)
-            return ASI_J813_ERR_WIRE;
+            return ASI_DIRECT_ERR_WIRE;
         shape->version = get32le(data + 4);
         shape->size = get32le(data + 8);
         status = crashlog_walk_log(data, length, 0, shape);
-    } else if (tag == ASI_J813_CRASHLOG_CLGH) {
-        shape->layout = ASI_J813_CRASHLOG_LAYOUT_CLGH;
-        if (length >= ASI_J813_CRASHLOG_CLGH_HEADER) {
+    } else if (tag == ASI_DIRECT_CRASHLOG_CLGH) {
+        shape->layout = ASI_DIRECT_CRASHLOG_LAYOUT_CLGH;
+        if (length >= ASI_DIRECT_CRASHLOG_CLGH_HEADER) {
             shape->version = get32le(data + 4);
             shape->size = get32le(data + 8);
         }
         status = crashlog_walk_container(data, 0, length, 1u, shape);
     } else {
-        return ASI_J813_ERR_WIRE;
+        return ASI_DIRECT_ERR_WIRE;
     }
-    if (status != ASI_J813_OK)
+    if (status != ASI_DIRECT_OK)
         return status;
-    return (shape->flags & (ASI_J813_CRASHLOG_HAS_CSTR |
-                            ASI_J813_CRASHLOG_HAS_CRG8)) != 0
-               ? ASI_J813_OK
-               : ASI_J813_ERR_INCOMPLETE;
+    return (shape->flags & (ASI_DIRECT_CRASHLOG_HAS_CSTR |
+                            ASI_DIRECT_CRASHLOG_HAS_CRG8)) != 0
+               ? ASI_DIRECT_OK
+               : ASI_DIRECT_ERR_INCOMPLETE;
 }
 
 /* ---- SHA-256 (FIPS 180-4) ---- */
@@ -3610,7 +3610,7 @@ static void sha256_block(uint32_t h[8], const uint8_t *p)
     h[4] += e; h[5] += f; h[6] += g; h[7] += k;
 }
 
-void asi_j813_sha256(const uint8_t *data, size_t length, uint8_t digest[32])
+void asi_direct_sha256(const uint8_t *data, size_t length, uint8_t digest[32])
 {
     uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
@@ -3639,39 +3639,39 @@ void asi_j813_sha256(const uint8_t *data, size_t length, uint8_t digest[32])
     }
 }
 
-size_t asi_j813_crashlog_record(int32_t status, uint32_t source,
-                                const struct asi_j813_crashlog_where *where,
+size_t asi_direct_crashlog_record(int32_t status, uint32_t source,
+                                const struct asi_direct_crashlog_where *where,
                                 uint32_t crash_ms, const uint8_t *data,
                                 uint32_t read,
-                                const struct asi_j813_crashlog_extra *extra,
+                                const struct asi_direct_crashlog_extra *extra,
                                 uint8_t *out, size_t capacity)
 {
-    struct asi_j813_crashlog_shape shape;
+    struct asi_direct_crashlog_shape shape;
     uint32_t kept, tail = 0;
     int parsed, stable;
     size_t total;
 
     if (where == NULL || out == NULL || (read != 0 && data == NULL) ||
-        read > ASI_J813_CRASHLOG_MAX)
+        read > ASI_DIRECT_CRASHLOG_MAX)
         return 0;
     if (extra != NULL && extra->tail != NULL) {
-        if (extra->tail_size != ASI_J813_CRASHLOG_TAIL_SIZE)
+        if (extra->tail_size != ASI_DIRECT_CRASHLOG_TAIL_SIZE)
             return 0;
         tail = extra->tail_size;
     } else if (extra != NULL && extra->tail_size != 0) {
         return 0;
     }
-    kept = read != 0 ? asi_j813_crashlog_used(data, read) : 0;
-    total = ASI_J813_CRASHLOG_HEADER + (size_t)kept + tail;
+    kept = read != 0 ? asi_direct_crashlog_used(data, read) : 0;
+    total = ASI_DIRECT_CRASHLOG_HEADER + (size_t)kept + tail;
     if (capacity < total)
         return 0;
-    parsed = asi_j813_crashlog_parse(data, kept, &shape);
+    parsed = asi_direct_crashlog_parse(data, kept, &shape);
     /* Item 84: every byte read twice, and the two reads agree. */
     stable = extra != NULL && read != 0 && extra->compared == read &&
              extra->mismatches == 0;
-    memset(out, 0, ASI_J813_CRASHLOG_HEADER);
-    put32le(out, 0x00, ASI_J813_CRASHLOG_MAGIC);
-    put32le(out, 0x04, ASI_J813_CRASHLOG_VERSION);
+    memset(out, 0, ASI_DIRECT_CRASHLOG_HEADER);
+    put32le(out, 0x00, ASI_DIRECT_CRASHLOG_MAGIC);
+    put32le(out, 0x04, ASI_DIRECT_CRASHLOG_VERSION);
     put32le(out, 0x08, (uint32_t)total);
     put32le(out, 0x0c, (uint32_t)status);
     put32le(out, 0x10, source);
@@ -3685,8 +3685,8 @@ size_t asi_j813_crashlog_record(int32_t status, uint32_t source,
     put32le(out, 0x40, (uint32_t)parsed);
     put32le(out, 0x44, shape.sections);
     put32le(out, 0x48, shape.flags |
-                           ((status == ASI_J813_OK && read != 0 &&
-                             parsed == ASI_J813_OK && stable)
+                           ((status == ASI_DIRECT_OK && read != 0 &&
+                             parsed == ASI_DIRECT_OK && stable)
                                 ? UINT32_C(0x80000000)
                                 : 0u));
     put32le(out, 0x4c, shape.size);
@@ -3700,14 +3700,14 @@ size_t asi_j813_crashlog_record(int32_t status, uint32_t source,
         put32le(out, 0x88, extra->mismatches);
         put32le(out, 0x8c, extra->first_mismatch);
     }
-    for (uint32_t i = 0; i < ASI_J813_CRASHLOG_DARTS; i++) {
-        const struct asi_j813_crashlog_dart *d =
+    for (uint32_t i = 0; i < ASI_DIRECT_CRASHLOG_DARTS; i++) {
+        const struct asi_direct_crashlog_dart *d =
             extra != NULL ? &extra->dart[i] : NULL;
         size_t o = 0x90u + (size_t)i * 0x48u;
 
         put32le(out, o, d != NULL ? (uint32_t)d->status
-                                  : (uint32_t)ASI_J813_ERR_INCOMPLETE);
-        if (d != NULL && d->status == ASI_J813_OK) {
+                                  : (uint32_t)ASI_DIRECT_ERR_INCOMPLETE);
+        if (d != NULL && d->status == ASI_DIRECT_OK) {
             put32le(out, o + 0x04, d->params3);
             put32le(out, o + 0x08, d->error);
             put32le(out, o + 0x0c, d->error_mask);
@@ -3716,7 +3716,7 @@ size_t asi_j813_crashlog_record(int32_t status, uint32_t source,
             put32le(out, o + 0x18, d->exceptions);
             put32le(out, o + 0x1c, d->addr_lo);
             put32le(out, o + 0x20, d->addr_hi);
-            for (uint32_t j = 0; j < ASI_J813_CRASHLOG_DART_SIDS; j++) {
+            for (uint32_t j = 0; j < ASI_DIRECT_CRASHLOG_DART_SIDS; j++) {
                 put32le(out, o + 0x24 + 0x10u * j, d->sid[j].sid);
                 put32le(out, o + 0x28 + 0x10u * j, d->sid[j].status);
                 put32le(out, o + 0x2c + 0x10u * j, d->sid[j].addr_lo);
@@ -3726,20 +3726,20 @@ size_t asi_j813_crashlog_record(int32_t status, uint32_t source,
     }
     put32le(out, 0x120, tail);
     if (kept != 0) {
-        memcpy(out + ASI_J813_CRASHLOG_HEADER, data, kept);
-        asi_j813_sha256(out + ASI_J813_CRASHLOG_HEADER, kept, out + 0x50);
+        memcpy(out + ASI_DIRECT_CRASHLOG_HEADER, data, kept);
+        asi_direct_sha256(out + ASI_DIRECT_CRASHLOG_HEADER, kept, out + 0x50);
     }
     if (tail != 0)
-        memcpy(out + ASI_J813_CRASHLOG_HEADER + kept, extra->tail, tail);
+        memcpy(out + ASI_DIRECT_CRASHLOG_HEADER + kept, extra->tail, tail);
     return total;
 }
 
 /* ---- Items 88-95: the last syslog lines and ep 0x20 records ---- */
 
-void asi_j813_session_note_syslog(struct asi_j813_session *session,
+void asi_direct_session_note_syslog(struct asi_direct_session *session,
                                   uint64_t payload)
 {
-    struct asi_j813_session *s = session;
+    struct asi_direct_session *s = session;
     uint32_t type = (uint32_t)(payload >> 52) & 0xffu;
 
     if (s == NULL)
@@ -3750,12 +3750,12 @@ void asi_j813_session_note_syslog(struct asi_j813_session *session,
         s->syslog_msg_size = (uint32_t)(payload >> 24) & 0xffu;
     } else if (type == 5u) { /* SYSLOG_LOG: the index (rtkit.c:442) */
         uint32_t index = (uint32_t)payload & 0xffu;
-        uint32_t slot = s->syslog_logs % ASI_J813_SYSLOG_LINES;
+        uint32_t slot = s->syslog_logs % ASI_DIRECT_SYSLOG_LINES;
         uint8_t back = 0;
 
         if (s->syslog_logs != 0 &&
             index < s->syslog_index[(s->syslog_logs - 1u) %
-                                    ASI_J813_SYSLOG_LINES] &&
+                                    ASI_DIRECT_SYSLOG_LINES] &&
             index != 0) {
             back = 1; /* a step to 0 is the ring wrapping, not this */
             s->syslog_backwards++;
@@ -3766,7 +3766,7 @@ void asi_j813_session_note_syslog(struct asi_j813_session *session,
     }
 }
 
-void asi_j813_session_note_rx(struct asi_j813_session *session,
+void asi_direct_session_note_rx(struct asi_direct_session *session,
                               uint32_t offset, uint32_t size, uint32_t channel,
                               uint32_t type)
 {
@@ -3774,7 +3774,7 @@ void asi_j813_session_note_rx(struct asi_j813_session *session,
 
     if (session == NULL)
         return;
-    slot = session->afk_entries % ASI_J813_RING_RECORDS;
+    slot = session->afk_entries % ASI_DIRECT_RING_RECORDS;
     session->afk_rx_offset[slot] = offset;
     session->afk_rx_size[slot] = size;
     session->afk_rx_channel[slot] = channel;
@@ -3796,32 +3796,32 @@ static uint32_t tail_window(uint8_t *out, const uint8_t *base, size_t size,
     return (uint32_t)n;
 }
 
-size_t asi_j813_crashlog_tail(const struct asi_j813_session *session,
+size_t asi_direct_crashlog_tail(const struct asi_direct_session *session,
                               uint8_t *out, size_t capacity)
 {
-    const struct asi_j813_session *s = session;
+    const struct asi_direct_session *s = session;
     const struct ntasi_rtkit_shared_buffer *b;
     const struct ntasi_afk_runtime_ring *rx;
     uint32_t lines, records, stride, rptr, wptr;
     int32_t status;
 
-    if (s == NULL || out == NULL || capacity < ASI_J813_CRASHLOG_TAIL_SIZE)
+    if (s == NULL || out == NULL || capacity < ASI_DIRECT_CRASHLOG_TAIL_SIZE)
         return 0;
-    memset(out, 0, ASI_J813_CRASHLOG_TAIL_SIZE);
+    memset(out, 0, ASI_DIRECT_CRASHLOG_TAIL_SIZE);
     if (s->ops.dma_read_barrier != NULL)
         s->ops.dma_read_barrier(s->opaque);
 
     /* Syslog (items 89-92): our buffer, DCP's geometry places the lines. */
     b = &s->rtkit.rtkit.syslog;
     if (b->cpu_address == NULL || b->size == 0)
-        status = b->device_address != 0 ? ASI_J813_ERR_UNSUPPORTED
-                                        : ASI_J813_ERR_INCOMPLETE;
+        status = b->device_address != 0 ? ASI_DIRECT_ERR_UNSUPPORTED
+                                        : ASI_DIRECT_ERR_INCOMPLETE;
     else if (s->syslog_inits == 0)
-        status = ASI_J813_ERR_WIRE;
+        status = ASI_DIRECT_ERR_WIRE;
     else
-        status = ASI_J813_OK;
-    lines = s->syslog_logs < ASI_J813_SYSLOG_LINES ? s->syslog_logs
-                                                   : ASI_J813_SYSLOG_LINES;
+        status = ASI_DIRECT_OK;
+    lines = s->syslog_logs < ASI_DIRECT_SYSLOG_LINES ? s->syslog_logs
+                                                   : ASI_DIRECT_SYSLOG_LINES;
     put32le(out, 0x00, (uint32_t)status);
     put32le(out, 0x04, b->cpu_address == NULL ? 0u
                        : b->size > UINT32_MAX ? UINT32_MAX
@@ -3834,25 +3834,25 @@ size_t asi_j813_crashlog_tail(const struct asi_j813_session *session,
     put32le(out, 0x1c, lines);
     for (uint32_t k = 0; k < lines; k++) {
         uint32_t seq = s->syslog_logs - lines + k;
-        uint32_t slot = seq % ASI_J813_SYSLOG_LINES;
+        uint32_t slot = seq % ASI_DIRECT_SYSLOG_LINES;
         uint32_t index = s->syslog_index[slot];
-        uint32_t flags = s->syslog_back[slot] ? ASI_J813_SYSLOG_LINE_BACKWARDS
+        uint32_t flags = s->syslog_back[slot] ? ASI_DIRECT_SYSLOG_LINE_BACKWARDS
                                               : 0u;
         uint32_t offset = UINT32_MAX, saved = 0;
         size_t o = 0x20u + (size_t)k * 0x140u;
 
         if (s->syslog_entries != 0 && index >= s->syslog_entries)
-            flags |= ASI_J813_SYSLOG_LINE_PAST_ENTRIES;
+            flags |= ASI_DIRECT_SYSLOG_LINE_PAST_ENTRIES;
         if (s->syslog_entries != 0 &&
             s->syslog_logs - 1u - seq >= s->syslog_entries)
-            flags |= ASI_J813_SYSLOG_LINE_REUSED;
-        if (status == ASI_J813_OK) {
+            flags |= ASI_DIRECT_SYSLOG_LINE_REUSED;
+        if (status == ASI_DIRECT_OK) {
             /* At most 0xff * 0x11f: no overflow. */
             offset = index * (0x20u + s->syslog_msg_size);
             saved = tail_window(out + o + 0x20u, b->cpu_address, b->size,
-                                offset, ASI_J813_CRASHLOG_LINE_WINDOW);
+                                offset, ASI_DIRECT_CRASHLOG_LINE_WINDOW);
             if (saved == 0)
-                flags |= ASI_J813_SYSLOG_LINE_OUTSIDE;
+                flags |= ASI_DIRECT_SYSLOG_LINE_OUTSIDE;
         }
         put32le(out, o, index);
         put32le(out, o + 0x04, seq + 1u);
@@ -3865,15 +3865,15 @@ size_t asi_j813_crashlog_tail(const struct asi_j813_session *session,
      * INIT_RX inside our GETBUF allocation; rptr and wptr are values. */
     rx = &s->afk.afk.rx;
     if (!rx->ready || rx->header == NULL || rx->data == NULL || rx->size == 0) {
-        put32le(out, 0xa20, (uint32_t)ASI_J813_ERR_INCOMPLETE);
-        return ASI_J813_CRASHLOG_TAIL_SIZE;
+        put32le(out, 0xa20, (uint32_t)ASI_DIRECT_ERR_INCOMPLETE);
+        return ASI_DIRECT_CRASHLOG_TAIL_SIZE;
     }
     stride = (rx->stride_blocks != 0 ? rx->stride_blocks : 1u) *
              NTASI_AFK_BLOCK_SIZE;
     rptr = get32le(rx->header + stride);
     wptr = get32le(rx->header + 2u * stride);
-    records = s->afk_entries < ASI_J813_RING_RECORDS ? s->afk_entries
-                                                     : ASI_J813_RING_RECORDS;
+    records = s->afk_entries < ASI_DIRECT_RING_RECORDS ? s->afk_entries
+                                                     : ASI_DIRECT_RING_RECORDS;
     put32le(out, 0xa24, rx->size);
     put32le(out, 0xa28, stride);
     put32le(out, 0xa2c, rptr);
@@ -3882,7 +3882,7 @@ size_t asi_j813_crashlog_tail(const struct asi_j813_session *session,
     put32le(out, 0xa38, records);
     for (uint32_t k = 0; k < records; k++) {
         uint32_t seq = s->afk_entries - records + k;
-        uint32_t slot = seq % ASI_J813_RING_RECORDS;
+        uint32_t slot = seq % ASI_DIRECT_RING_RECORDS;
         size_t o = 0xa60u + (size_t)k * 0x120u;
 
         put32le(out, o, s->afk_rx_offset[slot]);
@@ -3893,25 +3893,25 @@ size_t asi_j813_crashlog_tail(const struct asi_j813_session *session,
         put32le(out, o + 0x14,
                 tail_window(out + o + 0x20u, rx->data, rx->size,
                             s->afk_rx_offset[slot],
-                            ASI_J813_CRASHLOG_RECORD_WINDOW));
+                            ASI_DIRECT_CRASHLOG_RECORD_WINDOW));
     }
     if (rptr < rx->size) {
         put32le(out, 0xa3c, rptr);
         put32le(out, 0xa40,
                 tail_window(out + 0x1360u, rx->data, rx->size, rptr,
-                            ASI_J813_CRASHLOG_UNREAD_WINDOW));
+                            ASI_DIRECT_CRASHLOG_UNREAD_WINDOW));
         if (wptr < rptr) /* DCP wrapped: its newest records start at 0 */
             put32le(out, 0xa44,
                     tail_window(out + 0x1560u, rx->data, rx->size, 0,
-                                ASI_J813_CRASHLOG_UNREAD_WINDOW));
+                                ASI_DIRECT_CRASHLOG_UNREAD_WINDOW));
     } else {
         put32le(out, 0xa3c, UINT32_MAX);
     }
-    return ASI_J813_CRASHLOG_TAIL_SIZE;
+    return ASI_DIRECT_CRASHLOG_TAIL_SIZE;
 }
 
-void asi_j813_gate_snapshot_syslog(struct asi_j813_gate *gate,
-                                   const struct asi_j813_session *session)
+void asi_direct_gate_snapshot_syslog(struct asi_direct_gate *gate,
+                                   const struct asi_direct_session *session)
 {
     const struct ntasi_rtkit_shared_buffer *b;
     size_t n;
@@ -3924,7 +3924,7 @@ void asi_j813_gate_snapshot_syslog(struct asi_j813_gate *gate,
     b = &session->rtkit.rtkit.syslog;
     if (b->cpu_address == NULL || b->size == 0)
         return;
-    n = b->size < ASI_J813_GATE_SYSLOG_MAX ? b->size : ASI_J813_GATE_SYSLOG_MAX;
+    n = b->size < ASI_DIRECT_GATE_SYSLOG_MAX ? b->size : ASI_DIRECT_GATE_SYSLOG_MAX;
     memcpy(gate->syslog, b->cpu_address, n);
     gate->syslog_length = (uint32_t)n;
 }

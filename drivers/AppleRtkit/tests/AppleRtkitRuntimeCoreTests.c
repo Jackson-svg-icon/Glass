@@ -1017,7 +1017,7 @@ static void test_inherited_buffer_request_is_acknowledged(void)
 
 
 /* J813 DCP: Linux's t8142 rtkit_ops behaviour, behind compat_flags
- * (AppleDisplay/tests/J813-SESSION-FAILURE-MODEL.md items 1-8). */
+ * (AppleDisplay/tests/DIRECT-SESSION-FAILURE-MODEL.md items 1-8). */
 _Static_assert(offsetof(struct ntasi_rtkit_runtime, compat_flags) ==
                    offsetof(struct ntasi_rtkit_runtime, cpu_start_exclusive) + 1,
                "compat_flags lives in the padding after cpu_start_exclusive");

@@ -9,7 +9,7 @@ items 1-22) and extended with the coordinator's rulings of 2026-11-17 (items
 Binding rules on every item: the DCP is never restarted; setPowerState(0) is
 never sent; display DART stream 0 gets range invalidates only while scanout is
 live (no whole-stream flush); DART error registers are read only; the 40 ms
-flip wait (ASI_J813_FLIP_WAIT_US) is unchanged; nothing is launched into the
+flip wait (ASI_DIRECT_FLIP_WAIT_US) is unchanged; nothing is launched into the
 interactive session and no input is injected.
 
 ## From the design (section 0)

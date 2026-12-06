@@ -10,7 +10,7 @@
 /*
  * J813 DCP session gates 5b ('D13B'), 5c ('D13C') and 5d ('D13D', screen
  * sleep: blank, hold, restore of iBoot's scanout), kernel side. Failure
- * model: tests/J813-GATE-FAILURE-MODEL.md.
+ * model: tests/DIRECT-GATE-FAILURE-MODEL.md.
  *
  * Called by AppleDisplayDirectPlatformProbeStart at PASSIVE_LEVEL after the
  * arm was consumed and the read-only probe ran (Probe is its result). Maps
@@ -22,13 +22,13 @@
  *
  * Compiled only into AppleDisplay.sys (APPLE_DISPLAY_DIRECT_SESSION).
  */
-NTSTATUS AppleDisplayJ813SessionGateRun(
+NTSTATUS AppleDisplayDirectSessionGateRun(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
-    _In_ const struct asi_j813_probe_result *Probe);
-NTSTATUS AppleDisplayJ813SessionGateRunEx(
+    _In_ const struct asi_direct_probe_result *Probe);
+NTSTATUS AppleDisplayDirectSessionGateRunEx(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_dcp_board_config *Board, _In_ ULONG Arm,
-    _In_ const struct asi_j813_probe_result *Probe);
+    _In_ const struct asi_direct_probe_result *Probe);
 
 /*
  * Gate 6 ('D13G'): the panel owner. Same start as 5c, then the session
@@ -48,85 +48,85 @@ NTSTATUS AppleDisplayJ813SessionGateRunEx(
  * PASSIVE_LEVEL. The caller still fails StartDevice.
  */
 /* Read-only administrator COLLECT; every destructive experiment mode refused. */
-VOID AppleDisplayJ813OwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
+VOID AppleDisplayDirectOwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
                                   _In_ ULONG Size);
 #if APPLE_DISPLAY_DIRECT_BURST
 /*
  * Range build, item 6 (experiment version only). DcpBurstEnable = 1 was
  * consumed at this StartDevice: the owner started next may run the burst.
  */
-VOID AppleDisplayJ813SetBurstArmed(_In_ BOOLEAN Armed);
+VOID AppleDisplayDirectSetBurstArmed(_In_ BOOLEAN Armed);
 
 /*
  * One burst step from DxgkDdiEscape, PASSIVE_LEVEL, in the caller's thread.
- * Io is the caller's fixed ASI_J813_BURST_IO_SIZE buffer, already copied
+ * Io is the caller's fixed ASI_DIRECT_BURST_IO_SIZE buffer, already copied
  * into kernel memory. Refused unless the caller's token is an
  * administrator's; then the owner lock, the step, and the owner record
  * written and flushed before return.
  */
-VOID AppleDisplayJ813OwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
+VOID AppleDisplayDirectOwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
                                 _In_ ULONG Size);
 #endif
 
-NTSTATUS AppleDisplayJ813CrashlogDump(
+NTSTATUS AppleDisplayDirectCrashlogDump(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
-    _In_ const struct asi_j813_probe_result *Probe);
-NTSTATUS AppleDisplayJ813CrashlogDumpEx(
+    _In_ const struct asi_direct_probe_result *Probe);
+NTSTATUS AppleDisplayDirectCrashlogDumpEx(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_dcp_board_config *Board,
-    _In_ const struct asi_j813_probe_result *Probe);
+    _In_ const struct asi_direct_probe_result *Probe);
 
-NTSTATUS AppleDisplayJ813OwnerStart(
+NTSTATUS AppleDisplayDirectOwnerStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
-    _In_ const struct asi_j813_probe_result *Probe);
-NTSTATUS AppleDisplayJ813OwnerStartEx(
+    _In_ const struct asi_direct_probe_result *Probe);
+NTSTATUS AppleDisplayDirectOwnerStartEx(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_dcp_board_config *Board, _In_ ULONG Arm,
-    _In_ const struct asi_j813_probe_result *Probe);
-BOOLEAN AppleDisplayJ813OwnerActive(VOID);
-const struct asi_dcp_board_config *AppleDisplayJ813OwnerBoard(VOID);
+    _In_ const struct asi_direct_probe_result *Probe);
+BOOLEAN AppleDisplayDirectOwnerActive(VOID);
+const struct asi_dcp_board_config *AppleDisplayDirectOwnerBoard(VOID);
 /* Live active refresh rate (60 inherited, or 120 on J516c ProMotion) and
  * DCP 16.16 timing fps + HDR/XDR capability + per-surface color metadata. */
-uint32_t AppleDisplayJ813OwnerRefreshHz(VOID);
-uint32_t AppleDisplayJ813OwnerTimingFps16_16(VOID);
-BOOLEAN AppleDisplayJ813OwnerHdrCapable(VOID);
-NTSTATUS AppleDisplayJ813ScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+uint32_t AppleDisplayDirectOwnerRefreshHz(VOID);
+uint32_t AppleDisplayDirectOwnerTimingFps16_16(VOID);
+BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID);
+NTSTATUS AppleDisplayDirectScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint8_t Colorspace, uint8_t XferFunc, uint32_t EdrHeadroomX1000);
 /* Selected remains true after stop, so v3 handles never fall through to a
  * different backend. All functions below require PASSIVE_LEVEL. */
-BOOLEAN AppleDisplayJ813ScanoutSelected(VOID);
-BOOLEAN AppleDisplayJ813ScanoutExclusive(VOID);
-NTSTATUS AppleDisplayJ813ScanoutCaps(struct apple_display_scanout_caps_v3 *Caps);
-NTSTATUS AppleDisplayJ813ScanoutRegister(
+BOOLEAN AppleDisplayDirectScanoutSelected(VOID);
+BOOLEAN AppleDisplayDirectScanoutExclusive(VOID);
+NTSTATUS AppleDisplayDirectScanoutCaps(struct apple_display_scanout_caps_v3 *Caps);
+NTSTATUS AppleDisplayDirectScanoutRegister(
     APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK Callback, PVOID Context);
-NTSTATUS AppleDisplayJ813ScanoutMap(const uint64_t *Pages, uint32_t Count,
+NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
     uint32_t Width, uint32_t Height, uint32_t Stride, uint32_t Format,
     APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva);
-NTSTATUS AppleDisplayJ813ScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint32_t *SwapId);
-NTSTATUS AppleDisplayJ813ScanoutRetired(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+NTSTATUS AppleDisplayDirectScanoutRetired(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint32_t *Retired);
-NTSTATUS AppleDisplayJ813ScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle);
+NTSTATUS AppleDisplayDirectScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle);
 /* The internal panel's monitor power; callable at IRQL <= APC_LEVEL. */
-NTSTATUS AppleDisplayJ813OwnerSetPanelPower(_In_ BOOLEAN On);
+NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On);
 /* Live panel power state (TRUE when panel is unblanked / D0). */
-BOOLEAN AppleDisplayJ813OwnerPanelOn(VOID);
+BOOLEAN AppleDisplayDirectOwnerPanelOn(VOID);
 /* Deliver any external completion event settled during power/brightness ops.
  * PASSIVE_LEVEL, no AppleDisplay DcpRuntimeLock held. */
-VOID AppleDisplayJ813OwnerDeliverPending(VOID);
+VOID AppleDisplayDirectOwnerDeliverPending(VOID);
 /* Gate 7 ('D13H') only: Windows' brightness goes through the owner. */
-BOOLEAN AppleDisplayJ813OwnerBrightnessEnabled(VOID);
+BOOLEAN AppleDisplayDirectOwnerBrightnessEnabled(VOID);
 /* Live saved/reported panel brightness in nits (0 if unavailable). */
-ULONG AppleDisplayJ813OwnerGetBrightness(VOID);
+ULONG AppleDisplayDirectOwnerGetBrightness(VOID);
 /* Gate 7: show the POST framebuffer through the DCP (PASSIVE, unlocked). */
-NTSTATUS AppleDisplayJ813OwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
+NTSTATUS AppleDisplayDirectOwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
                                             _In_ ULONG Width,
                                             _In_ ULONG Height,
                                             _In_ ULONG Pitch);
 /* Gate 8 (items 69, 70): the same attach with a back buffer mapped first;
  * *FlipsEnabled when flips are on, *BackMapped when the DART maps the back
  * buffer (then it must never be freed). PASSIVE, unlocked. */
-NTSTATUS AppleDisplayJ813OwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
+NTSTATUS AppleDisplayDirectOwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
                                              _In_ PHYSICAL_ADDRESS BackPhysical,
                                              _In_ ULONG64 BackLength,
                                              _In_ ULONG Width, _In_ ULONG Height,
@@ -134,7 +134,7 @@ NTSTATUS AppleDisplayJ813OwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
                                              _Out_ BOOLEAN *FlipsEnabled,
                                              _Out_ BOOLEAN *BackMapped);
 /* Gate 7: a nits level from Windows; IRQL <= APC_LEVEL. */
-NTSTATUS AppleDisplayJ813OwnerSetBrightness(_In_ ULONG Nits);
+NTSTATUS AppleDisplayDirectOwnerSetBrightness(_In_ ULONG Nits);
 /*
  * Gate 8 ('D13I'): vsync-paced, tear-free flips (failure model items 55-71).
  * AttachSurfaces maps the back buffer before the first swap (items 69, 70).
@@ -146,49 +146,49 @@ NTSTATUS AppleDisplayJ813OwnerSetBrightness(_In_ ULONG Nits);
  * STATUS_DEVICE_BUSY: the frame was skipped (item 56); STATUS_DEVICE_NOT_READY:
  * no flips (use the gate 7 path).
  */
-BOOLEAN AppleDisplayJ813OwnerFlipArmed(VOID);
-NTSTATUS AppleDisplayJ813OwnerFlipBegin(_In_opt_ const LONG *Damage,
+BOOLEAN AppleDisplayDirectOwnerFlipArmed(VOID);
+NTSTATUS AppleDisplayDirectOwnerFlipBegin(_In_opt_ const LONG *Damage,
                                         _Out_ ULONG *Index, _Out_ LONG *Copy,
                                         _Out_ BOOLEAN *CopyValid);
-VOID AppleDisplayJ813OwnerFlipCommit(_In_ BOOLEAN Drawn);
+VOID AppleDisplayDirectOwnerFlipCommit(_In_ BOOLEAN Drawn);
 /* PASSIVE_LEVEL. Stops the service thread and writes the final records. */
-VOID AppleDisplayJ813OwnerStop(VOID);
+VOID AppleDisplayDirectOwnerStop(VOID);
 /* Graceful normal lifecycle: exact POST restore plus all external token
  * unmaps, while service and completion delivery remain alive on BUSY. */
-NTSTATUS AppleDisplayJ813OwnerQuiesce(VOID);
-NTSTATUS AppleDisplayJ813OwnerTryStop(VOID);
+NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID);
+NTSTATUS AppleDisplayDirectOwnerTryStop(VOID);
 
 /*
  * IRQ-driven J813 DCP mailbox completion (AIC 779 -> GSIV 779).
  *
  * When ACPI\AURA8171 publishes a 3rd interrupt descriptor (GSIV 779,
- * dcp-mbox recv-not-empty), AppleAgxWddm calls AppleDisplayJ813IrqPrepare
+ * dcp-mbox recv-not-empty), AppleAgxWddm calls AppleDisplayDirectIrqPrepare
  * early in StartDevice (before GPU/DCP bring-up) so the DIRQL ISR always
  * drains the level-high ASC v4 I2A FIFO into a lockless 128-slot SPSC ring.
  * On older 2-IRQ UEFI tables, Prepare is not called and J813 falls back
  * seamlessly to its existing polling transport.
  */
-typedef NTSTATUS (*APPLE_DISPLAY_J813_SYNC_EXEC)(
+typedef NTSTATUS (*APPLE_DISPLAY_DIRECT_SYNC_EXEC)(
     _In_opt_ PVOID Context,
     _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
     _In_opt_ PVOID RoutineContext,
     _Out_ PBOOLEAN ReturnValue);
 
-NTSTATUS AppleDisplayJ813IrqPrepare(
-    _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
+NTSTATUS AppleDisplayDirectIrqPrepare(
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext);
-NTSTATUS AppleDisplayJ813IrqPrepareEx(
+NTSTATUS AppleDisplayDirectIrqPrepareEx(
     _In_ const struct asi_dcp_board_config *Board,
-    _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext);
-VOID AppleDisplayJ813IrqEnterRuntime(VOID);
-VOID AppleDisplayJ813IrqSilence(VOID);
-BOOLEAN AppleDisplayJ813IrqActive(VOID);
+VOID AppleDisplayDirectIrqEnterRuntime(VOID);
+VOID AppleDisplayDirectIrqSilence(VOID);
+BOOLEAN AppleDisplayDirectIrqActive(VOID);
 /* Callable at DIRQL from AgxwG17InterruptRoutine. Always drains I2A when
  * armed (or discards in silence state) so level-high AIC 779 can never storm. */
-BOOLEAN AppleDisplayJ813InterruptRoutine(_Out_opt_ BOOLEAN *WakeDpc);
+BOOLEAN AppleDisplayDirectInterruptRoutine(_Out_opt_ BOOLEAN *WakeDpc);
 /* Callable at DISPATCH_LEVEL (backup wakeup from AgxwDpcRoutine). */
-VOID AppleDisplayJ813DpcRoutine(VOID);
+VOID AppleDisplayDirectDpcRoutine(VOID);
 
 /*
  * J813 H17G DCP hardware cursor plane (32-bpp ARGB8888, up to 64x64 logical
@@ -196,13 +196,13 @@ VOID AppleDisplayJ813DpcRoutine(VOID);
  * window 0). Piggybacks on active primary flips (zero extra RPCs) and submits
  * coalesced standalone cursor swaps when DWM is idle.
  */
-BOOLEAN AppleDisplayJ813CursorReady(VOID);
-NTSTATUS AppleDisplayJ813CursorSetPosition(
+BOOLEAN AppleDisplayDirectCursorReady(VOID);
+NTSTATUS AppleDisplayDirectCursorSetPosition(
     _In_ INT X, _In_ INT Y, _In_ BOOLEAN Visible, _In_ BOOLEAN UpdatePosition);
-NTSTATUS AppleDisplayJ813CursorSetShape(
+NTSTATUS AppleDisplayDirectCursorSetShape(
     _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
     _In_ ULONG XHot, _In_ ULONG YHot);
-VOID AppleDisplayJ813CursorSetSourceVisible(_In_ BOOLEAN Visible);
+VOID AppleDisplayDirectCursorSetSourceVisible(_In_ BOOLEAN Visible);
 
 #endif

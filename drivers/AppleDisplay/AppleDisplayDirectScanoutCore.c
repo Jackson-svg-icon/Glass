@@ -4,32 +4,32 @@
 #endif
 #include "AppleDisplayDirectScanoutCore.h"
 #include <string.h>
-#define PAGE ASI_J813_SESSION_PAGE_SIZE
+#define PAGE ASI_DIRECT_SESSION_PAGE_SIZE
 #define WINDOW ((uint64_t)NTASI_DART_HANDOFF_TABLE_ENTRIES * PAGE)
 
-static struct asi_j813_external_surface *find(struct asi_j813_external *b,
+static struct asi_direct_external_surface *find(struct asi_direct_external *b,
                                               uint64_t token)
 {
     uint32_t i;
     if (token != 0)
-        for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
+        for (i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
             if (b->surfaces[i].token == token)
                 return &b->surfaces[i];
     return NULL;
 }
-static int healthy(const struct asi_j813_external *b)
+static int healthy(const struct asi_direct_external *b)
 {
-    const struct asi_j813_session *s = b->session;
+    const struct asi_direct_session *s = b->session;
     return s != NULL && s->started && !s->crashed && !s->dart_stopped &&
-           !s->dcpep.channel_dirty && !s->dart[ASI_J813_STREAM_SCANOUT].faulted;
+           !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
 }
-static void release_if_empty(struct asi_j813_external *b)
+static void release_if_empty(struct asi_direct_external *b)
 {
     uint32_t i;
     if (b->current != 0 || b->pending || b->cursor_pending || b->event_ready ||
         b->closed || (b->closing && !b->restore_issued))
         return;
-    for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
+    for (i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token != 0)
             return;
     b->session->scanout_prepare = NULL;
@@ -37,7 +37,7 @@ static void release_if_empty(struct asi_j813_external *b)
     b->session->scanout_opaque = NULL;
     b->active = 0;
 }
-static void event(struct asi_j813_external *b, uint32_t status)
+static void event(struct asi_direct_external *b, uint32_t status)
 {
     if (b->event_ready) {
         b->closed = 1;
@@ -56,7 +56,7 @@ static void event(struct asi_j813_external *b, uint32_t status)
 }
 static int prepare(void *opaque, uint32_t id)
 {
-    struct asi_j813_external *b = opaque;
+    struct asi_direct_external *b = opaque;
     if (b->internal_op) {
         if (b->internal_id != 0 || id == 0 || id <= b->last_id) {
             b->closed = 1;
@@ -84,8 +84,8 @@ static int prepare(void *opaque, uint32_t id)
 }
 static void completion(void *opaque, uint32_t id, int completed)
 {
-    struct asi_j813_external *b = opaque;
-    struct asi_j813_external_surface *old;
+    struct asi_direct_external *b = opaque;
+    struct asi_direct_external_surface *old;
     if (id == b->last_id) /* duplicate terminal notification */
         return;
     if (b->internal_op) {
@@ -126,29 +126,29 @@ static void completion(void *opaque, uint32_t id, int completed)
     b->generation++;
     event(b, APPLE_DISPLAY_PRESENT_COMPLETED);
 }
-void asi_j813_external_init(struct asi_j813_external *b)
+void asi_direct_external_init(struct asi_direct_external *b)
 {
     memset(b, 0, sizeof(*b));
     b->next_token = 1;
 }
-int asi_j813_external_acquire(struct asi_j813_external *b,
-    struct asi_j813_session *s, struct asi_j813_owner *o)
+int asi_direct_external_acquire(struct asi_direct_external *b,
+    struct asi_direct_session *s, struct asi_direct_owner *o)
 {
     int status;
     if (b == NULL || s == NULL || o == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (b->closing)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (b->active)
-        return healthy(b) && !b->closed ? 0 : ASI_J813_SESSION_ERR_STATE;
+        return healthy(b) && !b->closed ? 0 : ASI_DIRECT_SESSION_ERR_STATE;
     if (b->closed || !s->started || s->crashed || s->dart_stopped ||
         s->dcpep.channel_dirty || s->scanout_opaque != NULL ||
         !o->panel_on || !o->surface_attached || !o->attach.completed ||
         o->flip.drawing || o->flip.degraded || o->first_failure_kind != 0)
-        return ASI_J813_SESSION_ERR_STATE;
-    status = asi_j813_owner_flip_settle(o, s);
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    status = asi_direct_owner_flip_settle(o, s);
     if (status != 0 || o->flip.in_flight)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     b->session = s;
     b->inherited = o->surface;
     b->last_id = s->client.last_swap_id;
@@ -158,39 +158,39 @@ int asi_j813_external_acquire(struct asi_j813_external *b,
     s->scanout_event = completion;
     return 0;
 }
-int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
+int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages,
     uint32_t count, uint32_t width, uint32_t height, uint32_t stride,
     uint32_t format, uint64_t *token, uint64_t *dva)
 {
-    struct asi_j813_external_surface *f = NULL;
+    struct asi_direct_external_surface *f = NULL;
     struct ntasi_dart_handoff_runtime *dart;
-    struct asi_j813_stream_context *sc;
+    struct asi_direct_stream_context *sc;
     uint64_t bytes, base = 0, pte;
     uint32_t i, done = 0;
     int status = NTASI_DART_HANDOFF_ERR_CAPACITY;
     if (b == NULL || token == NULL || dva == NULL || pages == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     *token = *dva = 0;
     bytes = (uint64_t)stride * height;
     if (!b->active || b->closed || b->closing || !healthy(b))
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
          format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
         width != b->inherited.width || height != b->inherited.height ||
         stride != b->inherited.stride || width == 0 || height == 0 ||
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
         (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
-        { release_if_empty(b); return ASI_J813_SESSION_ERR_ARGUMENT; }
+        { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
     for (i = 0; i < count; i++)
         if (pages[i] == 0 || ntasi_dart_pte_encode(&ntasi_dart_params_t8110,
                 pages[i], 0, &pte) != NTASI_DART_OK)
-            { release_if_empty(b); return ASI_J813_SESSION_ERR_ARGUMENT; }
-    for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
+            { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    for (i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token == 0) { f = &b->surfaces[i]; break; }
     if (f == NULL)
-        return ASI_J813_SESSION_ERR_BUSY;
-    dart = &b->session->dart[ASI_J813_STREAM_SCANOUT];
-    sc = &b->session->streams[ASI_J813_STREAM_SCANOUT];
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    dart = &b->session->dart[ASI_DIRECT_STREAM_SCANOUT];
+    sc = &b->session->streams[ASI_DIRECT_STREAM_SCANOUT];
     for (i = 0; i < dart->window_count; i++) {
         base = dart->iova_base + (uint64_t)i * WINDOW;
         if ((b->session->live_slots & (UINT32_C(1) << i)) == 0 &&
@@ -202,7 +202,7 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     }
     if (status != 0) {
         release_if_empty(b);
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     }
     memset(f, 0, sizeof(*f));
     f->token = b->next_token++;
@@ -210,8 +210,8 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
     f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
-                       ? ASI_J813_SCANOUT_L10R
-                       : ASI_J813_SCANOUT_BGRA8;
+                       ? ASI_DIRECT_SCANOUT_L10R
+                       : ASI_DIRECT_SCANOUT_BGRA8;
     f->fb.colorspace = 0u;
     f->fb.xfer_func = 0u;
     f->fb.edr_headroom_x1000 = 0u;
@@ -238,30 +238,30 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     if (status != 0 && f->mapped == 0) {
         memset(f, 0, sizeof(*f));
         release_if_empty(b);
-        return ASI_J813_SESSION_ERR_SCANOUT;
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
     }
     /* Failure with ownership is deliberately not rolled back invisibly. */
     f->ready = status == 0;
     *token = f->token;
     *dva = base;
-    return status == 0 ? 0 : ASI_J813_SESSION_ERR_BUSY;
+    return status == 0 ? 0 : ASI_DIRECT_SESSION_ERR_BUSY;
 }
-static int settle_cursor(struct asi_j813_external *b)
+static int settle_cursor(struct asi_direct_external *b)
 {
-    struct asi_j813_session *s = b->session;
+    struct asi_direct_session *s = b->session;
     uint64_t deadline;
     uint32_t quiet = 0;
 
     if (!b->cursor_pending)
         return 0;
     if (!healthy(b) || b->closed)
-        return ASI_J813_SESSION_ERR_STATE;
-    deadline = s->ops.now_us(s->opaque) + ASI_J813_SWAP_COMPLETE_US;
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    deadline = s->ops.now_us(s->opaque) + ASI_DIRECT_SWAP_COMPLETE_US;
     while (b->cursor_pending && !b->closed && healthy(b) &&
            s->ops.now_us(s->opaque) < deadline) {
         uint32_t handled = 0;
-        int status = asi_j813_session_service(s, 64, &handled);
-        if (status != ASI_J813_SESSION_OK)
+        int status = asi_direct_session_service(s, 64, &handled);
+        if (status != ASI_DIRECT_SESSION_OK)
             return status;
         if (!b->cursor_pending)
             break;
@@ -273,62 +273,62 @@ static int settle_cursor(struct asi_j813_external *b)
         }
     }
     return (!b->cursor_pending && !b->closed && healthy(b))
-               ? ASI_J813_SESSION_OK
-               : ASI_J813_SESSION_ERR_BUSY;
+               ? ASI_DIRECT_SESSION_OK
+               : ASI_DIRECT_SESSION_ERR_BUSY;
 }
-int asi_j813_external_settle_cursor(struct asi_j813_external *b)
+int asi_direct_external_settle_cursor(struct asi_direct_external *b)
 {
     if (b == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     return settle_cursor(b);
 }
-int asi_j813_external_set_surface_color(struct asi_j813_external *b,
+int asi_direct_external_set_surface_color(struct asi_direct_external *b,
     uint64_t token, uint8_t colorspace, uint8_t xfer_func,
     uint32_t edr_headroom_x1000)
 {
-    struct asi_j813_external_surface *f;
+    struct asi_direct_external_surface *f;
     if (b == NULL || token == 0)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->active || b->closed || !healthy(b))
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     f = find(b, token);
     if (f == NULL || !f->ready)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     f->fb.colorspace = colorspace;
     f->fb.xfer_func = xfer_func;
     f->fb.edr_headroom_x1000 = edr_headroom_x1000;
     return 0;
 }
-int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
+int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
     uint32_t nits, uint32_t *swap_id)
 {
-    struct asi_j813_external_surface *f;
-    struct asi_j813_swap_result r;
+    struct asi_direct_external_surface *f;
+    struct asi_direct_swap_result r;
     int status;
     if (b == NULL || swap_id == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     *swap_id = 0;
     if (!b->active || b->closed || !healthy(b))
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (b->closing && token != 0)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->cursor_pending) {
         status = settle_cursor(b);
-        if (status != ASI_J813_SESSION_OK)
+        if (status != ASI_DIRECT_SESSION_OK)
             return status;
     }
     f = find(b, token);
     if (token != 0 && (f == NULL || !f->ready))
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     b->pending = 1;
     b->pending_id = 0;
     b->previous = b->current;
     b->target = token;
     b->published_id = swap_id;
     if (f != NULL) f->retired = 0;
-    status = asi_j813_session_present_scanout(b->session,
+    status = asi_direct_session_present_scanout(b->session,
         f != NULL ? &f->fb : &b->inherited, nits, &r);
     b->published_id = NULL;
     if (!b->pending) /* exact reentrant D590 wins */
@@ -357,42 +357,42 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
     }
     return status;
 }
-int asi_j813_external_retired(struct asi_j813_external *b, uint64_t token,
+int asi_direct_external_retired(struct asi_direct_external *b, uint64_t token,
     uint32_t *retired)
 {
-    struct asi_j813_external_surface *f;
+    struct asi_direct_external_surface *f;
     if (b == NULL || retired == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     *retired = 0;
     f = find(b, token);
-    if (f == NULL) return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (f == NULL) return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     *retired = f->retired && token != b->current &&
         (!b->pending || (token != b->previous && token != b->target));
     return 0;
 }
-int asi_j813_external_unmap(struct asi_j813_external *b, uint64_t token)
+int asi_direct_external_unmap(struct asi_direct_external *b, uint64_t token)
 {
-    struct asi_j813_external_surface *f;
-    struct asi_j813_stream_context *sc;
+    struct asi_direct_external_surface *f;
+    struct asi_direct_stream_context *sc;
     uint32_t retired;
     int status;
-    if (asi_j813_external_retired(b, token, &retired) != 0)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
-    if (!retired || !healthy(b)) return ASI_J813_SESSION_ERR_BUSY;
+    if (asi_direct_external_retired(b, token, &retired) != 0)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!retired || !healthy(b)) return ASI_DIRECT_SESSION_ERR_BUSY;
     f = find(b, token);
-    sc = &b->session->streams[ASI_J813_STREAM_SCANOUT];
+    sc = &b->session->streams[ASI_DIRECT_STREAM_SCANOUT];
     sc->range_first = f->fb.iova;
     sc->range_last = f->fb.iova + f->mapped - 1u;
     sc->range_pending = 1;
     status = ntasi_dart_handoff_unmap(
-        &b->session->dart[ASI_J813_STREAM_SCANOUT], f->fb.iova, f->mapped);
+        &b->session->dart[ASI_DIRECT_STREAM_SCANOUT], f->fb.iova, f->mapped);
     sc->range_pending = 0;
-    if (status != 0) return ASI_J813_SESSION_ERR_BUSY;
+    if (status != 0) return ASI_DIRECT_SESSION_ERR_BUSY;
     memset(f, 0, sizeof(*f));
     release_if_empty(b);
     return 0;
 }
-int asi_j813_external_event(struct asi_j813_external *b,
+int asi_direct_external_event(struct asi_direct_external *b,
     struct apple_display_present_completion *out)
 {
     if (!b->event_ready) return 0;
@@ -402,24 +402,24 @@ int asi_j813_external_event(struct asi_j813_external *b,
     return 1;
 }
 
-static int settle_pending(struct asi_j813_external *b)
+static int settle_pending(struct asi_direct_external *b)
 {
-    struct asi_j813_session *s = b->session;
+    struct asi_direct_session *s = b->session;
     uint64_t deadline;
     uint32_t quiet = 0;
 
     if (!b->pending && !b->cursor_pending)
         return 0;
     if (!healthy(b) || b->closed)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (b->cursor_pending)
         return settle_cursor(b);
-    deadline = s->ops.now_us(s->opaque) + ASI_J813_SWAP_COMPLETE_US;
+    deadline = s->ops.now_us(s->opaque) + ASI_DIRECT_SWAP_COMPLETE_US;
     while (b->pending && !b->closed && healthy(b) &&
            s->ops.now_us(s->opaque) < deadline) {
         uint32_t handled = 0;
-        int status = asi_j813_session_service(s, 64, &handled);
-        if (status != ASI_J813_SESSION_OK)
+        int status = asi_direct_session_service(s, 64, &handled);
+        if (status != ASI_DIRECT_SESSION_OK)
             return status;
         if (!b->pending)
             break;
@@ -431,30 +431,30 @@ static int settle_pending(struct asi_j813_external *b)
         }
     }
     return (!b->pending && !b->closed && healthy(b))
-               ? ASI_J813_SESSION_OK
-               : ASI_J813_SESSION_ERR_BUSY;
+               ? ASI_DIRECT_SESSION_OK
+               : ASI_DIRECT_SESSION_ERR_BUSY;
 }
 
-static const struct asi_j813_scanout *active_surface(
-    struct asi_j813_external *b, const struct asi_j813_owner *o)
+static const struct asi_direct_scanout *active_surface(
+    struct asi_direct_external *b, const struct asi_direct_owner *o)
 {
-    struct asi_j813_external_surface *f = find(b, b->current);
+    struct asi_direct_external_surface *f = find(b, b->current);
     if (f != NULL && f->ready)
         return &f->fb;
     return o->surface_attached ? &o->surface : &b->inherited;
 }
 
-int asi_j813_external_set_brightness(struct asi_j813_external *b,
-    struct asi_j813_owner *o, uint32_t nits)
+int asi_direct_external_set_brightness(struct asi_direct_external *b,
+    struct asi_direct_owner *o, uint32_t nits)
 {
-    struct asi_j813_swap_result result;
-    const struct asi_j813_scanout *fb;
+    struct asi_direct_swap_result result;
+    const struct asi_direct_scanout *fb;
     int status;
 
     if (b == NULL || o == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->active || b->closed || b->closing || !healthy(b))
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (nits == 0)
         nits = 1;
     if (nits > b->session->board->panel_max_nits)
@@ -463,11 +463,11 @@ int asi_j813_external_set_brightness(struct asi_j813_external *b,
     if (!o->panel_on) {
         o->saved_nits = nits;
         o->brightness_deferred++;
-        o->last_brightness_status = ASI_J813_SESSION_OK;
-        return ASI_J813_SESSION_OK;
+        o->last_brightness_status = ASI_DIRECT_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     }
     status = settle_pending(b);
-    if (status != ASI_J813_SESSION_OK) {
+    if (status != ASI_DIRECT_SESSION_OK) {
         o->brightness_failures++;
         o->last_brightness_status = status;
         return status;
@@ -476,19 +476,19 @@ int asi_j813_external_set_brightness(struct asi_j813_external *b,
     b->internal_op = 1;
     b->internal_id = 0;
     b->internal_done = 0;
-    status = asi_j813_session_present_scanout(b->session, fb, nits, &result);
-    if (status == ASI_J813_SESSION_OK && !b->internal_done) {
-        (void)asi_j813_session_wait_swap(b->session, &result,
-                                         ASI_J813_SWAP_COMPLETE_US);
+    status = asi_direct_session_present_scanout(b->session, fb, nits, &result);
+    if (status == ASI_DIRECT_SESSION_OK && !b->internal_done) {
+        (void)asi_direct_session_wait_swap(b->session, &result,
+                                         ASI_DIRECT_SWAP_COMPLETE_US);
     }
-    if (status == ASI_J813_SESSION_OK && !b->internal_done && result.submitted) {
+    if (status == ASI_DIRECT_SESSION_OK && !b->internal_done && result.submitted) {
         b->closed = 1;
-        status = ASI_J813_SESSION_ERR_BUSY;
+        status = ASI_DIRECT_SESSION_ERR_BUSY;
     }
     b->internal_op = 0;
     b->internal_id = 0;
     b->internal_done = 0;
-    if (status == ASI_J813_SESSION_OK) {
+    if (status == ASI_DIRECT_SESSION_OK) {
         o->saved_nits = nits;
         o->brightness_sets++;
         o->late_seen = b->session->late_submits_accepted;
@@ -499,31 +499,31 @@ int asi_j813_external_set_brightness(struct asi_j813_external *b,
     return status;
 }
 
-int asi_j813_external_panel_power(struct asi_j813_external *b,
-    struct asi_j813_owner *o, struct asi_j813_gate *g, int on)
+int asi_direct_external_panel_power(struct asi_direct_external *b,
+    struct asi_direct_owner *o, struct asi_direct_gate *g, int on)
 {
-    struct asi_j813_session *s;
+    struct asi_direct_session *s;
     int status;
 
     if (b == NULL || o == NULL || g == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (on)
         o->d0_requests++;
     else
         o->d3_requests++;
     if (!b->active || b->closed || b->closing || !healthy(b)) {
-        o->last_status = ASI_J813_SESSION_ERR_STATE;
+        o->last_status = ASI_DIRECT_SESSION_ERR_STATE;
         return o->last_status;
     }
     s = b->session;
     if ((on != 0) == (o->panel_on != 0) &&
         o->late_seen == s->late_submits_accepted) {
         o->redundant_requests++;
-        o->last_status = ASI_J813_SESSION_OK;
-        return ASI_J813_SESSION_OK;
+        o->last_status = ASI_DIRECT_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
     }
     status = settle_pending(b);
-    if (status != ASI_J813_SESSION_OK) {
+    if (status != ASI_DIRECT_SESSION_OK) {
         o->last_status = status;
         return status;
     }
@@ -536,7 +536,7 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
                 level = s->last_millinits / 1000u;
         }
         if (level == 0)
-            level = ASI_J813_RESTORE_DEFAULT_NITS;
+            level = ASI_DIRECT_RESTORE_DEFAULT_NITS;
         if (level > s->board->panel_max_nits)
             level = s->board->panel_max_nits;
 
@@ -550,20 +550,20 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         b->internal_op = 1;
         b->internal_id = 0;
         b->internal_done = 0;
-        status = asi_j813_session_blank(s, &g->sleep.blank);
-        if (status == ASI_J813_SESSION_OK && !b->internal_done) {
-            (void)asi_j813_session_wait_swap(s, &g->sleep.blank,
-                                             ASI_J813_SWAP_COMPLETE_US);
+        status = asi_direct_session_blank(s, &g->sleep.blank);
+        if (status == ASI_DIRECT_SESSION_OK && !b->internal_done) {
+            (void)asi_direct_session_wait_swap(s, &g->sleep.blank,
+                                             ASI_DIRECT_SWAP_COMPLETE_US);
         }
-        if (status == ASI_J813_SESSION_OK && !b->internal_done &&
+        if (status == ASI_DIRECT_SESSION_OK && !b->internal_done &&
             g->sleep.blank.submitted) {
             b->closed = 1;
-            status = ASI_J813_SESSION_ERR_BUSY;
+            status = ASI_DIRECT_SESSION_ERR_BUSY;
         }
         b->internal_op = 0;
         b->internal_id = 0;
         b->internal_done = 0;
-        if (status != ASI_J813_SESSION_OK) {
+        if (status != ASI_DIRECT_SESSION_OK) {
             s->window = &o->on_window;
             o->blank_failures++;
             o->last_status = status;
@@ -573,10 +573,10 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         o->panel_on = 0;
         o->blanks++;
     } else {
-        const struct asi_j813_scanout *fb = active_surface(b, o);
+        const struct asi_direct_scanout *fb = active_surface(b, o);
         uint32_t level = o->saved_nits;
         if (level == 0)
-            level = ASI_J813_RESTORE_DEFAULT_NITS;
+            level = ASI_DIRECT_RESTORE_DEFAULT_NITS;
         if (level > s->board->panel_max_nits)
             level = s->board->panel_max_nits;
 
@@ -586,20 +586,20 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         b->internal_op = 1;
         b->internal_id = 0;
         b->internal_done = 0;
-        status = asi_j813_session_present_scanout(s, fb, level, &g->sleep.restore);
-        if (status == ASI_J813_SESSION_OK && !b->internal_done) {
-            (void)asi_j813_session_wait_swap(s, &g->sleep.restore,
-                                             ASI_J813_SWAP_COMPLETE_US);
+        status = asi_direct_session_present_scanout(s, fb, level, &g->sleep.restore);
+        if (status == ASI_DIRECT_SESSION_OK && !b->internal_done) {
+            (void)asi_direct_session_wait_swap(s, &g->sleep.restore,
+                                             ASI_DIRECT_SWAP_COMPLETE_US);
         }
-        if (status == ASI_J813_SESSION_OK && !b->internal_done &&
+        if (status == ASI_DIRECT_SESSION_OK && !b->internal_done &&
             g->sleep.restore.submitted) {
             b->closed = 1;
-            status = ASI_J813_SESSION_ERR_BUSY;
+            status = ASI_DIRECT_SESSION_ERR_BUSY;
         }
         b->internal_op = 0;
         b->internal_id = 0;
         b->internal_done = 0;
-        if (status != ASI_J813_SESSION_OK) {
+        if (status != ASI_DIRECT_SESSION_OK) {
             s->window = &o->off_window;
             o->restore_failures++;
             o->last_status = status;
@@ -609,39 +609,39 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         o->restores++;
     }
     o->last_change_us = s->ops.now_us(s->opaque) - s->start_us;
-    o->last_status = ASI_J813_SESSION_OK;
+    o->last_status = ASI_DIRECT_SESSION_OK;
     o->late_seen = s->late_submits_accepted;
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_external_cursor_present(struct asi_j813_external *b,
-    const struct asi_j813_owner *o, uint32_t *submit_ret_out)
+int asi_direct_external_cursor_present(struct asi_direct_external *b,
+    const struct asi_direct_owner *o, uint32_t *submit_ret_out)
 {
-    struct asi_j813_swap_result r;
-    const struct asi_j813_scanout *fb;
+    struct asi_direct_swap_result r;
+    const struct asi_direct_scanout *fb;
     uint32_t level;
     int status;
 
     if (submit_ret_out != NULL)
         *submit_ret_out = 0u;
     if (b == NULL || o == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->active || b->closed || b->closing || !healthy(b) || !o->panel_on)
-        return ASI_J813_SESSION_ERR_STATE;
+        return ASI_DIRECT_SESSION_ERR_STATE;
     if (b->pending || b->cursor_pending || b->event_ready || b->internal_op)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     fb = active_surface(b, o);
-    level = o->saved_nits != 0u ? o->saved_nits : ASI_J813_RESTORE_DEFAULT_NITS;
+    level = o->saved_nits != 0u ? o->saved_nits : ASI_DIRECT_RESTORE_DEFAULT_NITS;
     if (level > b->session->board->panel_max_nits)
         level = b->session->board->panel_max_nits;
     b->cursor_pending = 1;
     b->cursor_id = 0;
-    status = asi_j813_session_present_scanout(b->session, fb, level, &r);
+    status = asi_direct_session_present_scanout(b->session, fb, level, &r);
     if (submit_ret_out != NULL)
         *submit_ret_out = r.submit_ret;
     if (!b->cursor_pending) /* reentrant D590 already completed it */
-        return ASI_J813_SESSION_OK;
-    if (b->cursor_id == 0 || status != ASI_J813_SESSION_OK) {
+        return ASI_DIRECT_SESSION_OK;
+    if (b->cursor_id == 0 || status != ASI_DIRECT_SESSION_OK) {
         if (b->cursor_id == 0 || r.submit_ret != 0) {
             /* No A408 submitted, or syntactically rejected by firmware: leave
              * primary scanout healthy and un-poisoned. */
@@ -650,21 +650,21 @@ int asi_j813_external_cursor_present(struct asi_j813_external *b,
         } else {
             b->closed = 1;
         }
-        return status != 0 ? status : ASI_J813_SESSION_ERR_SWAP;
+        return status != 0 ? status : ASI_DIRECT_SESSION_ERR_SWAP;
     }
-    return ASI_J813_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
 }
 
-int asi_j813_external_quiesce(struct asi_j813_external *b,
-    struct asi_j813_session *s, struct asi_j813_owner *o)
+int asi_direct_external_quiesce(struct asi_direct_external *b,
+    struct asi_direct_session *s, struct asi_direct_owner *o)
 {
     int status;
     if (b == NULL || s == NULL || o == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->closing) {
         /* This also settles the final DOD flip before its state is frozen. */
-        status = asi_j813_external_acquire(b, s, o);
-        if (status != 0) return ASI_J813_SESSION_ERR_BUSY;
+        status = asi_direct_external_acquire(b, s, o);
+        if (status != 0) return ASI_DIRECT_SESSION_ERR_BUSY;
         b->closing = 1;
         /* o->surface may be the DOD back buffer. NULL restore for shutdown
          * must instead name the permanently mapped POST buffer0. */
@@ -673,47 +673,47 @@ int asi_j813_external_quiesce(struct asi_j813_external *b,
                                               : o->surface_physical;
     }
     if (b->closed || !healthy(b))
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->restore_complete) return 0;
-    if (b->cursor_pending && settle_cursor(b) != ASI_J813_SESSION_OK)
-        return ASI_J813_SESSION_ERR_BUSY;
+    if (b->cursor_pending && settle_cursor(b) != ASI_DIRECT_SESSION_OK)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     if (!b->restore_issued) {
         uint32_t level = o->saved_nits != 0 ? o->saved_nits
-                                            : ASI_J813_RESTORE_DEFAULT_NITS;
+                                            : ASI_DIRECT_RESTORE_DEFAULT_NITS;
         if (level > b->session->board->panel_max_nits)
             level = b->session->board->panel_max_nits;
         b->restore_generation = b->generation;
         b->restore_issued = 1;
         /* Publish once before A408. Failure never authorizes a blind retry;
          * only the same exact completion may resolve this transaction. */
-        status = asi_j813_external_present(b, 0, level, &b->restore_id);
-        if (status != 0) return ASI_J813_SESSION_ERR_BUSY;
+        status = asi_direct_external_present(b, 0, level, &b->restore_id);
+        if (status != 0) return ASI_DIRECT_SESSION_ERR_BUSY;
     }
     if (b->pending || b->event_ready || b->restore_id == 0 ||
         b->last_id != b->restore_id || b->current != 0 ||
         b->generation != b->restore_generation + 1u)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     o->panel_on = 1;
     b->restore_complete = 1;
     return 0;
 }
 
-int asi_j813_external_stop_ready(struct asi_j813_external *b,
-    struct asi_j813_owner *o)
+int asi_direct_external_stop_ready(struct asi_direct_external *b,
+    struct asi_direct_owner *o)
 {
     uint32_t i;
     if (b == NULL || o == NULL)
-        return ASI_J813_SESSION_ERR_ARGUMENT;
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->closing || !b->restore_complete || b->closed || !healthy(b) ||
         b->current != 0 || b->pending || b->cursor_pending || b->event_ready)
-        return ASI_J813_SESSION_ERR_BUSY;
-    for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    for (i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token != 0)
-            return ASI_J813_SESSION_ERR_BUSY;
+            return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->active || b->session->scanout_opaque != NULL)
-        return ASI_J813_SESSION_ERR_BUSY;
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     /* Exact POST completion already occurred; no second legacy flip_disable
      * RPC (whose old best-effort wait is not a retirement proof) is needed. */
     o->flip.front = 0;

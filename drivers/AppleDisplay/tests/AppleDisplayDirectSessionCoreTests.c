@@ -10,7 +10,7 @@
  * indexed by DVA bits 35:25, then the leaf by 24:14, as the boot-56 probe
  * walked the real tables, including the subpage window), and records a
  * violation for every rule in
- * tests/J813-SESSION-FAILURE-MODEL.md. Physical pages are scattered and sit
+ * tests/DIRECT-SESSION-FAILURE-MODEL.md. Physical pages are scattered and sit
  * above bit 40, like Windows MDL pages on J813.
  *
  * Every mailbox word is written to a transcript (argv[1] directory, if given)
@@ -108,13 +108,13 @@ static struct sim {
     unsigned tables_allocated;
     unsigned released_handed;
     /* DART: the TTBR root table of each stream, which the driver gets. */
-    uint64_t *root[ASI_J813_STREAM_COUNT];
-    uint64_t root_pa[ASI_J813_STREAM_COUNT];
-    uint64_t root_before[ASI_J813_STREAM_COUNT][ASI_J813_ROOT_ENTRIES];
+    uint64_t *root[ASI_DIRECT_STREAM_COUNT];
+    uint64_t root_pa[ASI_DIRECT_STREAM_COUNT];
+    uint64_t root_before[ASI_DIRECT_STREAM_COUNT][ASI_DIRECT_ROOT_ENTRIES];
     uint64_t *iboot_leaf[8];
     uint64_t iboot_leaf_copy[8][2048];
     unsigned iboot_leaf_count;
-    unsigned invalidations[ASI_J813_STREAM_COUNT];
+    unsigned invalidations[ASI_DIRECT_STREAM_COUNT];
     unsigned invalidate_bad_sid;
     /* mailbox */
     struct { uint64_t payload; uint32_t ep; } q[QUEUE];
@@ -190,7 +190,7 @@ static struct sim {
     uint32_t range_log[2048][2];
     unsigned range_writes, range_calls, range_reads;
     unsigned whole_sid0_calls;
-    struct asi_j813_dart_snapshot dart_state;
+    struct asi_direct_dart_snapshot dart_state;
     /* Rulings E, F: a range command that never completes (1-based call),
      * a whole-stream sid-0 flush that never completes, a DART record that
      * changes after the given range command. */
@@ -430,24 +430,24 @@ static void sim_reset(const struct scenario *sc)
     async_head = async_tail = 0;
     sim.next_swap_id = 0x40;
     carve_cursor = 0;
-    for (unsigned s = 0; s < ASI_J813_STREAM_COUNT; s++) {
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
         sim.root[s] = carve_table(&sim.root_pa[s]);
     }
     /* Probe of boot 56: FB shared by stream 23 and 0; DCP-private runs. */
-    iboot_map(ASI_J813_STREAM_DCP, FB_IOVA, FB_PA, 0x3f70000);
-    iboot_map(ASI_J813_STREAM_SCANOUT, FB_IOVA, FB_PA, 0x3f70000);
-    iboot_map(ASI_J813_STREAM_DCP, CRASHLOG_IOVA, CRASHLOG_PA, 0x4000);
-    iboot_map(ASI_J813_STREAM_DCP, OSLOG_IOVA, OSLOG_PA, 0x8000);
-    iboot_map(ASI_J813_STREAM_DCP, UINT64_C(0x10006000000),
+    iboot_map(ASI_DIRECT_STREAM_DCP, FB_IOVA, FB_PA, 0x3f70000);
+    iboot_map(ASI_DIRECT_STREAM_SCANOUT, FB_IOVA, FB_PA, 0x3f70000);
+    iboot_map(ASI_DIRECT_STREAM_DCP, CRASHLOG_IOVA, CRASHLOG_PA, 0x4000);
+    iboot_map(ASI_DIRECT_STREAM_DCP, OSLOG_IOVA, OSLOG_PA, 0x8000);
+    iboot_map(ASI_DIRECT_STREAM_DCP, UINT64_C(0x10006000000),
               UINT64_C(0x100002e0000), 0x8000); /* slot 3 */
-    iboot_map(ASI_J813_STREAM_PIODMA, UINT64_C(0x10000400000),
+    iboot_map(ASI_DIRECT_STREAM_PIODMA, UINT64_C(0x10000400000),
               UINT64_C(0x100002f0000), 0x4000);
     map_page(CRASHLOG_PA, page_alloc(PAGE));
     map_page(OSLOG_PA, page_alloc(PAGE));
     map_page(OSLOG_PA + PAGE, page_alloc(PAGE));
     if (sc->busy_arena_stream >= 0)
         sim.root[sc->busy_arena_stream][6] = make_table(CARVE_PA + 0x100000);
-    for (unsigned s = 0; s < ASI_J813_STREAM_COUNT; s++)
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++)
         memcpy(sim.root_before[s], sim.root[s], sizeof(sim.root_before[s]));
     for (unsigned i = 0; i < sim.iboot_leaf_count; i++)
         memcpy(sim.iboot_leaf_copy[i], sim.iboot_leaf[i], PAGE);
@@ -926,14 +926,14 @@ static void storm_check(unsigned i, const uint8_t *out)
         if (get64(out) != 0 || get64(out + 16) != 0x5000 || sim.d451_id == 0 ||
             sim.d451_dva < ASI_J813_ARENA_BASE ||
             sim.d451_dva >= ASI_J813_ARENA_BASE + ASI_J813_ARENA_LENGTH ||
-            !range_mapped_ram(ASI_J813_STREAM_DCP, sim.d451_dva, 0x8000) ||
-            translate(ASI_J813_STREAM_PIODMA, sim.d451_dva, &pa) == 0)
+            !range_mapped_ram(ASI_DIRECT_STREAM_DCP, sim.d451_dva, 0x8000) ||
+            translate(ASI_DIRECT_STREAM_PIODMA, sim.d451_dva, &pa) == 0)
             violation("D451 buffer wrong");
         else if (dma(0, sim.d451_dva, buf, sizeof(buf), 0) == 0 &&
                  memcmp(buf, zero, sizeof(buf)) != 0)
             violation("D451 buffer not zeroed");
-        (void)translate(ASI_J813_STREAM_DCP, sim.d451_dva, &sim.d451_pa[0]);
-        (void)translate(ASI_J813_STREAM_DCP, sim.d451_dva + PAGE,
+        (void)translate(ASI_DIRECT_STREAM_DCP, sim.d451_dva, &sim.d451_pa[0]);
+        (void)translate(ASI_DIRECT_STREAM_DCP, sim.d451_dva + PAGE,
                         &sim.d451_pa[1]);
         sim.d451_checked = 1;
         break;
@@ -941,8 +941,8 @@ static void storm_check(unsigned i, const uint8_t *out)
     case 11: { /* D201: same pages at the same DVA in stream 16 */
         uint64_t a = 0, b = 0;
         if (get32(out) != sim.d451_id || get64(out + 4) != sim.d451_dva ||
-            translate(ASI_J813_STREAM_PIODMA, sim.d451_dva, &a) != 0 ||
-            translate(ASI_J813_STREAM_PIODMA, sim.d451_dva + PAGE, &b) != 0 ||
+            translate(ASI_DIRECT_STREAM_PIODMA, sim.d451_dva, &a) != 0 ||
+            translate(ASI_DIRECT_STREAM_PIODMA, sim.d451_dva + PAGE, &b) != 0 ||
             a != sim.d451_pa[0] || b != sim.d451_pa[1])
             violation("D201 PIODMA mapping wrong");
         sim.d201_checked = 1;
@@ -952,7 +952,7 @@ static void storm_check(unsigned i, const uint8_t *out)
         sim.d452_dva = get64(out);
         sim.d452_id = get32(out + 16);
         if (sim.d452_id == 0 ||
-            translate(ASI_J813_STREAM_DCP, sim.d452_dva, &pa) != 0 ||
+            translate(ASI_DIRECT_STREAM_DCP, sim.d452_dva, &pa) != 0 ||
             pa != UINT64_C(0x286e02000) || get64(out + 8) != 0x1000)
             violation("D452 mapping wrong (pa 0x%llx)", (unsigned long long)pa);
         sim.d452_checked = 1;
@@ -960,18 +960,18 @@ static void storm_check(unsigned i, const uint8_t *out)
     }
     case 13:
         if (out[0] != 1 ||
-            translate(ASI_J813_STREAM_DCP, sim.d452_dva, &pa) == 0)
+            translate(ASI_DIRECT_STREAM_DCP, sim.d452_dva, &pa) == 0)
             violation("D454 left the register mapping in place");
         sim.d454_452_checked = 1;
         break;
     case 14:
-        if (translate(ASI_J813_STREAM_PIODMA, sim.d451_dva, &pa) == 0)
+        if (translate(ASI_DIRECT_STREAM_PIODMA, sim.d451_dva, &pa) == 0)
             violation("D202 left the PIODMA mapping in place");
         sim.d202_checked = 1;
         break;
     case 15:
         if (out[0] != 1 ||
-            translate(ASI_J813_STREAM_DCP, sim.d451_dva, &pa) == 0)
+            translate(ASI_DIRECT_STREAM_DCP, sim.d451_dva, &pa) == 0)
             violation("D454 left the buffer mapped");
         sim.d454_451_checked = 1;
         break;
@@ -1200,11 +1200,11 @@ static void check_restore(const uint8_t *r, uint32_t *nits)
          * 8's back buffer), through sid 0. */
         uint64_t base = 0, first = 0;
 
-        (void)translate(ASI_J813_STREAM_SCANOUT, iova, &first);
+        (void)translate(ASI_DIRECT_STREAM_SCANOUT, iova, &first);
         base = first == BACK_PA ? BACK_PA : SHADOW_PA;
         for (uint64_t off = 0; off < (uint64_t)FB_STRIDE * FB_H; off += PAGE) {
             uint64_t page_pa = 0;
-            if (translate(ASI_J813_STREAM_SCANOUT, iova + off, &page_pa) != 0 ||
+            if (translate(ASI_DIRECT_STREAM_SCANOUT, iova + off, &page_pa) != 0 ||
                 page_pa != ((iova == ext_expected[0].dva ||
                              iova == ext_expected[1].dva) ?
                     ext_expected[iova == ext_expected[0].dva ? 0 : 1]
@@ -1218,7 +1218,7 @@ static void check_restore(const uint8_t *r, uint32_t *nits)
             if (ext_expected[k].dva != 0 && iova == ext_expected[k].dva) {
                 for (uint32_t page = 0; page < EXT_PAGES; page++) {
                     uint64_t page_pa = 0;
-                    CHECK(translate(ASI_J813_STREAM_SCANOUT,
+                    CHECK(translate(ASI_DIRECT_STREAM_SCANOUT,
                               iova + (uint64_t)page * PAGE, &page_pa) == 0);
                     const uint32_t *words = (const uint32_t *)(const void *)
                         host_of(page_pa);
@@ -1248,8 +1248,8 @@ static void check_restore(const uint8_t *r, uint32_t *nits)
         violation("restore nits %f", v);
     /* The scanout reads the surface through stream 0. */
     if (sim.last_kind == 1 &&
-        (translate(ASI_J813_STREAM_SCANOUT, FB_IOVA, &pa) != 0 || pa != FB_PA ||
-        translate(ASI_J813_STREAM_SCANOUT,
+        (translate(ASI_DIRECT_STREAM_SCANOUT, FB_IOVA, &pa) != 0 || pa != FB_PA ||
+        translate(ASI_DIRECT_STREAM_SCANOUT,
                   FB_IOVA + (uint64_t)FB_STRIDE * FB_H - 1u, &last) != 0))
         violation("restore surface not mapped in stream 0");
     sim.restore_checked = 1;
@@ -1320,7 +1320,7 @@ static void fw_iomfb(uint64_t p)
     if (!sim.shmem_set) {
         uint64_t dva = p >> 16;
         if (sim.app_started < 3 || type != 0 || ((p >> 4) & 0xf) != 4 ||
-            !range_mapped_ram(0, dva, ASI_J813_SESSION_SHMEM_SIZE))
+            !range_mapped_ram(0, dva, ASI_DIRECT_SESSION_SHMEM_SIZE))
             violation("bad SET_SHMEM 0x%llx", (unsigned long long)p);
         sim.shmem_set = 1;
         sim.shmem_dva = dva;
@@ -1532,7 +1532,7 @@ static void op_barrier(void *o)
     (void)o;
 }
 
-static int op_allocate_pages(void *o, size_t size, struct asi_j813_pages *p)
+static int op_allocate_pages(void *o, size_t size, struct asi_direct_pages *p)
 {
     struct alloc_rec *a;
     size_t n = size / PAGE;
@@ -1557,7 +1557,7 @@ static int op_allocate_pages(void *o, size_t size, struct asi_j813_pages *p)
     return 0;
 }
 
-static void op_release_pages(void *o, struct asi_j813_pages *p)
+static void op_release_pages(void *o, struct asi_direct_pages *p)
 {
     uintptr_t id = (uintptr_t)p->cookie;
     struct alloc_rec *a;
@@ -1569,7 +1569,7 @@ static void op_release_pages(void *o, struct asi_j813_pages *p)
     a->released = 1;
     for (size_t i = 0; i < a->pages; i++) {
         uint64_t ignored;
-        for (unsigned s = 0; s < ASI_J813_STREAM_COUNT; s++) {
+        for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
             for (uint64_t v = ASI_J813_ARENA_BASE;
                  v < ASI_J813_ARENA_BASE + ASI_J813_ARENA_LENGTH; v += PAGE) {
                 if (translate(s, v, &ignored) == 0 && ignored == a->phys[i])
@@ -1603,16 +1603,16 @@ static int op_invalidate(void *o, uint32_t sid)
 {
     (void)o;
     if (sid == ASI_J813_DCP_SID)
-        sim.invalidations[ASI_J813_STREAM_DCP]++;
+        sim.invalidations[ASI_DIRECT_STREAM_DCP]++;
     else if (sid == ASI_J813_PIODMA_SID)
-        sim.invalidations[ASI_J813_STREAM_PIODMA]++;
+        sim.invalidations[ASI_DIRECT_STREAM_PIODMA]++;
     else if (sid == ASI_J813_SCANOUT_SID) {
-        sim.invalidations[ASI_J813_STREAM_SCANOUT]++;
+        sim.invalidations[ASI_DIRECT_STREAM_SCANOUT]++;
         if (sim.bgra_submitted)
             sim.sid0_inval_scanning++;
         if (++sim.whole_sid0_calls == sim.whole_stuck_at) {
             sim.clock_us += 2000u;
-            return ASI_J813_INVALIDATE_TIMEOUT;
+            return ASI_DIRECT_INVALIDATE_TIMEOUT;
         }
     }
     else
@@ -1664,7 +1664,7 @@ static int op_invalidate_range(void *o, uint32_t sid, uint64_t first,
     (void)o;
     CHECK(sid == ASI_J813_SCANOUT_SID);
     sim.range_calls++;
-    sim.invalidations[ASI_J813_STREAM_SCANOUT]++;
+    sim.invalidations[ASI_DIRECT_STREAM_SCANOUT]++;
     if (sim.bgra_submitted)
         sim.sid0_inval_scanning++;
     {
@@ -1674,12 +1674,12 @@ static int op_invalidate_range(void *o, uint32_t sid, uint64_t first,
         if (sim.dart_move_at != 0 && sim.range_calls == sim.dart_move_at)
             sim.dart_state.disp0_bitmap = 1u; /* sid 0 latched a fault */
         if (st == NTASI_DART_T8110_HANDOFF_MMIO_ERR_TIMEOUT)
-            return ASI_J813_INVALIDATE_TIMEOUT;
+            return ASI_DIRECT_INVALIDATE_TIMEOUT;
         return st == NTASI_DART_T8110_HANDOFF_MMIO_OK ? 0 : -1;
     }
 }
 
-static int op_dart_errors(void *o, struct asi_j813_dart_snapshot *snap)
+static int op_dart_errors(void *o, struct asi_direct_dart_snapshot *snap)
 {
     (void)o;
     snap->disp0_bitmap = sim.dart_state.disp0_bitmap;
@@ -1735,7 +1735,7 @@ static void op_crashed(void *o, const struct ntasi_rtkit_shared_buffer *c)
     crashes++;
 }
 
-static const struct asi_j813_session_ops ops = {
+static const struct asi_direct_session_ops ops = {
     .cpu_read32 = op_cpu_read32,
     .mailbox_read32 = op_mb_read32,
     .mailbox_read64 = op_mb_read64,
@@ -1758,12 +1758,12 @@ static const struct asi_j813_session_ops ops = {
     .crashed = op_crashed,
 };
 
-static void session_config(struct asi_j813_session_config *cfg)
+static void session_config(struct asi_direct_session_config *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
-    for (unsigned s = 0; s < ASI_J813_STREAM_COUNT; s++)
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++)
         cfg->roots[s] = sim.root[s];
-    memcpy(cfg->regs, asi_j813_dcp_registers, sizeof(cfg->regs));
+    memcpy(cfg->regs, asi_direct_dcp_registers, sizeof(cfg->regs));
     cfg->clock_hz = 24000000;
     cfg->poll_limit = 20000;
 }
@@ -1773,10 +1773,10 @@ static void session_config(struct asi_j813_session_config *cfg)
 static void write_gate_record(const char *dir, const char *name, uint32_t arm,
                               int start_status, int service_status,
                               uint32_t service_messages,
-                              const struct asi_j813_session *s)
+                              const struct asi_direct_session *s)
 {
-    static struct asi_j813_gate gate;
-    static uint8_t record[ASI_J813_GATE_RECORD_MAX];
+    static struct asi_direct_gate gate;
+    static uint8_t record[ASI_DIRECT_GATE_RECORD_MAX];
     char path[1024];
     FILE *f;
     size_t n;
@@ -1784,12 +1784,12 @@ static void write_gate_record(const char *dir, const char *name, uint32_t arm,
 
     memset(&gate, 0, sizeof(gate));
     gate.arm = arm;
-    gate.platform_status = ASI_J813_GATE_OK;
+    gate.platform_status = ASI_DIRECT_GATE_OK;
     gate.probe_status = 0;
     gate.probe_cpu_control = 0x10;
     gate.probe_i2a_control = NTASI_ASC_MBOX_CONTROL_EMPTY;
     gate.probe_a2i_control = NTASI_ASC_MBOX_CONTROL_EMPTY;
-    for (unsigned i = 0; i < ASI_J813_STREAM_COUNT; i++) {
+    for (unsigned i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         gate.streams[i].tcr = 1;
         gate.streams[i].pa_width = 42;
         gate.streams[i].root_physical = sim.root_pa[i];
@@ -1806,12 +1806,12 @@ static void write_gate_record(const char *dir, const char *name, uint32_t arm,
     gate.service_rounds = 1;
     gate.service_messages = service_messages;
     gate.gate_us = sim.clock_us;
-    asi_j813_gate_snapshot_syslog(&gate, s);
-    CHECK(gate.syslog_length == ASI_J813_GATE_SYSLOG_MAX);
-    CHECK(asi_j813_gate_record(&gate, s, record, 0x3ff) == 0);
-    n = asi_j813_gate_record(&gate, s, record, sizeof(record));
-    CHECK(n == ASI_J813_GATE_FIXED_SIZE + gate.syslog_length);
-    CHECK(get32(record) == ASI_J813_GATE_MAGIC && get32(record + 8) == n);
+    asi_direct_gate_snapshot_syslog(&gate, s);
+    CHECK(gate.syslog_length == ASI_DIRECT_GATE_SYSLOG_MAX);
+    CHECK(asi_direct_gate_record(&gate, s, record, 0x3ff) == 0);
+    n = asi_direct_gate_record(&gate, s, record, sizeof(record));
+    CHECK(n == ASI_DIRECT_GATE_FIXED_SIZE + gate.syslog_length);
+    CHECK(get32(record) == ASI_DIRECT_GATE_MAGIC && get32(record + 8) == n);
     CHECK(get32(record + 0xc8) == s->step);
     if (dir == NULL)
         return;
@@ -1827,7 +1827,7 @@ static void write_gate_record(const char *dir, const char *name, uint32_t arm,
                "\"afk_entries\":%u,\"callbacks_seen\":%u,"
                "\"remote_alloc\":%u,\"allocations\":%u,"
                "\"service_messages\":%u,\"syslog_contains\":\"dcp: hello\"}\n",
-            arm == ASI_J813_GATE_ARM_B ? "5b" : "5c", s->step, s->status,
+            arm == ASI_DIRECT_GATE_ARM_B ? "5b" : "5c", s->step, s->status,
             s->stopped_early ? "true" : "false",
             s->client.start_complete ? "true" : "false", s->afk_entries,
             s->dcpep.callbacks_seen, s->remote_alloc_messages, sim.alloc_count,
@@ -1841,8 +1841,8 @@ static void write_gate_record(const char *dir, const char *name, uint32_t arm,
 
 static void check_iboot_untouched(void)
 {
-    for (unsigned s = 0; s < ASI_J813_STREAM_COUNT; s++) {
-        for (unsigned i = 0; i < ASI_J813_ROOT_ENTRIES; i++) {
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
+        for (unsigned i = 0; i < ASI_DIRECT_ROOT_ENTRIES; i++) {
             int arena = i >= 4 && i < 12;
             if (!arena && sim.root[s][i] != sim.root_before[s][i])
                 violation("stream %u root slot %u rewritten", s, i);
@@ -1855,7 +1855,7 @@ static void check_iboot_untouched(void)
 }
 
 static void write_transcript(const char *dir, const char *name,
-                             const struct asi_j813_session *s)
+                             const struct asi_direct_session *s)
 {
     char path[1024];
     FILE *f;
@@ -1911,34 +1911,34 @@ static const char *const expected_calls[] = {
 };
 #define EXPECTED_CALLS (sizeof(expected_calls) / sizeof(expected_calls[0]))
 
-static struct asi_j813_session session;
+static struct asi_direct_session session;
 
 static void run_full(const char *dir, const char *name,
                      const struct scenario *sc)
 {
-    struct asi_j813_session_config cfg;
+    struct asi_direct_session_config cfg;
     int status;
 
     sim_reset(sc);
     crashes = 0;
     session_config(&cfg);
-    CHECK(asi_j813_session_init(&session, &ops, NULL, &cfg) ==
-          ASI_J813_SESSION_OK);
-    status = asi_j813_session_start(&session);
-    if (status != ASI_J813_SESSION_OK || sim.violations != 0)
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
+    status = asi_direct_session_start(&session);
+    if (status != ASI_DIRECT_SESSION_OK || sim.violations != 0)
         fprintf(stderr, "%s: status %d step %u cause %d; %u violations: %s\n",
                 name, status, session.step, session.cause, sim.violations,
                 sim.first_violation);
-    CHECK(status == ASI_J813_SESSION_OK);
-    CHECK(session.step == ASI_J813_STEP_RUNNING && session.started);
+    CHECK(status == ASI_DIRECT_SESSION_OK);
+    CHECK(session.step == ASI_DIRECT_STEP_RUNNING && session.started);
     fw_syslog_late();
     {
         uint32_t handled = 0;
-        CHECK(asi_j813_session_service(&session, 64, &handled) ==
-              ASI_J813_SESSION_OK);
+        CHECK(asi_direct_session_service(&session, 64, &handled) ==
+              ASI_DIRECT_SESSION_OK);
         CHECK(handled == 1 && sim.syslog_late_echoed);
-        write_gate_record(dir, name, ASI_J813_GATE_ARM_C, status,
-                          ASI_J813_SESSION_OK, handled, &session);
+        write_gate_record(dir, name, ASI_DIRECT_GATE_ARM_C, status,
+                          ASI_DIRECT_SESSION_OK, handled, &session);
     }
     check_iboot_untouched();
     write_transcript(dir, name, &session);
@@ -1988,9 +1988,9 @@ static void run_full(const char *dir, const char *name,
     CHECK(sim.d451_checked && sim.d201_checked && sim.d452_checked &&
           sim.d454_452_checked && sim.d202_checked && sim.d454_451_checked);
     CHECK(session.buffers_mapped == 2 && session.buffer_failures == 0);
-    CHECK(sim.invalidations[ASI_J813_STREAM_DCP] != 0 &&
-          sim.invalidations[ASI_J813_STREAM_PIODMA] != 0 &&
-          sim.invalidations[ASI_J813_STREAM_SCANOUT] == 0 &&
+    CHECK(sim.invalidations[ASI_DIRECT_STREAM_DCP] != 0 &&
+          sim.invalidations[ASI_DIRECT_STREAM_PIODMA] != 0 &&
+          sim.invalidations[ASI_DIRECT_STREAM_SCANOUT] == 0 &&
           sim.invalidate_bad_sid == 0);
     CHECK(sim.q_head == sim.q_tail);
 }
@@ -1998,15 +1998,15 @@ static void run_full(const char *dir, const char *name,
 /* A busy arena slot stops the session before a single mailbox word. */
 static void run_busy_arena(unsigned stream)
 {
-    struct asi_j813_session_config cfg;
+    struct asi_direct_session_config cfg;
     struct scenario sc = {0x40, 1, 1, 1, (int)stream, 0, 0, 0, 0};
 
     sim_reset(&sc);
     session_config(&cfg);
-    CHECK(asi_j813_session_init(&session, &ops, NULL, &cfg) ==
-          ASI_J813_SESSION_OK);
-    CHECK(asi_j813_session_start(&session) == ASI_J813_SESSION_ERR_ARENA);
-    CHECK(session.step == ASI_J813_STEP_ARENA);
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(asi_direct_session_start(&session) == ASI_DIRECT_SESSION_ERR_ARENA);
+    CHECK(session.step == ASI_DIRECT_STEP_ARENA);
     CHECK(session.first_busy_slot == ((stream << 16) | 6u));
     CHECK(sim.word_count == 0 && sim.cpu_reads == 0 && sim.alloc_count == 0);
     check_iboot_untouched();
@@ -2017,22 +2017,22 @@ static void run_busy_arena(unsigned stream)
  * firmware was given stays allocated and mapped. */
 static void run_no_init_complete(void)
 {
-    struct asi_j813_session_config cfg;
+    struct asi_direct_session_config cfg;
     struct scenario sc = {0x40, 1, 1, 0, -1, 0, 0, 0, 0};
     uint64_t start;
 
     sim_reset(&sc);
     session_config(&cfg);
-    CHECK(asi_j813_session_init(&session, &ops, NULL, &cfg) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
     start = sim.clock_us;
-    CHECK(asi_j813_session_start(&session) == ASI_J813_SESSION_ERR_DCPEP);
-    CHECK(session.step == ASI_J813_STEP_INIT_COMPLETE);
+    CHECK(asi_direct_session_start(&session) == ASI_DIRECT_SESSION_ERR_DCPEP);
+    CHECK(session.step == ASI_DIRECT_STEP_INIT_COMPLETE);
     CHECK(session.cause == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT);
     CHECK(sim.clock_us - start < UINT64_C(5000000));
     for (unsigned i = 0; i < sim.alloc_count; i++)
         CHECK(!sim.allocs[i].released);
-    CHECK(range_mapped_ram(0, sim.shmem_dva, ASI_J813_SESSION_SHMEM_SIZE));
+    CHECK(range_mapped_ram(0, sim.shmem_dva, ASI_DIRECT_SESSION_SHMEM_SIZE));
     CHECK(range_mapped_ram(0, sim.afk_dva, sim.afk_bufsz));
     CHECK(range_mapped_ram(0, sim.syslog_iova, 0x4000));
     CHECK(session.cpu_writes_refused == 0);
@@ -2043,14 +2043,14 @@ static void run_no_init_complete(void)
 /* No AFK start ack: Linux's systemep_init() carries on, so does the session. */
 static void run_no_afk_start_ack(const char *dir)
 {
-    struct asi_j813_session_config cfg;
+    struct asi_direct_session_config cfg;
     struct scenario sc = {0x40, 1, 0, 1, -1, 0, 0, 0, 0};
 
     sim_reset(&sc);
     session_config(&cfg);
-    CHECK(asi_j813_session_init(&session, &ops, NULL, &cfg) ==
-          ASI_J813_SESSION_OK);
-    CHECK(asi_j813_session_start(&session) == ASI_J813_SESSION_OK);
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(asi_direct_session_start(&session) == ASI_DIRECT_SESSION_OK);
     write_transcript(dir, "j813-session-no-afk-start-ack", &session);
     CHECK(!session.afk_started && session.afk_entries == 0);
     CHECK(session.client.start_complete);
@@ -2064,19 +2064,19 @@ static void run_no_afk_start_ack(const char *dir)
  * loop keeps answering system traffic afterwards. */
 static void run_level_b(const char *dir)
 {
-    struct asi_j813_session_config cfg;
+    struct asi_direct_session_config cfg;
     struct scenario sc = {0x40, 1, 1, 1, -1, 0, 0, 0, 0};
     uint32_t handled = 0;
     int status;
 
     sim_reset(&sc);
     session_config(&cfg);
-    cfg.last_step = ASI_J813_STEP_POWER;
-    CHECK(asi_j813_session_init(&session, &ops, NULL, &cfg) ==
-          ASI_J813_SESSION_OK);
-    status = asi_j813_session_start(&session);
-    CHECK(status == ASI_J813_SESSION_OK);
-    CHECK(session.step == ASI_J813_STEP_POWER && session.stopped_early &&
+    cfg.last_step = ASI_DIRECT_STEP_POWER;
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
+    status = asi_direct_session_start(&session);
+    CHECK(status == ASI_DIRECT_SESSION_OK);
+    CHECK(session.step == ASI_DIRECT_STEP_POWER && session.stopped_early &&
           session.serviceable && !session.started);
     CHECK(sim.ap_on && sim.app_started == 0 && !sim.shmem_set &&
           !sim.afk_init_seen && sim.call_count == 0);
@@ -2084,13 +2084,13 @@ static void run_level_b(const char *dir)
     for (unsigned i = 0; i < sim.word_count; i++)
         CHECK(sim.words[i].ep < 0x20u);
     fw_syslog_late();
-    CHECK(asi_j813_session_service(&session, 64, &handled) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_session_service(&session, 64, &handled) ==
+          ASI_DIRECT_SESSION_OK);
     CHECK(handled == 1 && sim.syslog_late_echoed);
-    CHECK(session.step_us[ASI_J813_STEP_POWER] >=
-          session.step_us[ASI_J813_STEP_RTKIT]);
-    write_gate_record(dir, "j813-session-gate5b", ASI_J813_GATE_ARM_B, status,
-                      ASI_J813_SESSION_OK, handled, &session);
+    CHECK(session.step_us[ASI_DIRECT_STEP_POWER] >=
+          session.step_us[ASI_DIRECT_STEP_RTKIT]);
+    write_gate_record(dir, "j813-session-gate5b", ASI_DIRECT_GATE_ARM_B, status,
+                      ASI_DIRECT_SESSION_OK, handled, &session);
     write_transcript(dir, "j813-session-gate5b", &session);
     check_iboot_untouched();
     if (sim.violations != 0)
@@ -2102,42 +2102,42 @@ static void run_level_b(const char *dir)
 
 static void start_for_5d(const struct scenario *sc)
 {
-    struct asi_j813_session_config cfg;
+    struct asi_direct_session_config cfg;
 
     sim_reset(sc);
     session_config(&cfg);
-    CHECK(asi_j813_session_init(&session, &ops, NULL, &cfg) ==
-          ASI_J813_SESSION_OK);
-    CHECK(asi_j813_session_start(&session) == ASI_J813_SESSION_OK);
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(asi_direct_session_start(&session) == ASI_DIRECT_SESSION_OK);
 }
 
-static const struct asi_j813_scanout boot_scanout = {
-    FB_IOVA, 0x3f70000, FB_W, FB_H, FB_STRIDE, ASI_J813_SCANOUT_L10R, 0, 0, 0};
+static const struct asi_direct_scanout boot_scanout = {
+    FB_IOVA, 0x3f70000, FB_W, FB_H, FB_STRIDE, ASI_DIRECT_SCANOUT_L10R, 0, 0, 0};
 
 static void run_level_d(const char *dir)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    static uint8_t record[ASI_J813_GATE_RECORD_MAX];
-    struct asi_j813_swap_result *b = &gate.sleep.blank, *r = &gate.sleep.restore;
+    static struct asi_direct_gate gate;
+    static uint8_t record[ASI_DIRECT_GATE_RECORD_MAX];
+    struct asi_direct_swap_result *b = &gate.sleep.blank, *r = &gate.sleep.restore;
     uint64_t t0;
     size_t n;
 
     start_for_5d(&sc);
     memset(&gate, 0, sizeof(gate));
-    gate.arm = ASI_J813_GATE_ARM_D;
+    gate.arm = ASI_DIRECT_GATE_ARM_D;
     t0 = sim.clock_us;
-    CHECK(asi_j813_gate_screen_sleep(&session, &gate, &boot_scanout) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_gate_screen_sleep(&session, &gate, &boot_scanout) ==
+          ASI_DIRECT_SESSION_OK);
     if (sim.violations != 0)
         fprintf(stderr, "gate5d: %s\n", sim.first_violation);
     CHECK(sim.violations == 0);
     /* Two swaps, one at a time, both checked field by field and completed. */
     CHECK(sim.swaps_started == 2 && sim.swaps_submitted == 2);
     CHECK(sim.blank_checked && sim.restore_checked);
-    CHECK(b->status == ASI_J813_SESSION_OK && b->submitted && b->completed &&
+    CHECK(b->status == ASI_DIRECT_SESSION_OK && b->submitted && b->completed &&
           b->start_ret == 0 && b->submit_ret == 0 && b->swap_id == 0x41);
-    CHECK(r->status == ASI_J813_SESSION_OK && r->submitted && r->completed &&
+    CHECK(r->status == ASI_DIRECT_SESSION_OK && r->submitted && r->completed &&
           r->swap_id == 0x42 && r->start_us > b->complete_us);
     /* The firmware reported 140 before, 0 while blank, 140 after. */
     CHECK(gate.sleep.nits_before == 140 && gate.sleep.restore_nits == 140);
@@ -2151,14 +2151,14 @@ static void run_level_d(const char *dir)
     CHECK(gate.sleep.after_mnits_reports == 1 &&
           gate.sleep.after_last_millinits == 140000);
     CHECK(sim.panel_nits == 140 && session.client.swap_completions == 2);
-    CHECK(sim.clock_us - t0 >= ASI_J813_GATE_BEFORE_BLANK_US +
-                                   ASI_J813_GATE_HOLD_US +
-                                   ASI_J813_GATE_WATCH_US);
+    CHECK(sim.clock_us - t0 >= ASI_DIRECT_GATE_BEFORE_BLANK_US +
+                                   ASI_DIRECT_GATE_HOLD_US +
+                                   ASI_DIRECT_GATE_WATCH_US);
     CHECK(sim.q_head == sim.q_tail && async_head == async_tail);
     check_iboot_untouched();
     CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
-    asi_j813_gate_snapshot_syslog(&gate, &session);
-    n = asi_j813_gate_record(&gate, &session, record, sizeof(record));
+    asi_direct_gate_snapshot_syslog(&gate, &session);
+    n = asi_direct_gate_record(&gate, &session, record, sizeof(record));
     CHECK(n != 0 && get32(record + 0x320) == 1 && get32(record + 0x360) == 0x41 &&
           get32(record + 0x398) == 0x42);
     write_transcript(dir, "j813-session-gate5d", &session);
@@ -2189,12 +2189,12 @@ static void run_level_d(const char *dir)
 static void run_level_d_rejected(void)
 {
     static const struct scenario sc = {0x40, 1, 1, 1, -1, 1, 1, 0, 0};
-    static struct asi_j813_gate gate;
+    static struct asi_direct_gate gate;
 
     start_for_5d(&sc);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_gate_screen_sleep(&session, &gate, &boot_scanout) ==
-          ASI_J813_SESSION_ERR_SWAP);
+    CHECK(asi_direct_gate_screen_sleep(&session, &gate, &boot_scanout) ==
+          ASI_DIRECT_SESSION_ERR_SWAP);
     CHECK(gate.sleep.blank.submit_ret == 5 && !gate.sleep.blank.submitted);
     CHECK(sim.swaps_started == 1 && gate.sleep.restore.swap_id == 0);
     CHECK(sim.violations == 0);
@@ -2205,32 +2205,32 @@ static void run_level_d_rejected(void)
 static void run_level_d_bad_scanout(void)
 {
     static const struct scenario sc = {0x40, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    struct asi_j813_scanout bad = boot_scanout;
+    static struct asi_direct_gate gate;
+    struct asi_direct_scanout bad = boot_scanout;
 
     start_for_5d(&sc);
     memset(&gate, 0, sizeof(gate));
     bad.length = (uint64_t)FB_STRIDE * FB_H - 1u; /* run too short */
-    CHECK(asi_j813_gate_screen_sleep(&session, &gate, &bad) ==
-          ASI_J813_SESSION_ERR_SCANOUT);
+    CHECK(asi_direct_gate_screen_sleep(&session, &gate, &bad) ==
+          ASI_DIRECT_SESSION_ERR_SCANOUT);
     CHECK(sim.swaps_started == 1 && gate.sleep.blank.completed);
     bad = boot_scanout;
     bad.width = 2561;
-    CHECK(asi_j813_session_present_scanout(&session, &bad, 140,
+    CHECK(asi_direct_session_present_scanout(&session, &bad, 140,
                                            &gate.sleep.restore) ==
-          ASI_J813_SESSION_ERR_SCANOUT);
+          ASI_DIRECT_SESSION_ERR_SCANOUT);
     /* Self-consistent and inside the run, but not the DCP's DFB size. */
     bad = boot_scanout;
     bad.width = FB_W / 2u;
     bad.height = FB_H / 2u;
     bad.stride = FB_STRIDE / 2u;
-    CHECK(asi_j813_session_present_scanout(&session, &bad, 140,
+    CHECK(asi_direct_session_present_scanout(&session, &bad, 140,
                                            &gate.sleep.restore) ==
-          ASI_J813_SESSION_ERR_SCANOUT);
+          ASI_DIRECT_SESSION_ERR_SCANOUT);
     bad = boot_scanout;
-    CHECK(asi_j813_session_present_scanout(&session, &bad, 501,
+    CHECK(asi_direct_session_present_scanout(&session, &bad, 501,
                                            &gate.sleep.restore) ==
-          ASI_J813_SESSION_ERR_SCANOUT);
+          ASI_DIRECT_SESSION_ERR_SCANOUT);
     CHECK(sim.swaps_started == 1 && sim.violations == 0);
 }
 
@@ -2243,8 +2243,8 @@ static void serve(uint64_t us)
     while (sim.clock_us < until) {
         uint32_t handled = 0;
 
-        CHECK(asi_j813_session_service(&session, 64, &handled) ==
-              ASI_J813_SESSION_OK);
+        CHECK(asi_direct_session_service(&session, 64, &handled) ==
+              ASI_DIRECT_SESSION_OK);
         if (handled == 0)
             (void)op_pump(NULL);
     }
@@ -2253,56 +2253,56 @@ static void serve(uint64_t us)
 static void run_owner(const char *dir)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static uint8_t rec[ASI_J813_OWNER_RECORD_SIZE];
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static uint8_t rec[ASI_DIRECT_OWNER_RECORD_SIZE];
 
     start_for_5d(&sc);
     serve(100000); /* the D300 the firmware sends after A412 */
     memset(&gate, 0, sizeof(gate));
-    gate.arm = ASI_J813_GATE_ARM_G;
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) ==
-          ASI_J813_SESSION_OK);
+    gate.arm = ASI_DIRECT_GATE_ARM_G;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) ==
+          ASI_DIRECT_SESSION_OK);
     CHECK(owner.panel_on && owner.saved_nits == 140);
     /* A D0 while on sends nothing (item 30). */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) ==
+          ASI_DIRECT_SESSION_OK);
     CHECK(owner.redundant_requests == 1 && sim.swaps_started == 0);
     /* D3: the blank, then the firmware reports 0. */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_OK);
     CHECK(!owner.panel_on && sim.swaps_started == 1 && sim.blank_checked &&
           gate.sleep.blank.completed && gate.sleep.blank.swap_id == 0x41);
     serve(200000);
     CHECK(gate.sleep.hold_reports == 1 && gate.sleep.hold_min_nits == 0 &&
           gate.sleep.hold_mnits_reports == 1 &&
           gate.sleep.hold_min_millinits == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_OK);
     CHECK(owner.redundant_requests == 2 && sim.swaps_started == 1);
     /* D0: the restore at the saved level. */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) ==
+          ASI_DIRECT_SESSION_OK);
     CHECK(owner.panel_on && sim.swaps_started == 2 && sim.restore_checked &&
           gate.sleep.restore.completed && gate.sleep.restore_nits == 140);
     serve(200000);
     CHECK(gate.sleep.nits_after == 140 &&
           gate.sleep.after_last_millinits == 140000);
     /* A second cycle, as an idle desktop would do. */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_OK);
     serve(100000);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) ==
+          ASI_DIRECT_SESSION_OK);
     serve(100000);
     CHECK(gate.sleep.blank.swap_id == 0x43 && gate.sleep.restore.swap_id == 0x44);
     CHECK(owner.blanks == 2 && owner.restores == 2 && owner.d3_requests == 3 &&
           owner.d0_requests == 3 && owner.blank_failures == 0 &&
           owner.restore_failures == 0 && owner.panel_on);
-    CHECK(asi_j813_owner_record(&owner, &gate, &session, rec, sizeof(rec) - 1) == 0);
-    CHECK(asi_j813_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
-          ASI_J813_OWNER_RECORD_SIZE);
-    CHECK(get32(rec) == ASI_J813_OWNER_MAGIC && get32(rec + 0x1c) == 2);
+    CHECK(asi_direct_owner_record(&owner, &gate, &session, rec, sizeof(rec) - 1) == 0);
+    CHECK(asi_direct_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
+          ASI_DIRECT_OWNER_RECORD_SIZE);
+    CHECK(get32(rec) == ASI_DIRECT_OWNER_MAGIC && get32(rec + 0x1c) == 2);
     if (dir != NULL) {
         char path[1024];
         FILE *f;
@@ -2369,118 +2369,118 @@ static void check_and_dump_ranges(const char *dir, const char *name,
 
 /* Range build, item 6: the burst on the live gate-8 owner, against the
  * simulated DCP (B1-B9 of the build note). */
-static int burst_call(struct asi_j813_owner *owner, uint8_t *io, uint32_t mode,
+static int burst_call(struct asi_direct_owner *owner, uint8_t *io, uint32_t mode,
                       uint32_t number, uint32_t magic)
 {
-    memset(io, 0, ASI_J813_BURST_IO_SIZE);
+    memset(io, 0, ASI_DIRECT_BURST_IO_SIZE);
     put32(io, magic);
-    put32(io + 4, ASI_J813_BURST_VERSION);
+    put32(io + 4, ASI_DIRECT_BURST_VERSION);
     put32(io + 8, number);
     put32(io + 12, mode);
-    return asi_j813_owner_burst(owner, &session, ASI_J813_CALLER_ADMIN, io,
-                                ASI_J813_BURST_IO_SIZE);
+    return asi_direct_owner_burst(owner, &session, ASI_DIRECT_CALLER_ADMIN, io,
+                                ASI_DIRECT_BURST_IO_SIZE);
 }
 
-static void run_burst(const char *dir, struct asi_j813_owner *owner,
-                      const struct asi_j813_gate *gate)
+static void run_burst(const char *dir, struct asi_direct_owner *owner,
+                      const struct asi_direct_gate *gate)
 {
-    uint8_t io[ASI_J813_BURST_IO_SIZE];
-    uint8_t rec[ASI_J813_OWNER_RECORD_SIZE];
+    uint8_t io[ASI_DIRECT_BURST_IO_SIZE];
+    uint8_t rec[ASI_DIRECT_OWNER_RECORD_SIZE];
     unsigned words = sim.word_count;
-    unsigned whole = sim.invalidations[ASI_J813_STREAM_SCANOUT];
-    const uint32_t m = ASI_J813_BURST_MAGIC;
+    unsigned whole = sim.invalidations[ASI_DIRECT_STREAM_SCANOUT];
+    const uint32_t m = ASI_DIRECT_BURST_MAGIC;
 
     /* B1: switch off: inert, says so, sends and flushes nothing. The flips
      * are put back on (the replay stopped them for item 66) so that quiet
      * has to stop them. */
     owner->flip.enabled = 1;
     CHECK(owner->burst_enabled == 0 && !owner->flip.in_flight);
-    for (uint32_t mode = 1; mode <= ASI_J813_BURST_MODE_COLLECT; mode++)
-        CHECK(burst_call(owner, io, mode, 1, m) == ASI_J813_BURST_ERR_OFF &&
-              (int32_t)get32(io + 0x10) == ASI_J813_BURST_ERR_OFF);
+    for (uint32_t mode = 1; mode <= ASI_DIRECT_BURST_MODE_COLLECT; mode++)
+        CHECK(burst_call(owner, io, mode, 1, m) == ASI_DIRECT_BURST_ERR_OFF &&
+              (int32_t)get32(io + 0x10) == ASI_DIRECT_BURST_ERR_OFF);
     CHECK(sim.word_count == words && owner->flip.enabled &&
-          sim.invalidations[ASI_J813_STREAM_SCANOUT] == whole);
+          sim.invalidations[ASI_DIRECT_STREAM_SCANOUT] == whole);
     owner->burst_enabled = 1; /* DcpBurstEnable at the arm's start */
     /* Ruling 02:06: the token check fails closed; each refusal counted,
      * nothing sent. */
-    for (uint32_t c = ASI_J813_CALLER_NOT_ADMIN; c < ASI_J813_CALLERS; c++) {
+    for (uint32_t c = ASI_DIRECT_CALLER_NOT_ADMIN; c < ASI_DIRECT_CALLERS; c++) {
         uint32_t before = owner->burst_refusals;
 
         memset(io, 0, sizeof(io));
         put32(io, m);
-        put32(io + 4, ASI_J813_BURST_VERSION);
-        put32(io + 12, ASI_J813_BURST_MODE_QUIET);
-        CHECK(asi_j813_owner_burst(owner, &session, c, io, sizeof(io)) ==
-                  ASI_J813_BURST_ERR_ADMIN &&
-              (int32_t)get32(io + 0x10) == ASI_J813_BURST_ERR_ADMIN &&
+        put32(io + 4, ASI_DIRECT_BURST_VERSION);
+        put32(io + 12, ASI_DIRECT_BURST_MODE_QUIET);
+        CHECK(asi_direct_owner_burst(owner, &session, c, io, sizeof(io)) ==
+                  ASI_DIRECT_BURST_ERR_ADMIN &&
+              (int32_t)get32(io + 0x10) == ASI_DIRECT_BURST_ERR_ADMIN &&
               owner->burst_caller_refusals[c] == 1u &&
               owner->burst_refusals == before + 1u && !owner->burst_quiet &&
               sim.word_count == words);
     }
     /* B3 and input: bad magic or mode, steps out of order. */
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_QUIET, 0, m + 1u) ==
-              ASI_J813_BURST_ERR_INPUT &&
-          burst_call(owner, io, 9, 0, m) == ASI_J813_BURST_ERR_INPUT &&
-          burst_call(owner, io, ASI_J813_BURST_MODE_CONTROL, 1, m) ==
-              ASI_J813_BURST_ERR_ORDER &&
-          burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 1, m) ==
-              ASI_J813_BURST_ERR_ORDER);
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_QUIET, 0, m + 1u) ==
+              ASI_DIRECT_BURST_ERR_INPUT &&
+          burst_call(owner, io, 9, 0, m) == ASI_DIRECT_BURST_ERR_INPUT &&
+          burst_call(owner, io, ASI_DIRECT_BURST_MODE_CONTROL, 1, m) ==
+              ASI_DIRECT_BURST_ERR_ORDER &&
+          burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 1, m) ==
+              ASI_DIRECT_BURST_ERR_ORDER);
     CHECK(sim.word_count == words);
     /* Ruling 4: a command pending is not quiet. */
     session.open_swap_id = 0x77;
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_QUIET, 0, m) ==
-              ASI_J813_BURST_ERR_NOT_QUIET &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_QUIET, 0, m) ==
+              ASI_DIRECT_BURST_ERR_NOT_QUIET &&
           (get32(io + 0x18) & 2u) != 0 && !owner->burst_quiet);
     session.open_swap_id = 0;
     owner->flip.enabled = 1;
     /* Quiet: flips stopped, nothing in flight or pending. */
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_QUIET, 0, m) ==
-              ASI_J813_BURST_OK &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_QUIET, 0, m) ==
+              ASI_DIRECT_BURST_OK &&
           get32(io + 0x14) == 0 && get32(io + 0x18) == 0 &&
           !owner->flip.enabled && owner->burst_quiet);
     /* Ruling 3d: five exchange-only controls, no flush. */
-    whole = sim.invalidations[ASI_J813_STREAM_SCANOUT];
-    for (uint32_t n = 1; n <= ASI_J813_BURST_CONTROLS; n++)
-        CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_CONTROL, n, m) ==
-                  ASI_J813_BURST_OK &&
+    whole = sim.invalidations[ASI_DIRECT_STREAM_SCANOUT];
+    for (uint32_t n = 1; n <= ASI_DIRECT_BURST_CONTROLS; n++)
+        CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_CONTROL, n, m) ==
+                  ASI_DIRECT_BURST_OK &&
               get32(io + 0x1c) == 0 && get32(io + 0x20) == n &&
               get32(io + 0x34) == 1 && get32(io + 0x2c) != 0);
-    CHECK(sim.invalidations[ASI_J813_STREAM_SCANOUT] == whole &&
-          burst_call(owner, io, ASI_J813_BURST_MODE_CONTROL, 6, m) ==
-              ASI_J813_BURST_ERR_ORDER &&
-          burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 2, m) ==
-              ASI_J813_BURST_ERR_ORDER);
+    CHECK(sim.invalidations[ASI_DIRECT_STREAM_SCANOUT] == whole &&
+          burst_call(owner, io, ASI_DIRECT_BURST_MODE_CONTROL, 6, m) ==
+              ASI_DIRECT_BURST_ERR_ORDER &&
+          burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 2, m) ==
+              ASI_DIRECT_BURST_ERR_ORDER);
     /* B6: each batch is 17 whole-stream FLUSH_SID(0), then the exchange. */
     for (uint32_t n = 1; n <= 3u; n++) {
-        unsigned before = sim.invalidations[ASI_J813_STREAM_SCANOUT];
+        unsigned before = sim.invalidations[ASI_DIRECT_STREAM_SCANOUT];
 
-        CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, n, m) ==
-                  ASI_J813_BURST_OK &&
-              get32(io + 0x1c) == ASI_J813_BURST_FLUSHES &&
+        CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, n, m) ==
+                  ASI_DIRECT_BURST_OK &&
+              get32(io + 0x1c) == ASI_DIRECT_BURST_FLUSHES &&
               get32(io + 0x24) == n && get32(io + 0x34) == 1 &&
               get32(io + 0x40) != 0 /* the snapshot was taken */ &&
-              sim.invalidations[ASI_J813_STREAM_SCANOUT] ==
-                  before + ASI_J813_BURST_FLUSHES);
+              sim.invalidations[ASI_DIRECT_STREAM_SCANOUT] ==
+                  before + ASI_DIRECT_BURST_FLUSHES);
     }
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_COLLECT, 0, m) ==
-              ASI_J813_BURST_OK &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_COLLECT, 0, m) ==
+              ASI_DIRECT_BURST_OK &&
           session.dart_collect.taken == 1 && get32(io + 0x40 + 16) == 5u);
     /* B4: a failed exchange (A408 refused) latches for the boot. */
     sim.sc.reject_submit = 1;
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 4, m) ==
-              ASI_J813_BURST_ERR_EXCHANGE &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 4, m) ==
+              ASI_DIRECT_BURST_ERR_EXCHANGE &&
           owner->burst_batches == 3);
     sim.sc.reject_submit = 0;
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 4, m) ==
-              ASI_J813_BURST_ERR_LATCHED &&
-          burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 5, m) ==
-              ASI_J813_BURST_ERR_LATCHED);
-    CHECK(asi_j813_owner_record(owner, gate, &session, rec, sizeof(rec)) ==
-              ASI_J813_OWNER_RECORD_SIZE &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 4, m) ==
+              ASI_DIRECT_BURST_ERR_LATCHED &&
+          burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 5, m) ==
+              ASI_DIRECT_BURST_ERR_LATCHED);
+    CHECK(asi_direct_owner_record(owner, gate, &session, rec, sizeof(rec)) ==
+              ASI_DIRECT_OWNER_RECORD_SIZE &&
           get32(rec + 0x7a0) == 1u && get32(rec + 0x7a4) == 1u &&
           get32(rec + 0x7a8) == 5u && get32(rec + 0x7ac) == 3u &&
-          (int32_t)get32(rec + 0x7b0) == ASI_J813_BURST_ERR_EXCHANGE &&
-          get32(rec + 0x794) >= 3u * ASI_J813_BURST_FLUSHES &&
+          (int32_t)get32(rec + 0x7b0) == ASI_DIRECT_BURST_ERR_EXCHANGE &&
+          get32(rec + 0x794) >= 3u * ASI_DIRECT_BURST_FLUSHES &&
           get32(rec + 0x500 + 0x50 * 6u) != 0 /* burst snapshot */ &&
           get32(rec + 0x500 + 0x50 * 3u) != 0 /* first D590 */ &&
           get32(rec + 0x500 + 0x50 * 1u + 12u) == 1u /* front batch */ &&
@@ -2510,30 +2510,30 @@ static void run_burst(const char *dir, struct asi_j813_owner *owner,
     owner->burst_controls = 0;
     owner->burst_batches = 0;
     sim.sc.reject_submit = 1;
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_CONTROL, 1, m) ==
-              ASI_J813_BURST_ERR_VOID &&
-          burst_call(owner, io, ASI_J813_BURST_MODE_CONTROL, 1, m) ==
-              ASI_J813_BURST_ERR_LATCHED);
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_CONTROL, 1, m) ==
+              ASI_DIRECT_BURST_ERR_VOID &&
+          burst_call(owner, io, ASI_DIRECT_BURST_MODE_CONTROL, 1, m) ==
+              ASI_DIRECT_BURST_ERR_LATCHED);
     sim.sc.reject_submit = 0;
     /* Ruling E: a flush that times out inside a burst batch ends the
      * burst: its own result, no exchange, the owner stopped. */
     owner->burst_latched = 0;
-    owner->burst_controls = ASI_J813_BURST_CONTROLS;
+    owner->burst_controls = ASI_DIRECT_BURST_CONTROLS;
     owner->burst_batches = 3;
     sim.whole_stuck_at = sim.whole_sid0_calls + 5u;
     words = sim.word_count;
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 4, m) ==
-              ASI_J813_BURST_ERR_TIMEOUT &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 4, m) ==
+              ASI_DIRECT_BURST_ERR_TIMEOUT &&
           get32(io + 0x1c) == 5u && get32(io + 0x34) == 0 &&
           sim.word_count == words &&
-          session.dart_stopped == ASI_J813_STOP_TIMEOUT &&
+          session.dart_stopped == ASI_DIRECT_STOP_TIMEOUT &&
           session.stop_chunk == (4u << 8 | 5u) &&
           session.stop_command == 0x100u && session.stop_elapsed_us >= 2000u &&
           session.dart_stop.taken == 1 && session.dart_stop.kind == 8u);
-    CHECK(burst_call(owner, io, ASI_J813_BURST_MODE_BATCH, 5, m) ==
-              ASI_J813_BURST_ERR_LATCHED &&
-          asi_j813_session_service(&session, 64, NULL) ==
-              ASI_J813_SESSION_ERR_DART_TIMEOUT &&
+    CHECK(burst_call(owner, io, ASI_DIRECT_BURST_MODE_BATCH, 5, m) ==
+              ASI_DIRECT_BURST_ERR_LATCHED &&
+          asi_direct_session_service(&session, 64, NULL) ==
+              ASI_DIRECT_SESSION_ERR_DART_TIMEOUT &&
           sim.word_count == words);
     sim.whole_stuck_at = 0;
     CHECK(sim.violations == 0);
@@ -2553,16 +2553,16 @@ static void run_dart_stops(const char *dir)
         uint32_t chunk;
         int status;
     } cases[] = {
-        {"timeout-first", 1, 0, ASI_J813_STOP_TIMEOUT, 1,
-         ASI_J813_SESSION_ERR_DART_TIMEOUT},
-        {"timeout-mid", 9, 0, ASI_J813_STOP_TIMEOUT, 9,
-         ASI_J813_SESSION_ERR_DART_TIMEOUT},
-        {"moved", 0, 5, ASI_J813_STOP_MOVED, 5, ASI_J813_SESSION_ERR_DART_MOVED},
+        {"timeout-first", 1, 0, ASI_DIRECT_STOP_TIMEOUT, 1,
+         ASI_DIRECT_SESSION_ERR_DART_TIMEOUT},
+        {"timeout-mid", 9, 0, ASI_DIRECT_STOP_TIMEOUT, 9,
+         ASI_DIRECT_SESSION_ERR_DART_TIMEOUT},
+        {"moved", 0, 5, ASI_DIRECT_STOP_MOVED, 5, ASI_DIRECT_SESSION_ERR_DART_MOVED},
     };
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static uint8_t rec[ASI_J813_OWNER_RECORD_SIZE];
-    uint8_t io[ASI_J813_BURST_IO_SIZE];
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static uint8_t rec[ASI_DIRECT_OWNER_RECORD_SIZE];
+    uint8_t io[ASI_DIRECT_BURST_IO_SIZE];
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         unsigned words;
@@ -2571,12 +2571,12 @@ static void run_dart_stops(const char *dir)
         start_for_5d(&sc);
         serve(100000);
         memset(&gate, 0, sizeof(gate));
-        gate.arm = ASI_J813_GATE_ARM_I;
-        CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+        gate.arm = ASI_DIRECT_GATE_ARM_I;
+        CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
         owner.burst_enabled = 1;
         sim.range_stuck_at = cases[i].stuck;
         sim.dart_move_at = cases[i].move;
-        CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate,
+        CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate,
                                              SHADOW_PA, BACK_PA,
                                              (uint64_t)FB_STRIDE * FB_H, FB_W,
                                              FB_H, FB_STRIDE) != 0);
@@ -2587,22 +2587,22 @@ static void run_dart_stops(const char *dir)
               session.range_invalidates == cases[i].chunk &&
               !owner.attach.completed && sim.swaps_started == 0 &&
               session.dart_stop.taken == 1);
-        if (cases[i].reason == ASI_J813_STOP_TIMEOUT)
+        if (cases[i].reason == ASI_DIRECT_STOP_TIMEOUT)
             CHECK(session.stop_elapsed_us >= 2000u &&
                   session.dart_stop.kind == 8u);
         else
             CHECK(session.dart_stop.kind == 9u &&
                   session.dart_stop.disp0_bitmap == 1u);
         /* No DCP exchange after the stop: swaps, service, the escape. */
-        CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 120) != 0 &&
-              asi_j813_session_service(&session, 64, NULL) == cases[i].status &&
-              burst_call(&owner, io, ASI_J813_BURST_MODE_QUIET, 0,
-                         ASI_J813_BURST_MAGIC) ==
-                  (cases[i].reason == ASI_J813_STOP_TIMEOUT
-                       ? ASI_J813_BURST_ERR_TIMEOUT
-                       : ASI_J813_BURST_ERR_MOVED) &&
+        CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 120) != 0 &&
+              asi_direct_session_service(&session, 64, NULL) == cases[i].status &&
+              burst_call(&owner, io, ASI_DIRECT_BURST_MODE_QUIET, 0,
+                         ASI_DIRECT_BURST_MAGIC) ==
+                  (cases[i].reason == ASI_DIRECT_STOP_TIMEOUT
+                       ? ASI_DIRECT_BURST_ERR_TIMEOUT
+                       : ASI_DIRECT_BURST_ERR_MOVED) &&
               sim.word_count == words);
-        CHECK(asi_j813_owner_record(&owner, &gate, &session, rec,
+        CHECK(asi_direct_owner_record(&owner, &gate, &session, rec,
                                     sizeof(rec)) == sizeof(rec) &&
               get32(rec + 0x7c0) == cases[i].reason &&
               get32(rec + 0x7c4) == cases[i].chunk &&
@@ -2623,7 +2623,7 @@ static void run_dart_stops(const char *dir)
             CHECK(f != NULL);
             fprintf(f, "{\"kind\":\"owner\",\"stop_reason\":\"%s\","
                        "\"stop_chunk\":%u,\"stop_command\":\"0xe100\"}\n",
-                    cases[i].reason == ASI_J813_STOP_TIMEOUT
+                    cases[i].reason == ASI_DIRECT_STOP_TIMEOUT
                         ? "invalidate timeout"
                         : "DART record left baseline",
                     cases[i].chunk);
@@ -2635,9 +2635,9 @@ static void run_dart_stops(const char *dir)
     }
 }
 
-static void flip_frame(struct asi_j813_owner *owner, int32_t l, int32_t t,
+static void flip_frame(struct asi_direct_owner *owner, int32_t l, int32_t t,
                        int32_t r, int32_t b, uint32_t *index,
-                       struct asi_j813_rect *copy);
+                       struct asi_direct_rect *copy);
 
 /* Ruling B: with the switch set and no escape call, the owner behaves
  * exactly as with it clear: every DCP message, every DART register write
@@ -2645,25 +2645,25 @@ static void flip_frame(struct asi_j813_owner *owner, int32_t l, int32_t t,
 static void run_switch_trace(void)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
     static struct word words[2][MAX_WORDS];
     static uint32_t ranges[2][2048][2];
-    static uint8_t rec[2][ASI_J813_OWNER_RECORD_SIZE];
+    static uint8_t rec[2][ASI_DIRECT_OWNER_RECORD_SIZE];
     unsigned nwords[2], nranges[2];
 
     for (unsigned set = 0; set < 2u; set++) {
         uint32_t index = 9;
-        struct asi_j813_rect copy;
+        struct asi_direct_rect copy;
 
         sim_dead = 0;
         start_for_5d(&sc);
         serve(100000);
         memset(&gate, 0, sizeof(gate));
-        gate.arm = ASI_J813_GATE_ARM_I;
-        CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+        gate.arm = ASI_DIRECT_GATE_ARM_I;
+        CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
         owner.burst_enabled = (uint8_t)set; /* as the platform sets it */
-        CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate,
+        CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate,
                                              SHADOW_PA, BACK_PA,
                                              (uint64_t)FB_STRIDE * FB_H, FB_W,
                                              FB_H, FB_STRIDE) == 0);
@@ -2675,7 +2675,7 @@ static void run_switch_trace(void)
         memcpy(words[set], sim.words, sizeof(sim.words[0]) * sim.word_count);
         nranges[set] = sim.range_writes;
         memcpy(ranges[set], sim.range_log, sizeof(sim.range_log));
-        CHECK(asi_j813_owner_record(&owner, &gate, &session, rec[set],
+        CHECK(asi_direct_owner_record(&owner, &gate, &session, rec[set],
                                     sizeof(rec[set])) == sizeof(rec[set]));
         CHECK(sim.violations == 0);
     }
@@ -2697,44 +2697,44 @@ static void run_switch_trace(void)
 static void run_owner_surface(const char *dir)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static uint8_t rec[ASI_J813_OWNER_RECORD_SIZE];
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static uint8_t rec[ASI_DIRECT_OWNER_RECORD_SIZE];
     unsigned before;
 
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    gate.arm = ASI_J813_GATE_ARM_H;
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
     /* Attach while on: one BGRA swap of the shadow, at the current level. */
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0);
     CHECK(owner.surface_attached && owner.attach.completed &&
           sim.last_kind == 2 && sim.last_present_nits == 140);
     /* Brightness while on: a present at that level, then the firmware says so. */
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 70) == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 70) == 0);
     CHECK(sim.last_kind == 2 && sim.last_present_nits == 70 &&
           owner.saved_nits == 70 && owner.brightness_sets == 1);
     serve(100000);
     CHECK(session.client.reported_nits == 70 && session.last_millinits == 70000);
     /* Off; a level set while off is only remembered (item 38). */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
     before = sim.swaps_started;
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 200) == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 200) == 0);
     CHECK(sim.swaps_started == before && owner.brightness_deferred == 1 &&
           owner.saved_nits == 200);
     /* On: Windows' surface again, at the remembered level. */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0);
     CHECK(sim.last_kind == 2 && sim.last_present_nits == 200);
     /* Clamped (item 39). */
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 0) == 0 &&
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 0) == 0 &&
           sim.last_present_nits == 1);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 9999) == 0 &&
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 9999) == 0 &&
           sim.last_present_nits == 500);
     serve(100000);
-    CHECK(asi_j813_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
-          ASI_J813_OWNER_RECORD_SIZE);
+    CHECK(asi_direct_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
+          ASI_DIRECT_OWNER_RECORD_SIZE);
     check_and_dump_ranges(dir, "j813-range-gate7", 1); /* gate 7: front */
     if (dir != NULL) {
         char path[1024];
@@ -2765,35 +2765,35 @@ static void run_owner_surface(const char *dir)
 static void run_owner_surface_edges(void)
 {
     static const struct scenario sc = {0x40, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
     unsigned before;
 
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) == 0);
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
     before = sim.swaps_started;
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0);
     CHECK(owner.surface_attached && sim.swaps_started == before);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0);
     CHECK(sim.last_kind == 2 && sim.violations == 0);
 
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
     before = sim.swaps_started;
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate,
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate,
                                         SHADOW_PA + 0x1000u, FB_W, FB_H,
                                         FB_STRIDE) != 0);
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W / 2u, FB_H, FB_STRIDE) != 0);
     CHECK(!owner.surface_attached && sim.swaps_started == before);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0);
     CHECK(sim.last_kind == 1 && sim.violations == 0);
 }
 
@@ -2802,45 +2802,45 @@ static void run_owner_failures(void)
 {
     static const struct scenario restore_rejected = {0x40, 1, 1, 1, -1, 1, 0, 2, 0};
     static const struct scenario blank_rejected = {0x40, 1, 1, 1, -1, 1, 0, 1, 0};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
 
     start_for_5d(&restore_rejected);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) ==
-          ASI_J813_SESSION_ERR_SWAP);
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) ==
+          ASI_DIRECT_SESSION_ERR_SWAP);
     CHECK(!owner.panel_on && owner.restore_failures == 1 &&
           gate.sleep.restore.submit_ret == 5);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0);
     CHECK(owner.panel_on && owner.restores == 1 && sim.swaps_started == 3);
     CHECK(sim.violations == 0);
 
     start_for_5d(&blank_rejected);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) ==
-          ASI_J813_SESSION_ERR_SWAP);
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_ERR_SWAP);
     CHECK(owner.panel_on && owner.blank_failures == 1 && owner.blanks == 0);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
     CHECK(!owner.panel_on && owner.blanks == 1 && sim.violations == 0);
 }
 
 /* Gate 8: vsync-paced, tear-free flips (items 55-67). The simulated DCP
  * latches a submitted buffer a "vblank" after A408 and only then sends D590;
  * sim.shown / sim.pending say what the panel shows and what is queued. */
-static void flip_frame(struct asi_j813_owner *owner, int32_t l, int32_t t,
+static void flip_frame(struct asi_direct_owner *owner, int32_t l, int32_t t,
                        int32_t r, int32_t b, uint32_t *index,
-                       struct asi_j813_rect *copy)
+                       struct asi_direct_rect *copy)
 {
-    struct asi_j813_rect d = {l, t, r, b};
+    struct asi_direct_rect d = {l, t, r, b};
     int valid = 0;
 
-    CHECK(asi_j813_owner_flip_begin(owner, &session, &d, index, copy, &valid) ==
-          ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_flip_begin(owner, &session, &d, index, copy, &valid) ==
+          ASI_DIRECT_SESSION_OK);
     /* Item 55: never the buffer on the panel or the one queued for it
      * (item 71: a degraded owner draws the front on purpose). */
     if (owner->panel_on && !owner->flip.degraded)
@@ -2852,16 +2852,16 @@ static void flip_frame(struct asi_j813_owner *owner, int32_t l, int32_t t,
     b = b > (int32_t)FB_H ? (int32_t)FB_H : b;
     CHECK(valid && copy->left <= l && copy->top <= t && copy->right >= r &&
           copy->bottom >= b);
-    CHECK(asi_j813_owner_flip_commit(owner, &session, 1) == ASI_J813_SESSION_OK);
+    CHECK(asi_direct_owner_flip_commit(owner, &session, 1) == ASI_DIRECT_SESSION_OK);
 }
 
 static void run_owner_flips(const char *dir)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static uint8_t rec[ASI_J813_OWNER_RECORD_SIZE];
-    struct asi_j813_rect copy, d;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static uint8_t rec[ASI_DIRECT_OWNER_RECORD_SIZE];
+    struct asi_direct_rect copy, d;
     uint32_t index = 9, flips;
     unsigned before;
     int valid = 0;
@@ -2869,17 +2869,17 @@ static void run_owner_flips(const char *dir)
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    gate.arm = ASI_J813_GATE_ARM_I;
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    gate.arm = ASI_DIRECT_GATE_ARM_I;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
     /* Item 61: no flips without an attached surface, or with a wrong size. */
-    CHECK(asi_j813_owner_flip_enable(&owner, &session, BACK_PA,
+    CHECK(asi_direct_owner_flip_enable(&owner, &session, BACK_PA,
                                      (uint64_t)FB_STRIDE * FB_H) != 0 &&
           !owner.flip.enabled);
-    CHECK(asi_j813_owner_flip_begin(&owner, &session, NULL, &index, &copy,
-                                    &valid) == ASI_J813_SESSION_ERR_STATE);
+    CHECK(asi_direct_owner_flip_begin(&owner, &session, NULL, &index, &copy,
+                                    &valid) == ASI_DIRECT_SESSION_ERR_STATE);
     /* Items 69, 70: both buffers mapped, each at its own DART window,
      * before the swap that shows the first. */
-    CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
                                          BACK_PA, (uint64_t)FB_STRIDE * FB_H,
                                          FB_W, FB_H, FB_STRIDE) == 0);
     CHECK(owner.attach.completed && sim.shown == 0 && owner.flip.enabled &&
@@ -2911,13 +2911,13 @@ static void run_owner_flips(const char *dir)
 
     /* Items 60, 63: brightness waits for the flip, presents the new front. */
     CHECK(owner.flip.in_flight);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 100) == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 100) == 0);
     CHECK(!owner.flip.in_flight && owner.flip.front == 0 && sim.shown == 0 &&
           sim.last_present_nits == 100 && owner.surface_physical == SHADOW_PA);
     serve(50000);
 
     /* Item 59: off, a frame goes to the front and lights nothing. */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
     serve(50000);
     CHECK(sim.shown == 3);
     before = sim.swaps_started;
@@ -2926,42 +2926,42 @@ static void run_owner_flips(const char *dir)
           owner.flip.front_draws == 1);
     CHECK(copy.right == 10 && copy.bottom == 10); /* the front had the rest */
     /* On: the restore shows the front, at the saved level. */
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 1) == 0);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0);
     serve(50000);
     CHECK(sim.shown == (int)owner.flip.front && sim.last_present_nits == 100);
 
     /* Item 56: no D590 in time: skipped, nothing lost. */
     flip_frame(&owner, 0, 0, 1, 1, &index, &copy);
     sim.hold_d590 = 1;
-    d = (struct asi_j813_rect){700, 700, 800, 800};
-    CHECK(asi_j813_owner_flip_begin(&owner, &session, &d, &index, &copy,
-                                    &valid) == ASI_J813_SESSION_ERR_BUSY);
+    d = (struct asi_direct_rect){700, 700, 800, 800};
+    CHECK(asi_direct_owner_flip_begin(&owner, &session, &d, &index, &copy,
+                                    &valid) == ASI_DIRECT_SESSION_ERR_BUSY);
     CHECK(owner.flip.wait_timeouts == 1 && owner.flip.in_flight);
     sim.hold_d590 = 0;
-    d = (struct asi_j813_rect){0, 0, 2, 2};
-    CHECK(asi_j813_owner_flip_begin(&owner, &session, &d, &index, &copy,
+    d = (struct asi_direct_rect){0, 0, 2, 2};
+    CHECK(asi_direct_owner_flip_begin(&owner, &session, &d, &index, &copy,
                                     &valid) == 0);
     CHECK(valid && copy.right >= 800 && copy.bottom >= 800 &&
           (int)index != sim.shown);
     /* A failed copy: no flip, the region stays owed. */
     flips = owner.flip.flips;
-    CHECK(asi_j813_owner_flip_commit(&owner, &session, 0) == 0);
+    CHECK(asi_direct_owner_flip_commit(&owner, &session, 0) == 0);
     CHECK(owner.flip.flips == flips && owner.flip.copy_failures == 1);
-    CHECK(asi_j813_owner_flip_begin(&owner, &session, NULL, &index, &copy,
+    CHECK(asi_direct_owner_flip_begin(&owner, &session, NULL, &index, &copy,
                                     &valid) == 0);
     CHECK(valid && copy.right == (int32_t)FB_W);
-    CHECK(asi_j813_owner_flip_commit(&owner, &session, 1) == 0);
+    CHECK(asi_direct_owner_flip_commit(&owner, &session, 1) == 0);
 
     /* Item 69: no sid-0 change while the DCP scanned our buffers. */
     CHECK(sim.sid0_inval_scanning == 0);
     /* Item 66: stop shows the POST buffer again. */
-    CHECK(asi_j813_owner_flip_disable(&owner, &session) == 0);
+    CHECK(asi_direct_owner_flip_disable(&owner, &session) == 0);
     serve(50000);
     CHECK(sim.shown == 0 && !owner.flip.enabled &&
           owner.surface_physical == SHADOW_PA);
-    CHECK(asi_j813_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
-          ASI_J813_OWNER_RECORD_SIZE);
-    CHECK(get32(rec + 0x04) == ASI_J813_OWNER_VERSION && get32(rec + 0x88) == owner.flip.flips &&
+    CHECK(asi_direct_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
+          ASI_DIRECT_OWNER_RECORD_SIZE);
+    CHECK(get32(rec + 0x04) == ASI_DIRECT_OWNER_VERSION && get32(rec + 0x88) == owner.flip.flips &&
           get32(rec + 0x94) == 1 && get64(rec + 0xb0) == BACK_PA &&
           get64(rec + 0xc0) == owner.flip.buffer[1].iova &&
           (get32(rec + 0xc8) & 0xffu) == 0);
@@ -2999,32 +2999,32 @@ static void run_owner_flip_degrade(void)
     static const struct scenario first_flip_rejected =
         {0x80, 1, 1, 1, -1, 1, 0, 2, 16000};
     static const struct scenario plain = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static uint8_t rec[ASI_J813_OWNER_RECORD_SIZE];
-    struct asi_j813_rect copy;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static uint8_t rec[ASI_DIRECT_OWNER_RECORD_SIZE];
+    struct asi_direct_rect copy;
     uint32_t index = 9;
     unsigned before;
 
     start_for_5d(&first_flip_rejected);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
                                          BACK_PA, (uint64_t)FB_STRIDE * FB_H,
                                          FB_W, FB_H, FB_STRIDE) == 0);
     CHECK(owner.flip.enabled && sim.shown == 0);
     /* The first flip's A408 answers 5: degraded, the failure kept. */
     {
-        struct asi_j813_rect d = {0, 0, 50, 50};
+        struct asi_direct_rect d = {0, 0, 50, 50};
         int valid = 0;
 
-        CHECK(asi_j813_owner_flip_begin(&owner, &session, &d, &index, &copy,
+        CHECK(asi_direct_owner_flip_begin(&owner, &session, &d, &index, &copy,
                                         &valid) == 0 && index == 1);
-        CHECK(asi_j813_owner_flip_commit(&owner, &session, 1) ==
-              ASI_J813_SESSION_ERR_SWAP);
+        CHECK(asi_direct_owner_flip_commit(&owner, &session, 1) ==
+              ASI_DIRECT_SESSION_ERR_SWAP);
     }
-    CHECK(owner.flip.degraded && owner.first_failure_kind == ASI_J813_FAILURE_FLIP &&
+    CHECK(owner.flip.degraded && owner.first_failure_kind == ASI_DIRECT_FAILURE_FLIP &&
           owner.first_failure.submit_ret == 5 && owner.flip.failures == 1);
     /* From now on the front (what the panel shows), no swaps, no waits. */
     before = sim.swaps_started;
@@ -3037,12 +3037,12 @@ static void run_owner_flip_degrade(void)
     CHECK(index == 0 && copy.left == 10 && copy.right == 20 &&
           sim.swaps_started == before);
     /* Brightness still works on the front (the channel is fine). */
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 90) == 0 &&
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 90) == 0 &&
           sim.last_present_nits == 90 && sim.shown == 0);
-    CHECK(asi_j813_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
-          ASI_J813_OWNER_RECORD_SIZE);
+    CHECK(asi_direct_owner_record(&owner, &gate, &session, rec, sizeof(rec)) ==
+          ASI_DIRECT_OWNER_RECORD_SIZE);
     CHECK((get32(rec + 0xc8) & 1u) == 1u &&
-          ((get32(rec + 0xc8) >> 8) & 0xffu) == ASI_J813_FAILURE_FLIP &&
+          ((get32(rec + 0xc8) >> 8) & 0xffu) == ASI_DIRECT_FAILURE_FLIP &&
           (get32(rec + 0xd8) & 0x7fffffffu) == 5u);
     CHECK(sim.violations == 0);
 
@@ -3050,8 +3050,8 @@ static void run_owner_flip_degrade(void)
     start_for_5d(&plain);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
                                          BACK_PA, (uint64_t)FB_STRIDE * FB_H,
                                          FB_W, FB_H, FB_STRIDE) == 0);
     flip_frame(&owner, 0, 0, 8, 8, &index, &copy); /* one flip in flight */
@@ -3059,7 +3059,7 @@ static void run_owner_flip_degrade(void)
     before = sim.swaps_started;
     flip_frame(&owner, 0, 0, 8, 8, &index, &copy);
     CHECK(owner.flip.degraded && !owner.flip.in_flight &&
-          owner.first_failure_kind == ASI_J813_FAILURE_WAIT &&
+          owner.first_failure_kind == ASI_DIRECT_FAILURE_WAIT &&
           index == owner.flip.front && sim.swaps_started == before);
     session.dcpep.channel_dirty = 0;
 
@@ -3067,12 +3067,12 @@ static void run_owner_flip_degrade(void)
     start_for_5d(&plain);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
                                          BACK_PA, 4096, FB_W, FB_H,
                                          FB_STRIDE) == 0);
     CHECK(owner.surface_attached && !owner.flip.enabled &&
-          owner.flip.enable_status == ASI_J813_SESSION_ERR_SCANOUT &&
+          owner.flip.enable_status == ASI_DIRECT_SESSION_ERR_SCANOUT &&
           sim.violations == 0);
 }
 
@@ -3105,9 +3105,9 @@ static void fw_syslog_line(uint32_t index, const char *text)
 static void write_tail_case(const char *dir, const char *name,
                             const uint8_t *tail, const char *expect)
 {
-    static uint8_t rec[ASI_J813_CRASHLOG_HEADER + ASI_J813_CRASHLOG_TAIL_SIZE];
-    struct asi_j813_crashlog_where w;
-    struct asi_j813_crashlog_extra x;
+    static uint8_t rec[ASI_DIRECT_CRASHLOG_HEADER + ASI_DIRECT_CRASHLOG_TAIL_SIZE];
+    struct asi_direct_crashlog_where w;
+    struct asi_direct_crashlog_extra x;
     char path[1024];
     size_t n;
     FILE *f;
@@ -3116,22 +3116,22 @@ static void write_tail_case(const char *dir, const char *name,
     w.iova = UINT64_C(0x100070c4000);
     w.size = 0x16000;
     memset(&x, 0, sizeof(x));
-    x.dart[0].status = ASI_J813_ERR_INCOMPLETE;
-    x.dart[1].status = ASI_J813_ERR_INCOMPLETE;
+    x.dart[0].status = ASI_DIRECT_ERR_INCOMPLETE;
+    x.dart[1].status = ASI_DIRECT_ERR_INCOMPLETE;
     x.tail = tail;
-    x.tail_size = ASI_J813_CRASHLOG_TAIL_SIZE;
+    x.tail_size = ASI_DIRECT_CRASHLOG_TAIL_SIZE;
     /* The simulated DCP has no crashlog bytes: not located, tail only. */
-    n = asi_j813_crashlog_record(ASI_J813_ERR_NOT_FOUND,
-                                 ASI_J813_CRASHLOG_SOURCE_CRASH, &w, 7u, NULL,
+    n = asi_direct_crashlog_record(ASI_DIRECT_ERR_NOT_FOUND,
+                                 ASI_DIRECT_CRASHLOG_SOURCE_CRASH, &w, 7u, NULL,
                                  0, &x, rec, sizeof(rec));
     CHECK(n == sizeof(rec) &&
-          get32(rec + 0x120) == ASI_J813_CRASHLOG_TAIL_SIZE &&
-          memcmp(rec + ASI_J813_CRASHLOG_HEADER, tail,
-                 ASI_J813_CRASHLOG_TAIL_SIZE) == 0);
-    CHECK(asi_j813_crashlog_record(ASI_J813_ERR_NOT_FOUND, 2, &w, 7u, NULL, 0,
+          get32(rec + 0x120) == ASI_DIRECT_CRASHLOG_TAIL_SIZE &&
+          memcmp(rec + ASI_DIRECT_CRASHLOG_HEADER, tail,
+                 ASI_DIRECT_CRASHLOG_TAIL_SIZE) == 0);
+    CHECK(asi_direct_crashlog_record(ASI_DIRECT_ERR_NOT_FOUND, 2, &w, 7u, NULL, 0,
                                    &x, rec, sizeof(rec) - 1u) == 0);
-    n = asi_j813_crashlog_record(ASI_J813_ERR_NOT_FOUND,
-                                 ASI_J813_CRASHLOG_SOURCE_CRASH, &w, 7u, NULL,
+    n = asi_direct_crashlog_record(ASI_DIRECT_ERR_NOT_FOUND,
+                                 ASI_DIRECT_CRASHLOG_SOURCE_CRASH, &w, 7u, NULL,
                                  0, &x, rec, sizeof(rec));
     if (dir == NULL)
         return;
@@ -3169,12 +3169,12 @@ static const char *ring_state(const uint8_t *tail, uint32_t slot)
  * `tag` at or after `from`, or -1. */
 static int find_event(uint32_t from, uint32_t kind, const char *tag)
 {
-    uint32_t n = session.events < ASI_J813_TIMELINE ? session.events
-                                                    : ASI_J813_TIMELINE;
+    uint32_t n = session.events < ASI_DIRECT_TIMELINE ? session.events
+                                                    : ASI_DIRECT_TIMELINE;
 
     for (uint32_t i = from; i < n; i++) {
-        const struct asi_j813_event *e =
-            &session.timeline[(session.events - n + i) % ASI_J813_TIMELINE];
+        const struct asi_direct_event *e =
+            &session.timeline[(session.events - n + i) % ASI_DIRECT_TIMELINE];
 
         if (e->kind == kind && (tag == NULL || memcmp(e->tag, tag, 4) == 0))
             return (int)i;
@@ -3204,10 +3204,10 @@ static void run_owner_crash(const char *dir)
 {
     static const struct scenario gate7 = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
     static const struct scenario gate8 = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static uint8_t rec[ASI_J813_GATE_RECORD_MAX];
-    struct asi_j813_rect copy;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static uint8_t rec[ASI_DIRECT_GATE_RECORD_MAX];
+    struct asi_direct_rect copy;
     uint32_t index = 9, handled = 0;
     unsigned words, before;
     uint64_t t0;
@@ -3223,53 +3223,53 @@ static void run_owner_crash(const char *dir)
     CHECK(!session.crashlog_at_boot && !session.crashed &&
           session.rtkit.rtkit.crashlog.device_address == 0);
     memset(&gate, 0, sizeof(gate));
-    gate.arm = ASI_J813_GATE_ARM_H;
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0 &&
           owner.attach.completed);
     /* Items 88-95, boot 109: the firmware logs lines 0x31 and 0x32 just
      * before the panic; the driver acks them without reading them. */
     fw_syslog_line(0x31, "IOMFB: synthetic line 0x31 before the panic");
     fw_syslog_line(0x32, "IOMFB: synthetic line 0x32 before the panic");
-    CHECK(asi_j813_session_service(&session, 64, &handled) ==
-              ASI_J813_SESSION_OK &&
+    CHECK(asi_direct_session_service(&session, 64, &handled) ==
+              ASI_DIRECT_SESSION_OK &&
           sim.syslog_owed == 0);
     fw_crash();
     t0 = sim.clock_us;
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 249) ==
-          ASI_J813_SESSION_ERR_CRASHED);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 249) ==
+          ASI_DIRECT_SESSION_ERR_CRASHED);
     check_crashed_fast(t0, "brightness");
     CHECK(owner.brightness_failures == 1 &&
-          owner.first_failure_kind == ASI_J813_FAILURE_BRIGHTNESS &&
-          owner.first_failure.status == ASI_J813_SESSION_ERR_CRASHED);
+          owner.first_failure_kind == ASI_DIRECT_FAILURE_BRIGHTNESS &&
+          owner.first_failure.status == ASI_DIRECT_SESSION_ERR_CRASHED);
     /* Item 78: the timeline orders it: attach A406/A408 replied, its D590,
      * then the brightness A406 sent, the crash notice, the A406 failing. */
     {
-        int a406 = find_event(0, ASI_J813_EV_REPLY, "A406");
-        int a408 = find_event(0, ASI_J813_EV_REPLY, "A408");
-        int d590 = find_event(0, ASI_J813_EV_CALLBACK, "D590");
+        int a406 = find_event(0, ASI_DIRECT_EV_REPLY, "A406");
+        int a408 = find_event(0, ASI_DIRECT_EV_REPLY, "A408");
+        int d590 = find_event(0, ASI_DIRECT_EV_CALLBACK, "D590");
         int send = a408 < 0 ? -1 : find_event((uint32_t)d590 + 1u,
-                                              ASI_J813_EV_SEND, "A406");
+                                              ASI_DIRECT_EV_SEND, "A406");
         int crash = send < 0 ? -1 : find_event((uint32_t)send,
-                                               ASI_J813_EV_CRASH, NULL);
+                                               ASI_DIRECT_EV_CRASH, NULL);
         int fail = crash < 0 ? -1 : find_event((uint32_t)crash,
-                                               ASI_J813_EV_FAIL, "A406");
+                                               ASI_DIRECT_EV_FAIL, "A406");
 
         CHECK(a406 >= 0 && a408 > a406 && d590 > a408 && send > d590 &&
               crash > send && fail > crash);
     }
     /* Later requests fail at once and send nothing. */
     words = sim.word_count;
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 100) ==
-          ASI_J813_SESSION_ERR_CRASHED);
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) ==
-          ASI_J813_SESSION_ERR_CRASHED && owner.panel_on);
-    CHECK(asi_j813_session_service(&session, 64, &handled) ==
-          ASI_J813_SESSION_ERR_CRASHED && handled == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 100) ==
+          ASI_DIRECT_SESSION_ERR_CRASHED);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_ERR_CRASHED && owner.panel_on);
+    CHECK(asi_direct_session_service(&session, 64, &handled) ==
+          ASI_DIRECT_SESSION_ERR_CRASHED && handled == 0);
     CHECK(sim.word_count == words);
     /* The record says so: crashed, and when. */
-    n = asi_j813_gate_record(&gate, &session, rec, sizeof(rec));
+    n = asi_direct_gate_record(&gate, &session, rec, sizeof(rec));
     CHECK(n != 0 && (get32(rec + 0xd8) & 2u) != 0 &&
           get32(rec + 0x31c) == (uint32_t)((session.crash_us + 999u) / 1000u) &&
           get32(rec + 0x31c) != 0);
@@ -3291,14 +3291,14 @@ static void run_owner_crash(const char *dir)
     /* Items 88-95: the owner's capture (under its lock, after the crash)
      * keeps the last syslog lines and ep 0x20 records from our buffers. */
     {
-        static uint8_t tail[ASI_J813_CRASHLOG_TAIL_SIZE];
+        static uint8_t tail[ASI_DIRECT_CRASHLOG_TAIL_SIZE];
         char expect[4096], states[512];
         uint32_t lines, saved, drained;
         size_t at = 0;
 
-        CHECK(asi_j813_crashlog_tail(&session, tail, sizeof(tail)) ==
+        CHECK(asi_direct_crashlog_tail(&session, tail, sizeof(tail)) ==
               sizeof(tail));
-        CHECK(asi_j813_crashlog_tail(&session, tail, sizeof(tail) - 1u) == 0);
+        CHECK(asi_direct_crashlog_tail(&session, tail, sizeof(tail) - 1u) == 0);
         lines = get32(tail + 0x1c);
         CHECK(get32(tail) == 0u && get32(tail + 4) == 0x4000u &&
               get32(tail + 8) == 1u && get32(tail + 0x0c) == 0x40u &&
@@ -3346,18 +3346,18 @@ static void run_owner_crash(const char *dir)
     start_for_5d(&gate7);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
     fw_crash();
     t0 = sim.clock_us;
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) ==
-          ASI_J813_SESSION_ERR_CRASHED);
+          ASI_DIRECT_SESSION_ERR_CRASHED);
     check_crashed_fast(t0, "attach");
     CHECK(!owner.surface_attached &&
-          owner.first_failure_kind == ASI_J813_FAILURE_ATTACH);
+          owner.first_failure_kind == ASI_DIRECT_FAILURE_ATTACH);
     t0 = sim.clock_us;
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 249) ==
-          ASI_J813_SESSION_ERR_CRASHED && sim.clock_us - t0 < 1000u);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 249) ==
+          ASI_DIRECT_SESSION_ERR_CRASHED && sim.clock_us - t0 < 1000u);
     CHECK(sim.violations == 0);
 
     /* C, gate 8: a flip is in flight when the DCP crashes. Its D590 never
@@ -3368,8 +3368,8 @@ static void run_owner_crash(const char *dir)
     start_for_5d(&gate8);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surfaces(&owner, &session, &gate, SHADOW_PA,
                                          BACK_PA, (uint64_t)FB_STRIDE * FB_H,
                                          FB_W, FB_H, FB_STRIDE) == 0 &&
           owner.flip.enabled);
@@ -3381,7 +3381,7 @@ static void run_owner_crash(const char *dir)
     flip_frame(&owner, 0, 0, 32, 32, &index, &copy);
     check_crashed_fast(t0, "flip");
     CHECK(owner.flip.degraded && !owner.flip.in_flight &&
-          owner.first_failure_kind == ASI_J813_FAILURE_WAIT &&
+          owner.first_failure_kind == ASI_DIRECT_FAILURE_WAIT &&
           index == owner.flip.front && index == 0 &&
           sim.swaps_started == before);
     flip_frame(&owner, 100, 100, 120, 120, &index, &copy);
@@ -3396,8 +3396,8 @@ static void run_owner_crash(const char *dir)
 static void run_owner_late_reply(void)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
     unsigned before;
     uint64_t t0;
 
@@ -3408,32 +3408,32 @@ static void run_owner_late_reply(void)
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0 &&
           owner.attach.completed);
     sim_late_a406_us = 700000;
     before = sim.swaps_started;
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 249) ==
-          ASI_J813_SESSION_ERR_SWAP);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 249) ==
+          ASI_DIRECT_SESSION_ERR_SWAP);
     CHECK(owner.brightness_failures == 1 && session.dcpep.channel_dirty &&
           session.owed.active && session.late_replies == 0 &&
           sim.swaps_started == before + 1u);
     /* Nothing may go out while it is owed. */
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 200) ==
-          ASI_J813_SESSION_ERR_STATE);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 200) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
     serve(800000);
     CHECK(!session.dcpep.channel_dirty && !session.owed.active &&
           session.late_replies == 1 && session.open_swap_id != 0 &&
           session.max_late_us > 0);
-    CHECK(find_event(0, ASI_J813_EV_LATE, "A406") >
-          find_event(0, ASI_J813_EV_FAIL, "A406"));
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 150) == 0);
+    CHECK(find_event(0, ASI_DIRECT_EV_LATE, "A406") >
+          find_event(0, ASI_DIRECT_EV_FAIL, "A406"));
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 150) == 0);
     CHECK(session.late_swaps_reused == 1 && session.open_swap_id == 0 &&
           sim.swaps_started == before + 1u && sim.last_present_nits == 150 &&
           owner.brightness_sets == 1 && owner.saved_nits == 150);
     serve(100000);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 120) == 0 &&
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 120) == 0 &&
           sim.swaps_started == before + 2u && sim.last_present_nits == 120);
     CHECK(sim.violations == 0 && !session.crashed);
 
@@ -3442,15 +3442,15 @@ static void run_owner_late_reply(void)
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
     sim_stall_after_a406_us = 600000;
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0);
     CHECK(owner.surface_attached && owner.attach.completed &&
           session.late_in_drain == 1 && session.late_replies == 1 &&
           !session.dcpep.channel_dirty && !session.owed.active &&
           session.dcpep.deadline_abandoned_calls == 1);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 249) == 0 &&
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 249) == 0 &&
           sim.violations == 0);
 
     /* C, a 600 ms service stall with callbacks pending: all of them are
@@ -3458,8 +3458,8 @@ static void run_owner_late_reply(void)
     start_for_5d(&sc);
     serve(100000);
     memset(&gate, 0, sizeof(gate));
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0);
     report_nits(180); /* a D300 the firmware sends on its own */
     t0 = sim.clock_us;
@@ -3470,7 +3470,7 @@ static void run_owner_late_reply(void)
           session.client.reported_nits == 180 &&
           !session.dcpep.channel_dirty &&
           session.dcpep.deadline_abandoned_calls == 0);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 90) == 0 &&
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 90) == 0 &&
           sim.last_present_nits == 90 && sim.violations == 0);
 }
 
@@ -3533,7 +3533,7 @@ static uint32_t synthetic_crashlog(uint8_t *b, size_t cap)
     put32(p + 68, 0x1010);
     off = cl_section(b, off, "Cmbx", p, 28 + 2 * 24);
     off = cl_section(b, off, "CLHE", p, 0); /* footer */
-    put32(b, ASI_J813_CRASHLOG_CLHE);
+    put32(b, ASI_DIRECT_CRASHLOG_CLHE);
     put32(b + 4, 1);
     put32(b + 8, off);
     return off;
@@ -3541,16 +3541,16 @@ static uint32_t synthetic_crashlog(uint8_t *b, size_t cap)
 
 static void run_crashlog(const char *dir)
 {
-    static struct asi_j813_probe_result probe;
-    static uint8_t fw[ASI_J813_CRASHLOG_SIZE];
-    static uint8_t rec[ASI_J813_CRASHLOG_HEADER + ASI_J813_CRASHLOG_MAX];
+    static struct asi_direct_probe_result probe;
+    static uint8_t fw[ASI_DIRECT_CRASHLOG_SIZE];
+    static uint8_t rec[ASI_DIRECT_CRASHLOG_HEADER + ASI_DIRECT_CRASHLOG_MAX];
     static const uint8_t abc_sha[32] = {
         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40,
         0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17,
         0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
-    struct asi_j813_crashlog_where w;
-    struct asi_j813_crashlog_shape shape;
-    struct asi_j813_crashlog_extra x;
+    struct asi_direct_crashlog_where w;
+    struct asi_direct_crashlog_shape shape;
+    struct asi_direct_crashlog_extra x;
     uint8_t digest[32];
     uint32_t used;
     size_t n;
@@ -3562,104 +3562,104 @@ static void run_crashlog(const char *dir)
     x.compared = sizeof(fw);
     /* v2.4 (PARAMS3 0x2a2a0204): sid 0's bitmap bit and its record: code 0
      * level 3 (PTE invalid), a read, DVA 0x10009a40000. */
-    x.dart[ASI_J813_CRASHLOG_DART_DISP0] = (struct asi_j813_crashlog_dart){
-        ASI_J813_OK, UINT32_C(0x2a2a0204), 0, 0, 0, 0, 1u, 0, 0,
+    x.dart[ASI_DIRECT_CRASHLOG_DART_DISP0] = (struct asi_direct_crashlog_dart){
+        ASI_DIRECT_OK, UINT32_C(0x2a2a0204), 0, 0, 0, 0, 1u, 0, 0,
         {{0, UINT32_C(0x3000), UINT32_C(0x09a40000), 0x100u},
          {16, 0, 0, 0}}};
-    x.dart[ASI_J813_CRASHLOG_DART_DCP] = (struct asi_j813_crashlog_dart){
-        ASI_J813_OK, UINT32_C(0x2a2a0204), 0, 0, 0, 0, 0, 0, 0,
-        {{23, 0, 0, 0}, {ASI_J813_DART_NO_SID, 0, 0, 0}}};
+    x.dart[ASI_DIRECT_CRASHLOG_DART_DCP] = (struct asi_direct_crashlog_dart){
+        ASI_DIRECT_OK, UINT32_C(0x2a2a0204), 0, 0, 0, 0, 0, 0, 0,
+        {{23, 0, 0, 0}, {ASI_DIRECT_DART_NO_SID, 0, 0, 0}}};
 
     /* SHA-256 known answers ("abc"; and two-block padding at 56 bytes). */
-    asi_j813_sha256((const uint8_t *)"abc", 3, digest);
+    asi_direct_sha256((const uint8_t *)"abc", 3, digest);
     CHECK(memcmp(digest, abc_sha, 32) == 0);
 
     /* Boot 109's probe: sid 23 walked, run 9 holds the crashlog. */
-    asi_j813_probe_init(&probe);
+    asi_direct_probe_init(&probe);
     probe.streams[2].walked = 1;
-    probe.streams[2].walk_status = ASI_J813_OK;
+    probe.streams[2].walk_status = ASI_DIRECT_OK;
     probe.streams[0].walked = 1;
     probe.run_count = 3;
-    probe.runs[0] = (struct asi_j813_probe_run){UINT64_C(0x100070c4000),
+    probe.runs[0] = (struct asi_direct_probe_run){UINT64_C(0x100070c4000),
                                                 UINT64_C(0x103e1e40000),
                                                 0x20000, 0, 0}; /* sid 0 */
-    probe.runs[1] = (struct asi_j813_probe_run){UINT64_C(0x100070c4000),
+    probe.runs[1] = (struct asi_direct_probe_run){UINT64_C(0x100070c4000),
                                                 UINT64_C(0x103e1390000),
                                                 0x20000, 2, 0};
-    probe.runs[2] = (struct asi_j813_probe_run){UINT64_C(0x10005ea4000),
+    probe.runs[2] = (struct asi_direct_probe_run){UINT64_C(0x10005ea4000),
                                                 UINT64_C(0x100002cc000),
                                                 0x7dc000, 2, 1}; /* OS RAM */
     CHECK(probe.streams[2].sid == ASI_J813_DCP_SID &&
-          probe.streams[2].dart_role == ASI_J813_DCP_DART);
-    CHECK(asi_j813_crashlog_locate(&probe, ASI_J813_CRASHLOG_IOVA,
-                                   ASI_J813_CRASHLOG_SIZE, &w) == ASI_J813_OK);
+          probe.streams[2].dart_role == ASI_DIRECT_DCP_DART);
+    CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA,
+                                   ASI_DIRECT_CRASHLOG_SIZE, &w) == ASI_DIRECT_OK);
     CHECK(w.physical == UINT64_C(0x103e1390000) &&
           w.run_iova == UINT64_C(0x100070c4000) && w.run_length == 0x20000);
     /* Inside the run but offset: the PA follows. */
-    CHECK(asi_j813_crashlog_locate(&probe, UINT64_C(0x100070c8000), 0x4000,
-                                   &w) == ASI_J813_OK &&
+    CHECK(asi_direct_crashlog_locate(&probe, UINT64_C(0x100070c8000), 0x4000,
+                                   &w) == ASI_DIRECT_OK &&
           w.physical == UINT64_C(0x103e1394000));
     /* Straddles the run's end, past it, OS RAM, bad sizes, not walked. */
-    CHECK(asi_j813_crashlog_locate(&probe, UINT64_C(0x100070d0000), 0x16000,
-                                   &w) == ASI_J813_ERR_NOT_FOUND);
-    CHECK(asi_j813_crashlog_locate(&probe, UINT64_C(0x100070e4000), 0x1000,
-                                   &w) == ASI_J813_ERR_NOT_FOUND);
-    CHECK(asi_j813_crashlog_locate(&probe, UINT64_C(0x10005ea4000), 0x4000,
-                                   &w) == ASI_J813_ERR_TABLE_IN_OS_RAM);
-    CHECK(asi_j813_crashlog_locate(&probe, ASI_J813_CRASHLOG_IOVA, 0, &w) ==
-          ASI_J813_ERR_ARGUMENT);
-    CHECK(asi_j813_crashlog_locate(&probe, ASI_J813_CRASHLOG_IOVA,
-                                   ASI_J813_CRASHLOG_MAX + 0x1000u, &w) ==
-          ASI_J813_ERR_ARGUMENT);
-    CHECK(asi_j813_crashlog_locate(&probe, ASI_J813_CRASHLOG_IOVA + 4u, 0x1000,
-                                   &w) == ASI_J813_ERR_ARGUMENT);
-    CHECK(asi_j813_crashlog_locate(&probe, UINT64_MAX - 0xfffu, 0x2000, &w) ==
-          ASI_J813_ERR_ARGUMENT);
+    CHECK(asi_direct_crashlog_locate(&probe, UINT64_C(0x100070d0000), 0x16000,
+                                   &w) == ASI_DIRECT_ERR_NOT_FOUND);
+    CHECK(asi_direct_crashlog_locate(&probe, UINT64_C(0x100070e4000), 0x1000,
+                                   &w) == ASI_DIRECT_ERR_NOT_FOUND);
+    CHECK(asi_direct_crashlog_locate(&probe, UINT64_C(0x10005ea4000), 0x4000,
+                                   &w) == ASI_DIRECT_ERR_TABLE_IN_OS_RAM);
+    CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA, 0, &w) ==
+          ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA,
+                                   ASI_DIRECT_CRASHLOG_MAX + 0x1000u, &w) ==
+          ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA + 4u, 0x1000,
+                                   &w) == ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(asi_direct_crashlog_locate(&probe, UINT64_MAX - 0xfffu, 0x2000, &w) ==
+          ASI_DIRECT_ERR_ARGUMENT);
     probe.streams[2].walked = 0;
-    CHECK(asi_j813_crashlog_locate(&probe, ASI_J813_CRASHLOG_IOVA,
-                                   ASI_J813_CRASHLOG_SIZE, &w) ==
-          ASI_J813_ERR_INCOMPLETE);
+    CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA,
+                                   ASI_DIRECT_CRASHLOG_SIZE, &w) ==
+          ASI_DIRECT_ERR_INCOMPLETE);
     probe.streams[2].walked = 1;
 
     /* Parse rules. */
     used = synthetic_crashlog(fw, sizeof(fw));
-    CHECK(asi_j813_crashlog_used(fw, sizeof(fw)) == used);
-    CHECK(asi_j813_crashlog_parse(fw, used, &shape) == ASI_J813_OK &&
+    CHECK(asi_direct_crashlog_used(fw, sizeof(fw)) == used);
+    CHECK(asi_direct_crashlog_parse(fw, used, &shape) == ASI_DIRECT_OK &&
           shape.sections == 5 && shape.size == used &&
-          shape.layout == ASI_J813_CRASHLOG_LAYOUT_CLHE && shape.logs == 1u &&
-          shape.flags == (ASI_J813_CRASHLOG_HAS_FOOTER |
-                          ASI_J813_CRASHLOG_HAS_CSTR |
-                          ASI_J813_CRASHLOG_HAS_CVER |
-                          ASI_J813_CRASHLOG_HAS_CTIM |
-                          ASI_J813_CRASHLOG_HAS_CMBX |
-                          ASI_J813_CRASHLOG_HAS_CRG8));
+          shape.layout == ASI_DIRECT_CRASHLOG_LAYOUT_CLHE && shape.logs == 1u &&
+          shape.flags == (ASI_DIRECT_CRASHLOG_HAS_FOOTER |
+                          ASI_DIRECT_CRASHLOG_HAS_CSTR |
+                          ASI_DIRECT_CRASHLOG_HAS_CVER |
+                          ASI_DIRECT_CRASHLOG_HAS_CTIM |
+                          ASI_DIRECT_CRASHLOG_HAS_CMBX |
+                          ASI_DIRECT_CRASHLOG_HAS_CRG8));
     {
         static uint8_t bad[0x1000];
 
         memset(bad, 0, sizeof(bad));
-        CHECK(asi_j813_crashlog_parse(bad, sizeof(bad), &shape) ==
-              ASI_J813_ERR_WIRE);
-        CHECK(asi_j813_crashlog_used(bad, sizeof(bad)) == sizeof(bad));
+        CHECK(asi_direct_crashlog_parse(bad, sizeof(bad), &shape) ==
+              ASI_DIRECT_ERR_WIRE);
+        CHECK(asi_direct_crashlog_used(bad, sizeof(bad)) == sizeof(bad));
         memcpy(bad, fw, 0x100);
         put32(bad + 8, 0x2000); /* header.size past the buffer */
-        CHECK(asi_j813_crashlog_parse(bad, sizeof(bad), &shape) ==
-              ASI_J813_ERR_SIZE);
+        CHECK(asi_direct_crashlog_parse(bad, sizeof(bad), &shape) ==
+              ASI_DIRECT_ERR_SIZE);
         memcpy(bad, fw, used < sizeof(bad) ? used : sizeof(bad));
         put32(bad + 0x20 + 12, 0x5000); /* a section overruns */
-        CHECK(asi_j813_crashlog_parse(bad, used, &shape) == ASI_J813_ERR_SIZE);
+        CHECK(asi_direct_crashlog_parse(bad, used, &shape) == ASI_DIRECT_ERR_SIZE);
     }
 
     /* The dump record: located, read, parsed: captured; SHA of the kept
      * bytes; the kept bytes are header.size, not the whole 0x16000. */
-    CHECK(asi_j813_crashlog_locate(&probe, ASI_J813_CRASHLOG_IOVA,
-                                   ASI_J813_CRASHLOG_SIZE, &w) == ASI_J813_OK);
-    n = asi_j813_crashlog_record(ASI_J813_OK, ASI_J813_CRASHLOG_SOURCE_DUMP,
+    CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA,
+                                   ASI_DIRECT_CRASHLOG_SIZE, &w) == ASI_DIRECT_OK);
+    n = asi_direct_crashlog_record(ASI_DIRECT_OK, ASI_DIRECT_CRASHLOG_SOURCE_DUMP,
                                  &w, 0, fw, sizeof(fw), &x, rec, sizeof(rec));
-    CHECK(n == ASI_J813_CRASHLOG_HEADER + used);
-    CHECK(get32(rec) == ASI_J813_CRASHLOG_MAGIC && get32(rec + 4) == 3u &&
+    CHECK(n == ASI_DIRECT_CRASHLOG_HEADER + used);
+    CHECK(get32(rec) == ASI_DIRECT_CRASHLOG_MAGIC && get32(rec + 4) == 3u &&
           get32(rec + 0x38) == used && (get32(rec + 0x48) >> 31) == 1u &&
           get32(rec + 0x40) == 0u);
-    CHECK(get32(rec + 0x70) == ASI_J813_CRASHLOG_LAYOUT_CLHE &&
+    CHECK(get32(rec + 0x70) == ASI_DIRECT_CRASHLOG_LAYOUT_CLHE &&
           get32(rec + 0x74) == 1u && get32(rec + 0x84) == sizeof(fw) &&
           get32(rec + 0x88) == 0u && get32(rec + 0x90) == 0u &&
           get32(rec + 0x94) == UINT32_C(0x2a2a0204) &&
@@ -3668,29 +3668,29 @@ static void run_crashlog(const char *dir)
           get32(rec + 0xbc) == UINT32_C(0x09a40000) &&
           get32(rec + 0xc0) == 0x100u && get32(rec + 0xc4) == 16u &&
           get32(rec + 0xd8) == 0u && get32(rec + 0xfc) == 23u &&
-          get32(rec + 0x10c) == ASI_J813_DART_NO_SID &&
+          get32(rec + 0x10c) == ASI_DIRECT_DART_NO_SID &&
           get32(rec + 0x120) == 0u);
-    asi_j813_sha256(rec + ASI_J813_CRASHLOG_HEADER, used, digest);
+    asi_direct_sha256(rec + ASI_DIRECT_CRASHLOG_HEADER, used, digest);
     CHECK(memcmp(digest, rec + 0x50, 32) == 0);
-    CHECK(asi_j813_crashlog_record(ASI_J813_OK, 1, &w, 0, fw, sizeof(fw), &x,
-                                   rec, ASI_J813_CRASHLOG_HEADER + used - 1u) ==
+    CHECK(asi_direct_crashlog_record(ASI_DIRECT_OK, 1, &w, 0, fw, sizeof(fw), &x,
+                                   rec, ASI_DIRECT_CRASHLOG_HEADER + used - 1u) ==
           0);
     /* Item 84: one word differed on the second read: kept, never captured;
      * no re-read at all (extra NULL): never captured, DARTs "not read". */
     x.mismatches = 1;
     x.first_mismatch = 0x40;
-    CHECK(asi_j813_crashlog_record(ASI_J813_OK, 1, &w, 0, fw, sizeof(fw), &x,
+    CHECK(asi_direct_crashlog_record(ASI_DIRECT_OK, 1, &w, 0, fw, sizeof(fw), &x,
                                    rec, sizeof(rec)) == n &&
           (get32(rec + 0x48) >> 31) == 0u && get32(rec + 0x40) == 0u &&
           get32(rec + 0x88) == 1u && get32(rec + 0x8c) == 0x40u);
     x.mismatches = 0;
     x.first_mismatch = 0;
-    CHECK(asi_j813_crashlog_record(ASI_J813_OK, 1, &w, 0, fw, sizeof(fw), NULL,
+    CHECK(asi_direct_crashlog_record(ASI_DIRECT_OK, 1, &w, 0, fw, sizeof(fw), NULL,
                                    rec, sizeof(rec)) == n &&
           (get32(rec + 0x48) >> 31) == 0u &&
-          (int32_t)get32(rec + 0x90) == ASI_J813_ERR_INCOMPLETE &&
-          (int32_t)get32(rec + 0xd8) == ASI_J813_ERR_INCOMPLETE);
-    n = asi_j813_crashlog_record(ASI_J813_OK, ASI_J813_CRASHLOG_SOURCE_DUMP,
+          (int32_t)get32(rec + 0x90) == ASI_DIRECT_ERR_INCOMPLETE &&
+          (int32_t)get32(rec + 0xd8) == ASI_DIRECT_ERR_INCOMPLETE);
+    n = asi_direct_crashlog_record(ASI_DIRECT_OK, ASI_DIRECT_CRASHLOG_SOURCE_DUMP,
                                  &w, 0, fw, sizeof(fw), &x, rec, sizeof(rec));
     if (dir != NULL) {
         char path[1024];
@@ -3726,18 +3726,18 @@ static void run_crashlog(const char *dir)
     }
     /* Not a crashlog (an idle area): read but not captured. */
     memset(fw, 0, sizeof(fw));
-    n = asi_j813_crashlog_record(ASI_J813_OK, ASI_J813_CRASHLOG_SOURCE_DUMP,
+    n = asi_direct_crashlog_record(ASI_DIRECT_OK, ASI_DIRECT_CRASHLOG_SOURCE_DUMP,
                                  &w, 0, fw, sizeof(fw), &x, rec, sizeof(rec));
-    CHECK(n == ASI_J813_CRASHLOG_HEADER + sizeof(fw) &&
+    CHECK(n == ASI_DIRECT_CRASHLOG_HEADER + sizeof(fw) &&
           (get32(rec + 0x48) >> 31) == 0u &&
-          (int32_t)get32(rec + 0x40) == ASI_J813_ERR_WIRE &&
-          get32(rec + 0x70) == ASI_J813_CRASHLOG_LAYOUT_NONE);
+          (int32_t)get32(rec + 0x40) == ASI_DIRECT_ERR_WIRE &&
+          get32(rec + 0x70) == ASI_DIRECT_CRASHLOG_LAYOUT_NONE);
     /* Not located: a header only, never "captured". */
-    n = asi_j813_crashlog_record(ASI_J813_ERR_NOT_FOUND,
-                                 ASI_J813_CRASHLOG_SOURCE_DUMP, &w, 0, NULL, 0,
+    n = asi_direct_crashlog_record(ASI_DIRECT_ERR_NOT_FOUND,
+                                 ASI_DIRECT_CRASHLOG_SOURCE_DUMP, &w, 0, NULL, 0,
                                  &x, rec, sizeof(rec));
-    CHECK(n == ASI_J813_CRASHLOG_HEADER && (get32(rec + 0x48) >> 31) == 0u &&
-          (int32_t)get32(rec + 0x0c) == ASI_J813_ERR_NOT_FOUND);
+    CHECK(n == ASI_DIRECT_CRASHLOG_HEADER && (get32(rec + 0x48) >> 31) == 0u &&
+          (int32_t)get32(rec + 0x0c) == ASI_DIRECT_ERR_NOT_FOUND);
 }
 
 /* Items 80-84 against boot 109's real crashlog bytes, read from the
@@ -3765,7 +3765,7 @@ static void b109_container(uint8_t *p, uint32_t size, uint32_t offset,
                            uint32_t length)
 {
     memset(p, 0, 44);
-    put32(p, ASI_J813_CRASHLOG_CLGH);
+    put32(p, ASI_DIRECT_CRASHLOG_CLGH);
     put32(p + 4, 0x202u);
     put32(p + 8, size);
     put32(p + 12, UINT32_C(0x64656570)); /* 'deep' */
@@ -3816,13 +3816,13 @@ static void b109_mutate(uint8_t *b, const uint8_t *real, unsigned m)
 static const char *crashlog_status_name(int s)
 {
     switch (s) {
-    case ASI_J813_OK: return "ok";
-    case ASI_J813_ERR_COUNT: return "count";
-    case ASI_J813_ERR_WIRE: return "no_log_header";
-    case ASI_J813_ERR_UNSUPPORTED: return "unsupported";
-    case ASI_J813_ERR_AMBIGUOUS: return "ambiguous";
-    case ASI_J813_ERR_INCOMPLETE: return "incomplete";
-    case ASI_J813_ERR_SIZE: return "size";
+    case ASI_DIRECT_OK: return "ok";
+    case ASI_DIRECT_ERR_COUNT: return "count";
+    case ASI_DIRECT_ERR_WIRE: return "no_log_header";
+    case ASI_DIRECT_ERR_UNSUPPORTED: return "unsupported";
+    case ASI_DIRECT_ERR_AMBIGUOUS: return "ambiguous";
+    case ASI_DIRECT_ERR_INCOMPLETE: return "incomplete";
+    case ASI_DIRECT_ERR_SIZE: return "size";
     default: return "?";
     }
 }
@@ -3842,7 +3842,7 @@ static void write_file(const char *dir, const char *name, const char *suffix,
 static void run_crashlog_capture(const char *dir)
 {
     static uint8_t real[B109_BYTES], b[B109_BYTES];
-    static uint8_t rec[ASI_J813_CRASHLOG_HEADER + ASI_J813_CRASHLOG_MAX];
+    static uint8_t rec[ASI_DIRECT_CRASHLOG_HEADER + ASI_DIRECT_CRASHLOG_MAX];
     static const char *layouts[3] = {"none", "CLHE", "CLGH"};
     static const struct {
         const char *name;
@@ -3854,48 +3854,48 @@ static void run_crashlog_capture(const char *dir)
         uint32_t logs;
         uint32_t mismatches; /* item 84 */
     } cases[] = {
-        {"real", B109_REAL, B109_SIZE, ASI_J813_OK, 2, B109_SIZE, 3, 0},
-        {"region", B109_REAL, B109_BYTES, ASI_J813_OK, 2, B109_SIZE, 3, 0},
-        {"truncated", B109_REAL, 0x10000u, ASI_J813_ERR_SIZE, 2, 0x10000u, 0, 0},
-        {"short", B109_REAL, 16u, ASI_J813_ERR_SIZE, 2, 16u, 0, 0},
-        {"zero", B109_ZERO, B109_SIZE, ASI_J813_ERR_WIRE, 0, B109_SIZE, 0, 0},
-        {"neither-tag", B109_TAG, B109_SIZE, ASI_J813_ERR_WIRE, 0, B109_SIZE, 0, 0},
-        {"size-past-region", B109_SIZE_PAST, B109_SIZE, ASI_J813_ERR_SIZE, 2,
+        {"real", B109_REAL, B109_SIZE, ASI_DIRECT_OK, 2, B109_SIZE, 3, 0},
+        {"region", B109_REAL, B109_BYTES, ASI_DIRECT_OK, 2, B109_SIZE, 3, 0},
+        {"truncated", B109_REAL, 0x10000u, ASI_DIRECT_ERR_SIZE, 2, 0x10000u, 0, 0},
+        {"short", B109_REAL, 16u, ASI_DIRECT_ERR_SIZE, 2, 16u, 0, 0},
+        {"zero", B109_ZERO, B109_SIZE, ASI_DIRECT_ERR_WIRE, 0, B109_SIZE, 0, 0},
+        {"neither-tag", B109_TAG, B109_SIZE, ASI_DIRECT_ERR_WIRE, 0, B109_SIZE, 0, 0},
+        {"size-past-region", B109_SIZE_PAST, B109_SIZE, ASI_DIRECT_ERR_SIZE, 2,
          B109_SIZE, 0, 0},
         {"size-below-table", B109_SIZE_BELOW_TABLE, B109_SIZE,
-         ASI_J813_ERR_SIZE, 2, B109_SIZE, 0, 0},
-        {"huge-count", B109_COUNT, B109_SIZE, ASI_J813_ERR_COUNT, 2, B109_SIZE,
+         ASI_DIRECT_ERR_SIZE, 2, B109_SIZE, 0, 0},
+        {"huge-count", B109_COUNT, B109_SIZE, ASI_DIRECT_ERR_COUNT, 2, B109_SIZE,
          0, 0},
-        {"entry-past-container", B109_ENTRY_PAST, B109_SIZE, ASI_J813_ERR_SIZE,
+        {"entry-past-container", B109_ENTRY_PAST, B109_SIZE, ASI_DIRECT_ERR_SIZE,
          2, B109_SIZE, 2, 0},
-        {"entry-in-table", B109_ENTRY_IN_TABLE, B109_SIZE, ASI_J813_ERR_SIZE, 2,
+        {"entry-in-table", B109_ENTRY_IN_TABLE, B109_SIZE, ASI_DIRECT_ERR_SIZE, 2,
          B109_SIZE, 0, 0},
-        {"overlap", B109_OVERLAP, B109_SIZE, ASI_J813_ERR_AMBIGUOUS, 2,
+        {"overlap", B109_OVERLAP, B109_SIZE, ASI_DIRECT_ERR_AMBIGUOUS, 2,
          B109_SIZE, 2, 0},
-        {"too-deep", B109_DEPTH, B109_SIZE, ASI_J813_ERR_UNSUPPORTED, 2,
+        {"too-deep", B109_DEPTH, B109_SIZE, ASI_DIRECT_ERR_UNSUPPORTED, 2,
          B109_SIZE, 0, 0},
-        {"log-size-wrong", B109_LOG_SIZE_OFF, B109_SIZE, ASI_J813_ERR_SIZE, 2,
+        {"log-size-wrong", B109_LOG_SIZE_OFF, B109_SIZE, ASI_DIRECT_ERR_SIZE, 2,
          B109_SIZE, 1, 0},
         {"log-size-past-entry", B109_LOG_SIZE_PAST, B109_SIZE,
-         ASI_J813_ERR_SIZE, 2, B109_SIZE, 1, 0},
+         ASI_DIRECT_ERR_SIZE, 2, B109_SIZE, 1, 0},
         {"log-size-short", B109_LOG_SIZE_SHORT, B109_SIZE,
-         ASI_J813_ERR_INCOMPLETE, 2, B109_SIZE, 1, 0},
-        {"no-footer", B109_NO_FOOTER, B109_SIZE, ASI_J813_ERR_INCOMPLETE, 2,
+         ASI_DIRECT_ERR_INCOMPLETE, 2, B109_SIZE, 1, 0},
+        {"no-footer", B109_NO_FOOTER, B109_SIZE, ASI_DIRECT_ERR_INCOMPLETE, 2,
          B109_SIZE, 1, 0},
-        {"torn-footer", B109_TORN_FOOTER, B109_SIZE, ASI_J813_ERR_INCOMPLETE, 2,
+        {"torn-footer", B109_TORN_FOOTER, B109_SIZE, ASI_DIRECT_ERR_INCOMPLETE, 2,
          B109_SIZE, 1, 0},
-        {"no-panic", B109_NO_PANIC, B109_SIZE, ASI_J813_ERR_INCOMPLETE, 2,
+        {"no-panic", B109_NO_PANIC, B109_SIZE, ASI_DIRECT_ERR_INCOMPLETE, 2,
          B109_SIZE, 3, 0},
-        {"other-entry", B109_OTHER_ENTRY, B109_SIZE, ASI_J813_OK, 2, B109_SIZE,
+        {"other-entry", B109_OTHER_ENTRY, B109_SIZE, ASI_DIRECT_OK, 2, B109_SIZE,
          2, 0},
-        {"bare-clhe", B109_BARE, B109_SIZE, ASI_J813_OK, 1, 0x2e70u, 1, 0},
-        {"changed-between-reads", B109_REAL, B109_SIZE, ASI_J813_OK, 2,
+        {"bare-clhe", B109_BARE, B109_SIZE, ASI_DIRECT_OK, 1, 0x2e70u, 1, 0},
+        {"changed-between-reads", B109_REAL, B109_SIZE, ASI_DIRECT_OK, 2,
          B109_SIZE, 3, 3},
     };
     const char *path = getenv("J813_CRASHLOG_CAPTURE");
-    struct asi_j813_crashlog_where w;
-    struct asi_j813_crashlog_shape shape;
-    struct asi_j813_crashlog_extra x;
+    struct asi_direct_crashlog_where w;
+    struct asi_direct_crashlog_shape shape;
+    struct asi_direct_crashlog_extra x;
     uint8_t digest[32];
     char text[4096];
     FILE *f;
@@ -3912,36 +3912,36 @@ static void run_crashlog_capture(const char *dir)
     n = fread(real, 1, sizeof(real), f);
     CHECK(n == B109_BYTES && fgetc(f) == EOF);
     fclose(f);
-    asi_j813_sha256(real, sizeof(real), digest);
+    asi_direct_sha256(real, sizeof(real), digest);
     CHECK(memcmp(digest, b109_sha256, sizeof(digest)) == 0);
 
     memset(&w, 0, sizeof(w));
-    w.iova = ASI_J813_CRASHLOG_IOVA;
+    w.iova = ASI_DIRECT_CRASHLOG_IOVA;
     w.size = B109_SIZE;
     w.physical = UINT64_C(0x103e1390000);
-    w.run_iova = ASI_J813_CRASHLOG_IOVA;
+    w.run_iova = ASI_DIRECT_CRASHLOG_IOVA;
     w.run_length = B109_BYTES;
 
     /* The real container, walked by the driver's own parse. */
-    CHECK(asi_j813_crashlog_used(real, B109_BYTES) == B109_SIZE);
-    CHECK(asi_j813_crashlog_parse(real, B109_SIZE, &shape) == ASI_J813_OK);
-    CHECK(shape.layout == ASI_J813_CRASHLOG_LAYOUT_CLGH &&
+    CHECK(asi_direct_crashlog_used(real, B109_BYTES) == B109_SIZE);
+    CHECK(asi_direct_crashlog_parse(real, B109_SIZE, &shape) == ASI_DIRECT_OK);
+    CHECK(shape.layout == ASI_DIRECT_CRASHLOG_LAYOUT_CLGH &&
           shape.size == B109_SIZE && shape.version == 0x202u &&
           shape.logs == 3u && shape.entries == 4u && shape.depth == 2u &&
           shape.sections == 21u &&
-          shape.flags == (ASI_J813_CRASHLOG_HAS_FOOTER |
-                          ASI_J813_CRASHLOG_HAS_CSTR |
-                          ASI_J813_CRASHLOG_HAS_CVER |
-                          ASI_J813_CRASHLOG_HAS_CTIM |
-                          ASI_J813_CRASHLOG_HAS_CMBX |
-                          ASI_J813_CRASHLOG_HAS_CCST));
+          shape.flags == (ASI_DIRECT_CRASHLOG_HAS_FOOTER |
+                          ASI_DIRECT_CRASHLOG_HAS_CSTR |
+                          ASI_DIRECT_CRASHLOG_HAS_CVER |
+                          ASI_DIRECT_CRASHLOG_HAS_CTIM |
+                          ASI_DIRECT_CRASHLOG_HAS_CMBX |
+                          ASI_DIRECT_CRASHLOG_HAS_CCST));
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char name[128];
         int captured;
 
         b109_mutate(b, real, cases[i].mutation);
-        CHECK(asi_j813_crashlog_parse(b, asi_j813_crashlog_used(b, cases[i].read),
+        CHECK(asi_direct_crashlog_parse(b, asi_direct_crashlog_used(b, cases[i].read),
                                       &shape) == cases[i].status);
         CHECK(shape.layout == cases[i].layout && shape.logs == cases[i].logs);
         memset(&x, 0, sizeof(x));
@@ -3949,23 +3949,23 @@ static void run_crashlog_capture(const char *dir)
         x.mismatches = cases[i].mismatches;
         x.first_mismatch = cases[i].mismatches != 0 ? 0x1234u : 0u;
         /* The host reads no DART: those stay "not read". */
-        x.dart[0].status = ASI_J813_ERR_INCOMPLETE;
-        x.dart[1].status = ASI_J813_ERR_INCOMPLETE;
-        n = asi_j813_crashlog_record(ASI_J813_OK, ASI_J813_CRASHLOG_SOURCE_CRASH,
+        x.dart[0].status = ASI_DIRECT_ERR_INCOMPLETE;
+        x.dart[1].status = ASI_DIRECT_ERR_INCOMPLETE;
+        n = asi_direct_crashlog_record(ASI_DIRECT_OK, ASI_DIRECT_CRASHLOG_SOURCE_CRASH,
                                      &w, 1234u, b, cases[i].read, &x, rec,
                                      sizeof(rec));
-        CHECK(n == ASI_J813_CRASHLOG_HEADER + cases[i].kept &&
+        CHECK(n == ASI_DIRECT_CRASHLOG_HEADER + cases[i].kept &&
               get32(rec + 0x38) == cases[i].kept &&
               (int32_t)get32(rec + 0x40) == cases[i].status &&
               get32(rec + 0x70) == cases[i].layout);
-        captured = cases[i].status == ASI_J813_OK && cases[i].mismatches == 0;
+        captured = cases[i].status == ASI_DIRECT_OK && cases[i].mismatches == 0;
         CHECK((get32(rec + 0x48) >> 31) == (uint32_t)captured);
-        asi_j813_sha256(b, cases[i].kept, digest);
+        asi_direct_sha256(b, cases[i].kept, digest);
         CHECK(memcmp(digest, rec + 0x50, 32) == 0);
         /* Item 83: one byte short of the record is refused whole. */
-        CHECK(asi_j813_crashlog_record(ASI_J813_OK, 2, &w, 0, b, cases[i].read,
+        CHECK(asi_direct_crashlog_record(ASI_DIRECT_OK, 2, &w, 0, b, cases[i].read,
                                        &x, rec, n - 1u) == 0);
-        n = asi_j813_crashlog_record(ASI_J813_OK, ASI_J813_CRASHLOG_SOURCE_CRASH,
+        n = asi_direct_crashlog_record(ASI_DIRECT_OK, ASI_DIRECT_CRASHLOG_SOURCE_CRASH,
                                      &w, 1234u, b, cases[i].read, &x, rec,
                                      sizeof(rec));
         if (dir == NULL)
@@ -3983,8 +3983,8 @@ static void run_crashlog_capture(const char *dir)
         write_file(dir, name, ".expect.json", text, strlen(text));
     }
     /* Item 83: a read over the limit is refused, nothing is built. */
-    CHECK(asi_j813_crashlog_record(ASI_J813_OK, 2, &w, 0, real,
-                                   ASI_J813_CRASHLOG_MAX + 4u, &x, rec,
+    CHECK(asi_direct_crashlog_record(ASI_DIRECT_OK, 2, &w, 0, real,
+                                   ASI_DIRECT_CRASHLOG_MAX + 4u, &x, rec,
                                    sizeof(rec)) == 0);
     if (dir == NULL)
         return;
@@ -4034,10 +4034,10 @@ static void run_crashlog_capture(const char *dir)
  * ring written here, every case of items 89-93 in one place. */
 static void run_crashlog_tail(const char *dir)
 {
-    static struct asi_j813_session fake;
+    static struct asi_direct_session fake;
     static uint8_t syslog_buf[0x3000];
     static uint8_t ring_buf[3u * 0x40u + 0x400u];
-    static uint8_t tail[ASI_J813_CRASHLOG_TAIL_SIZE];
+    static uint8_t tail[ASI_DIRECT_CRASHLOG_TAIL_SIZE];
     static const uint8_t logs[] = {0x0e, 0x0f, 0x10, 0x05, 0x30,
                                    0x00, 0x45, 0x50, 0x01};
     uint8_t *data = ring_buf + 3u * 0x40u;
@@ -4050,7 +4050,7 @@ static void run_crashlog_tail(const char *dir)
     fake.rtkit.rtkit.syslog.cpu_address = syslog_buf;
     fake.rtkit.rtkit.syslog.size = sizeof(syslog_buf);
     fake.rtkit.rtkit.syslog.device_address = UINT64_C(0x10000300000);
-    asi_j813_session_note_syslog(&fake, UINT64_C(8) << 52 | 0x40u |
+    asi_direct_session_note_syslog(&fake, UINT64_C(8) << 52 | 0x40u |
                                             UINT64_C(0x80) << 24);
     for (size_t i = 0; i < sizeof(logs); i++) {
         uint32_t at = logs[i] * 0xa0u;
@@ -4059,7 +4059,7 @@ static void run_crashlog_tail(const char *dir)
             snprintf(text, sizeof(text), "line 0x%02x", logs[i]);
             memcpy(syslog_buf + at + 0x20u, text, strlen(text));
         }
-        asi_j813_session_note_syslog(&fake, UINT64_C(5) << 52 | logs[i]);
+        asi_direct_session_note_syslog(&fake, UINT64_C(5) << 52 | logs[i]);
     }
     /* A 0x400 RX ring, stride 0x40: a record drained and still there; one
      * drained and since overwritten; an unread one whose DCP-written size
@@ -4074,17 +4074,17 @@ static void run_crashlog_tail(const char *dir)
     put32(data + 0x04, 0x40u);
     put32(data + 0x08, 3u);
     memcpy(data + 0x10 + 24, "powerlog", 8);
-    asi_j813_session_note_rx(&fake, 0x00u, 0x40u, 3u, 0u);
+    asi_direct_session_note_rx(&fake, 0x00u, 0x40u, 3u, 0u);
     put32(data + 0x80, 0x20504f49u);
     put32(data + 0x84, 0x20u);
     put32(data + 0x88, 1u);
-    asi_j813_session_note_rx(&fake, 0x80u, 0x30u, 1u, 0u);
+    asi_direct_session_note_rx(&fake, 0x80u, 0x30u, 1u, 0u);
     put32(ring_buf + 0x40, 0x100u); /* rptr */
     put32(ring_buf + 0x80, 0x200u); /* wptr */
     put32(data + 0x100, 0x20504f49u);
     put32(data + 0x104, 0x2000u);
     put32(data + 0x108, 3u);
-    CHECK(asi_j813_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
+    CHECK(asi_direct_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
     CHECK(get32(tail) == 0u && get32(tail + 0x14) == 9u &&
           get32(tail + 0x18) == 2u && get32(tail + 0x1c) == 8u);
     /* Slots, oldest first: 0x0f 0x10 0x05(back) 0x30 0x00(wrap) 0x45(past)
@@ -4124,18 +4124,18 @@ static void run_crashlog_tail(const char *dir)
     memset(syslog_buf, 0, sizeof(syslog_buf));
     fake.rtkit.rtkit.syslog.cpu_address = syslog_buf;
     fake.rtkit.rtkit.syslog.size = 0x1000u;
-    asi_j813_session_note_syslog(&fake, UINT64_C(8) << 52 | 4u |
+    asi_direct_session_note_syslog(&fake, UINT64_C(8) << 52 | 4u |
                                             UINT64_C(0x40) << 24);
     for (uint32_t i = 0; i < 8u; i++) {
         snprintf(text, sizeof(text), "pass %u", i / 4u);
         memcpy(syslog_buf + (i % 4u) * 0x60u + 0x20u, text, strlen(text));
-        asi_j813_session_note_syslog(&fake, UINT64_C(5) << 52 | (i % 4u));
+        asi_direct_session_note_syslog(&fake, UINT64_C(5) << 52 | (i % 4u));
     }
-    CHECK(asi_j813_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
+    CHECK(asi_direct_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
     CHECK(get32(tail + 0x18) == 0u && get32(tail + 0x20 + 0x10) == 0x2u &&
           get32(tail + 0x20 + 3u * 0x140u + 0x10) == 0x2u &&
           get32(tail + 0x20 + 4u * 0x140u + 0x10) == 0u &&
-          (int32_t)get32(tail + 0xa20) == ASI_J813_ERR_INCOMPLETE);
+          (int32_t)get32(tail + 0xa20) == ASI_DIRECT_ERR_INCOMPLETE);
     write_tail_case(
         dir, "j813-crashlog-tail-wrapped", tail,
         "{\"syslog_status\":\"ok\",\"syslog_entries\":4,"
@@ -4151,10 +4151,10 @@ static void run_crashlog_tail(const char *dir)
     memset(&fake, 0, sizeof(fake));
     fake.rtkit.rtkit.syslog.cpu_address = syslog_buf;
     fake.rtkit.rtkit.syslog.size = 0x1000u;
-    asi_j813_session_note_syslog(&fake, UINT64_C(5) << 52 | 3u);
-    asi_j813_session_note_syslog(&fake, UINT64_C(5) << 52 | 4u);
-    CHECK(asi_j813_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
-    CHECK((int32_t)get32(tail) == ASI_J813_ERR_WIRE &&
+    asi_direct_session_note_syslog(&fake, UINT64_C(5) << 52 | 3u);
+    asi_direct_session_note_syslog(&fake, UINT64_C(5) << 52 | 4u);
+    CHECK(asi_direct_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
+    CHECK((int32_t)get32(tail) == ASI_DIRECT_ERR_WIRE &&
           get32(tail + 0x1c) == 2u && get32(tail + 0x20 + 8) == UINT32_MAX &&
           get32(tail + 0x20 + 0xc) == 0u);
     write_tail_case(dir, "j813-crashlog-tail-noinit", tail,
@@ -4168,21 +4168,21 @@ static void run_crashlog_tail(const char *dir)
     memset(&fake, 0, sizeof(fake));
     fake.rtkit.rtkit.syslog.device_address = UINT64_C(0x10000300000);
     fake.rtkit.rtkit.syslog.size = 0x4000u;
-    asi_j813_session_note_syslog(&fake, UINT64_C(8) << 52 | 0x40u |
+    asi_direct_session_note_syslog(&fake, UINT64_C(8) << 52 | 0x40u |
                                             UINT64_C(0x80) << 24);
-    asi_j813_session_note_syslog(&fake, UINT64_C(1) << 52 | 0x77u);
-    asi_j813_session_note_syslog(&fake, UINT64_C(5) << 52 | 7u);
-    CHECK(asi_j813_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
-    CHECK((int32_t)get32(tail) == ASI_J813_ERR_UNSUPPORTED &&
+    asi_direct_session_note_syslog(&fake, UINT64_C(1) << 52 | 0x77u);
+    asi_direct_session_note_syslog(&fake, UINT64_C(5) << 52 | 7u);
+    CHECK(asi_direct_crashlog_tail(&fake, tail, sizeof(tail)) == sizeof(tail));
+    CHECK((int32_t)get32(tail) == ASI_DIRECT_ERR_UNSUPPORTED &&
           get32(tail + 4) == 0u && get32(tail + 0x14) == 1u &&
           get32(tail + 0x1c) == 1u && get32(tail + 0x20) == 7u &&
           get32(tail + 0x20 + 0xc) == 0u);
-    CHECK(asi_j813_crashlog_tail(NULL, tail, sizeof(tail)) == 0);
+    CHECK(asi_direct_crashlog_tail(NULL, tail, sizeof(tail)) == 0);
 }
 
 /* Gate failure model item 2: the boot-56 probe values pass, and each
  * condition broken on its own refuses adoption. */
-static void boot56_probe(struct asi_j813_probe_result *p)
+static void boot56_probe(struct asi_direct_probe_result *p)
 {
     static const uint8_t sids[3] = {0, 16, 23};
     static const uint64_t roots[3] = {UINT64_C(0x103ffedc000),
@@ -4190,7 +4190,7 @@ static void boot56_probe(struct asi_j813_probe_result *p)
                                       UINT64_C(0x103ffeac000)};
 
     memset(p, 0, sizeof(*p));
-    p->status = ASI_J813_OK;
+    p->status = ASI_DIRECT_OK;
     p->armed = true;
     p->registers_read = true;
     p->asc_cpu_control = 0x10;
@@ -4208,31 +4208,31 @@ static void boot56_probe(struct asi_j813_probe_result *p)
 
 static void run_probe_gate(void)
 {
-    static struct asi_j813_probe_result p;
-    uint64_t roots[ASI_J813_STREAM_COUNT];
+    static struct asi_direct_probe_result p;
+    uint64_t roots[ASI_DIRECT_STREAM_COUNT];
 
     boot56_probe(&p);
-    CHECK(asi_j813_gate_check_probe(&p, roots) == ASI_J813_GATE_OK);
-    CHECK(roots[ASI_J813_STREAM_DCP] == UINT64_C(0x103ffeac000) &&
-          roots[ASI_J813_STREAM_PIODMA] == UINT64_C(0x103ffe9c000) &&
-          roots[ASI_J813_STREAM_SCANOUT] == UINT64_C(0x103ffedc000));
+    CHECK(asi_direct_gate_check_probe(&p, roots) == ASI_DIRECT_GATE_OK);
+    CHECK(roots[ASI_DIRECT_STREAM_DCP] == UINT64_C(0x103ffeac000) &&
+          roots[ASI_DIRECT_STREAM_PIODMA] == UINT64_C(0x103ffe9c000) &&
+          roots[ASI_DIRECT_STREAM_SCANOUT] == UINT64_C(0x103ffedc000));
     for (unsigned fault = 0; fault < 12; fault++) {
         boot56_probe(&p);
         switch (fault) {
         case 0: p.armed = false; break;
-        case 1: p.status = ASI_J813_ERR_MAP; break;
+        case 1: p.status = ASI_DIRECT_ERR_MAP; break;
         case 2: p.registers_read = false; break;
         case 3: p.asc_cpu_control = 0; break;
         case 4: p.mbox_i2a_control = 0; break; /* a message is waiting */
         case 5: p.mbox_a2i_control |= NTASI_ASC_MBOX_CONTROL_FULL; break;
         case 6: p.streams[1].attach_status = -84; break;
         case 7: p.streams[2].walked = 0; break;
-        case 8: p.streams[0].walk_status = ASI_J813_ERR_TABLE_IN_OS_RAM; break;
+        case 8: p.streams[0].walk_status = ASI_DIRECT_ERR_TABLE_IN_OS_RAM; break;
         case 9: p.streams[2].os_ram_pages = 1; break;
         case 10: p.streams[1].sid = 23; break; /* sid 16 missing */
         default: p.streams[0].root_physical = 0; break;
         }
-        CHECK(asi_j813_gate_check_probe(&p, roots) == ASI_J813_GATE_ERR_PROBE);
+        CHECK(asi_direct_gate_check_probe(&p, roots) == ASI_DIRECT_GATE_ERR_PROBE);
     }
 }
 
@@ -4240,21 +4240,21 @@ static void run_probe_gate(void)
 /* Primary backend: actual core -> DART -> A406/A408 -> exact D590 ->
  * replacement/restoration -> unmap. GPU lease release is a caller model;
  * no physical GPU or panel timing qualification is implied. */
-static int external_submit(struct asi_j813_external *b, uint64_t token,
+static int external_submit(struct asi_direct_external *b, uint64_t token,
                             uint32_t nits, uint32_t *id)
 {
     int result;
     external_published_id = id;
-    result = asi_j813_external_present(b, token, nits, id);
+    result = asi_direct_external_present(b, token, nits, id);
     external_published_id = NULL;
     return result;
 }
 static void run_external_scanout(const char *dir, unsigned fault)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    struct asi_j813_external b;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    struct asi_direct_external b;
     struct apple_display_present_completion e;
     uint64_t a = 0, c = 0, dva = 0, spare[8] = {0};
     uint32_t id = 0, retired = 9;
@@ -4264,13 +4264,13 @@ static void run_external_scanout(const char *dir, unsigned fault)
     serve(100000);
     memset(&gate, 0, sizeof(gate));
     memset(ext_expected, 0, sizeof(ext_expected));
-    gate.arm = ASI_J813_GATE_ARM_H;
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    asi_j813_external_init(&b);
-    CHECK(asi_j813_external_acquire(&b, &session, &owner) != 0);
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) != 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0);
-    CHECK(asi_j813_external_acquire(&b, &session, &owner) == 0);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
     for (unsigned k = 0; k < 2u; k++) {
         ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
         ext_expected[k].seed = 0xa5000000u + k;
@@ -4288,53 +4288,53 @@ static void run_external_scanout(const char *dir, unsigned fault)
     }
     /* Invalid map releases an empty exclusive lease, mutates no DART. */
     before = sim.range_calls;
-    CHECK(asi_j813_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
               FB_W - 1u, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888,
               &a, &dva) != 0 && !a && !b.active && sim.range_calls == before);
-    CHECK(asi_j813_external_acquire(&b, &session, &owner) == 0);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
     if (fault == 3u) sim.range_stuck_at = sim.range_calls + 2u;
-    int st = asi_j813_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+    int st = asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
               FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a, &dva);
     if (fault == 3u) {
-        CHECK(st == ASI_J813_SESSION_ERR_BUSY && a != 0 &&
+        CHECK(st == ASI_DIRECT_SESSION_ERR_BUSY && a != 0 &&
               session.dart_stopped && b.surfaces[0].mapped == 128u * PAGE);
-        CHECK(asi_j813_external_unmap(&b, a) == ASI_J813_SESSION_ERR_BUSY);
+        CHECK(asi_direct_external_unmap(&b, a) == ASI_DIRECT_SESSION_ERR_BUSY);
         goto done;
     }
     CHECK(st == 0 && a != 0);
     ext_expected[0].dva = dva;
-    CHECK(asi_j813_external_map(&b, ext_expected[1].pages, EXT_PAGES,
+    CHECK(asi_direct_external_map(&b, ext_expected[1].pages, EXT_PAGES,
               FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
     ext_expected[1].dva = dva;
     CHECK(a != c && ext_expected[0].dva != dva);
     before = sim.word_count;
-    CHECK(asi_j813_owner_panel_power(&owner, &session, &gate, 0) ==
-          ASI_J813_SESSION_ERR_BUSY);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 40) ==
-          ASI_J813_SESSION_ERR_BUSY && sim.word_count == before);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 40) ==
+          ASI_DIRECT_SESSION_ERR_BUSY && sim.word_count == before);
     if (fault == 4u) {
         unsigned n = 0;
-        while (n < 8u && asi_j813_external_map(&b, ext_expected[0].pages,
+        while (n < 8u && asi_direct_external_map(&b, ext_expected[0].pages,
             EXT_PAGES, FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888,
             &spare[n], &dva) == 0) n++;
         CHECK(n > 0 && n < 8u && !spare[n]);
-        while (n != 0) CHECK(asi_j813_external_unmap(&b, spare[--n]) == 0);
+        while (n != 0) CHECK(asi_direct_external_unmap(&b, spare[--n]) == 0);
     }
     /* First exact completion does NOT retire the surface now displayed. */
     CHECK(external_submit(&b, a, owner.saved_nits, &id) == 0 && id);
     serve(20000);
-    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id &&
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id &&
           e.status == APPLE_DISPLAY_PRESENT_COMPLETED &&
           e.flip_timestamp_qpc == 0 && b.current == a);
-    CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && !retired &&
-          asi_j813_external_unmap(&b, a) == ASI_J813_SESSION_ERR_BUSY);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && !retired &&
+          asi_direct_external_unmap(&b, a) == ASI_DIRECT_SESSION_ERR_BUSY);
     if (fault == 8u) {
         unsigned submits = sim.submits_seen;
         sim.next_swap_id = id - 2u; /* non-adjacent old ID, not merely duplicate */
         CHECK(external_submit(&b, c, owner.saved_nits, &id) != 0 && id == 0 &&
               b.closed && sim.submits_seen == submits);
-        CHECK(asi_j813_external_unmap(&b, a) == ASI_J813_SESSION_ERR_BUSY &&
-              asi_j813_external_unmap(&b, c) == 0);
+        CHECK(asi_direct_external_unmap(&b, a) == ASI_DIRECT_SESSION_ERR_BUSY &&
+              asi_direct_external_unmap(&b, c) == 0);
         goto done;
     }
     if (fault == 1u) sim.sc.reject_submit = 1;
@@ -4342,21 +4342,21 @@ static void run_external_scanout(const char *dir, unsigned fault)
         sim.sc.vblank_us = 100000u;
     st = external_submit(&b, c, owner.saved_nits, &id);
     if (fault == 1u) {
-        CHECK(st != 0 && asi_j813_external_event(&b, &e) &&
+        CHECK(st != 0 && asi_direct_external_event(&b, &e) &&
               e.status == APPLE_DISPLAY_PRESENT_ABANDONED && b.current == a);
-        CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && retired);
-        CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && !retired);
+        CHECK(asi_direct_external_retired(&b, c, &retired) == 0 && retired);
+        CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && !retired);
         sim.sc.reject_submit = 0;
         CHECK(external_submit(&b, c, owner.saved_nits, &id) == 0);
     } else CHECK(st == 0);
     if (fault == 2u) {
         uint32_t busy_id = 99;
-        CHECK(b.pending && asi_j813_external_unmap(&b, a) != 0 &&
-              asi_j813_external_unmap(&b, c) != 0);
+        CHECK(b.pending && asi_direct_external_unmap(&b, a) != 0 &&
+              asi_direct_external_unmap(&b, c) != 0);
         CHECK(external_submit(&b, a, owner.saved_nits, &busy_id) ==
-              ASI_J813_SESSION_ERR_BUSY && busy_id == 0);
+              ASI_DIRECT_SESSION_ERR_BUSY && busy_id == 0);
         serve(50000);
-        CHECK(b.pending && !asi_j813_external_event(&b, &e));
+        CHECK(b.pending && !asi_direct_external_event(&b, &e));
     }
     if (fault == 5u || fault == 6u) {
         struct async_cb *wrong = &async_q[async_head % ASYNC_MAX];
@@ -4365,41 +4365,41 @@ static void run_external_scanout(const char *dir, unsigned fault)
         if (fault == 5u) put32(wrong->in, id + 100u);
         else memcpy(wrong->tag, "D593", 5);
         serve(120000);
-        CHECK(b.closed && b.pending && !asi_j813_external_event(&b, &e));
-        CHECK(asi_j813_external_unmap(&b, a) == ASI_J813_SESSION_ERR_BUSY &&
-              asi_j813_external_unmap(&b, c) == ASI_J813_SESSION_ERR_BUSY);
+        CHECK(b.closed && b.pending && !asi_direct_external_event(&b, &e));
+        CHECK(asi_direct_external_unmap(&b, a) == ASI_DIRECT_SESSION_ERR_BUSY &&
+              asi_direct_external_unmap(&b, c) == ASI_DIRECT_SESSION_ERR_BUSY);
         put32(done, id);
         async_enqueue("D590", done, sizeof(done), 0);
         /* A valid late exact completion can retire the old surface even
          * though unknown traffic has closed future presentation. */
         serve(20000);
-        CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id &&
-              asi_j813_external_unmap(&b, a) == 0);
-        CHECK(asi_j813_external_unmap(&b, c) == ASI_J813_SESSION_ERR_BUSY);
+        CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id &&
+              asi_direct_external_unmap(&b, a) == 0);
+        CHECK(asi_direct_external_unmap(&b, c) == ASI_DIRECT_SESSION_ERR_BUSY);
         goto done; /* current surface retained, not fake-cleaned */
     }
     serve(120000);
-    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id && b.current == c);
-    CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && retired);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id && b.current == c);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && retired);
     if (fault == 7u) {
         sim.range_stuck_at = sim.range_calls + 1u;
-        CHECK(asi_j813_external_unmap(&b, a) == ASI_J813_SESSION_ERR_BUSY &&
+        CHECK(asi_direct_external_unmap(&b, a) == ASI_DIRECT_SESSION_ERR_BUSY &&
               b.surfaces[0].token == a && session.dart_stopped);
         goto done;
     }
-    CHECK(asi_j813_external_unmap(&b, a) == 0);
-    CHECK(asi_j813_external_unmap(&b, a) == ASI_J813_SESSION_ERR_ARGUMENT);
+    CHECK(asi_direct_external_unmap(&b, a) == 0);
+    CHECK(asi_direct_external_unmap(&b, a) == ASI_DIRECT_SESSION_ERR_ARGUMENT);
     CHECK(external_submit(&b, 0, owner.saved_nits, &id) == 0);
     serve(120000);
-    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id && b.current == 0);
-    CHECK(asi_j813_external_unmap(&b, c) == 0 && !b.active &&
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id && b.current == 0);
+    CHECK(asi_direct_external_unmap(&b, c) == 0 && !b.active &&
           session.scanout_opaque == NULL);
-    CHECK(asi_j813_owner_set_brightness(&owner, &session, &gate, 40) == 0);
-    CHECK(asi_j813_external_acquire(&b, &session, &owner) == 0);
-    CHECK(asi_j813_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 40) == 0);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
               FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
     CHECK(c != a && external_submit(&b, a, 40, &id) != 0);
-    CHECK(asi_j813_external_unmap(&b, c) == 0);
+    CHECK(asi_direct_external_unmap(&b, c) == 0);
 done:
     check_iboot_untouched();
     CHECK(sim.violations == 0 && session.whole_sid0 == 0);
@@ -4429,9 +4429,9 @@ done:
 static void run_external_brightness_and_sleep(void)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
-    static struct asi_j813_gate gate;
-    static struct asi_j813_owner owner;
-    static struct asi_j813_external b;
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
     struct apple_display_present_completion e;
     uint64_t a = 0, c = 0, dva = 0;
     uint32_t id1 = 0, id2 = 0, id3 = 0, retired = 9;
@@ -4441,12 +4441,12 @@ static void run_external_brightness_and_sleep(void)
     serve(100000);
     memset(&gate, 0, sizeof(gate));
     memset(ext_expected, 0, sizeof(ext_expected));
-    gate.arm = ASI_J813_GATE_ARM_H;
-    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
-    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
                                         FB_W, FB_H, FB_STRIDE) == 0);
-    asi_j813_external_init(&b);
-    CHECK(asi_j813_external_acquire(&b, &session, &owner) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
     for (unsigned k = 0; k < 2u; k++) {
         ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
         ext_expected[k].seed = 0xb5000000u + k;
@@ -4461,75 +4461,75 @@ static void run_external_brightness_and_sleep(void)
                 words[w] = ext_word(ext_expected[k].seed, n, w);
         }
     }
-    CHECK(asi_j813_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
               FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a, &dva) == 0);
     ext_expected[0].dva = dva;
-    CHECK(asi_j813_external_map(&b, ext_expected[1].pages, EXT_PAGES,
+    CHECK(asi_direct_external_map(&b, ext_expected[1].pages, EXT_PAGES,
               FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
     ext_expected[1].dva = dva;
 
     /* Present surface a and complete it. */
     CHECK(external_submit(&b, a, owner.saved_nits, &id1) == 0 && id1 != 0);
     serve(20000);
-    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id1 && b.current == a);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id1 && b.current == a);
 
     /* 1. Brightness while external scanout is active and idle:
      *    updates hardware immediately on active surface a, emits NO spurious
      *    V3 event, keeps a pinned (not retired), advances saved_nits. */
-    CHECK(asi_j813_external_set_brightness(&b, &owner, 220) == 0);
+    CHECK(asi_direct_external_set_brightness(&b, &owner, 220) == 0);
     CHECK(owner.saved_nits == 220 && owner.brightness_sets == 1 &&
           sim.last_present_nits == 220 && b.current == a && !b.closed &&
-          !asi_j813_external_event(&b, &e));
-    CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && !retired);
+          !asi_direct_external_event(&b, &e));
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && !retired);
 
     /* 2. Brightness while an external flip to c is IN-FLIGHT:
      *    settles the in-flight flip first (retiring a and preserving c's
      *    completion in b.event), then applies brightness on surface c! */
     CHECK(external_submit(&b, c, owner.saved_nits, &id2) == 0 && id2 > id1);
     CHECK(b.pending);
-    CHECK(asi_j813_external_set_brightness(&b, &owner, 350) == 0);
+    CHECK(asi_direct_external_set_brightness(&b, &owner, 350) == 0);
     CHECK(!b.pending && b.current == c && owner.saved_nits == 350 &&
           sim.last_present_nits == 350 && owner.brightness_sets == 2 && !b.closed);
-    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id2 &&
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id2 &&
           e.status == APPLE_DISPLAY_PRESENT_COMPLETED);
-    CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && retired);
-    CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && !retired);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && retired);
+    CHECK(asi_direct_external_retired(&b, c, &retired) == 0 && !retired);
 
     /* 3. Screen sleep (D3) while external scanout is active:
      *    blanks panel (0 nits), keeps c pinned, records blank, no event. */
-    CHECK(asi_j813_external_panel_power(&b, &owner, &gate, 0) == 0);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
     CHECK(!owner.panel_on && owner.blanks == 1 && b.current == c &&
-          !b.closed && !asi_j813_external_event(&b, &e));
-    CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && !retired);
+          !b.closed && !asi_direct_external_event(&b, &e));
+    CHECK(asi_direct_external_retired(&b, c, &retired) == 0 && !retired);
     serve(50000);
     CHECK(gate.sleep.hold_min_nits == 0);
 
     /* 4. Brightness change while asleep (D3): deferred, zero swaps sent. */
     before = sim.swaps_started;
-    CHECK(asi_j813_external_set_brightness(&b, &owner, 180) == 0);
+    CHECK(asi_direct_external_set_brightness(&b, &owner, 180) == 0);
     CHECK(sim.swaps_started == before && owner.saved_nits == 180 &&
           owner.brightness_deferred == 1 && !owner.panel_on);
 
     /* 5. Screen wake (D0): restores surface c at remembered 180 nits! */
-    CHECK(asi_j813_external_panel_power(&b, &owner, &gate, 1) == 0);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 1) == 0);
     CHECK(owner.panel_on && owner.restores == 1 && sim.last_present_nits == 180 &&
-          b.current == c && !b.closed && !asi_j813_external_event(&b, &e));
+          b.current == c && !b.closed && !asi_direct_external_event(&b, &e));
 
     /* 6. Subsequent external flip after wake succeeds with monotonic swap_id
      *    and cleanly retires c! */
     CHECK(external_submit(&b, a, owner.saved_nits, &id3) == 0 && id3 > id2);
     serve(20000);
-    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id3 && b.current == a);
-    CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && retired);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id3 && b.current == a);
+    CHECK(asi_direct_external_retired(&b, c, &retired) == 0 && retired);
 
     /* 7. Clean quiesce even while asleep restores POST and unblanks! */
-    CHECK(asi_j813_external_panel_power(&b, &owner, &gate, 0) == 0 && !owner.panel_on);
-    CHECK(asi_j813_external_quiesce(&b, &session, &owner) == ASI_J813_SESSION_ERR_BUSY);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0 && !owner.panel_on);
+    CHECK(asi_direct_external_quiesce(&b, &session, &owner) == ASI_DIRECT_SESSION_ERR_BUSY);
     serve(20000);
-    CHECK(asi_j813_external_event(&b, &e) && b.current == 0);
-    CHECK(asi_j813_external_quiesce(&b, &session, &owner) == 0 && owner.panel_on);
-    CHECK(asi_j813_external_unmap(&b, a) == 0 && asi_j813_external_unmap(&b, c) == 0);
-    CHECK(asi_j813_external_stop_ready(&b, &owner) == 0);
+    CHECK(asi_direct_external_event(&b, &e) && b.current == 0);
+    CHECK(asi_direct_external_quiesce(&b, &session, &owner) == 0 && owner.panel_on);
+    CHECK(asi_direct_external_unmap(&b, a) == 0 && asi_direct_external_unmap(&b, c) == 0);
+    CHECK(asi_direct_external_stop_ready(&b, &owner) == 0);
     CHECK(sim.violations == 0 && session.whole_sid0 == 0);
 
     for (unsigned k = 0; k < 2u; k++) {
@@ -4565,9 +4565,9 @@ int main(int argc, char **argv)
     run_dart_stops(dir);
     run_switch_trace();
     run_owner_late_reply();
-    run_busy_arena(ASI_J813_STREAM_DCP);
-    run_busy_arena(ASI_J813_STREAM_PIODMA);
-    run_busy_arena(ASI_J813_STREAM_SCANOUT);
+    run_busy_arena(ASI_DIRECT_STREAM_DCP);
+    run_busy_arena(ASI_DIRECT_STREAM_PIODMA);
+    run_busy_arena(ASI_DIRECT_STREAM_SCANOUT);
     run_no_init_complete();
     run_no_afk_start_ack(dir);
     run_probe_gate();

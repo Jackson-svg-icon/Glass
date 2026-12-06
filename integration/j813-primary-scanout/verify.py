@@ -62,7 +62,7 @@ def main():
         assert run([compiler,*flags,*inputs,'-o',out/name],out,name+'-compile').returncode==0
         assert run([out/name],out,name).returncode==0
     platform=(D/'AppleDisplayDirectSessionPlatform.c').read_text()
-    names=['J813sLock','J813sUnlock','J813sDeliver','AppleDisplayJ813ScanoutRegister']
+    names=['J813sLock','J813sUnlock','J813sDeliver','AppleDisplayDirectScanoutRegister']
     (out/'platform-bodies.inc').write_text('\n\n'.join(extract(platform,n) for n in names)+'\n')
     assert run([compiler,*flags,'-pthread','-I'+str(D),'-I'+str(out),*src[:-1],HERE/'callback-e2e.c','-o',out/'callback'],out,'callback-compile').returncode==0
     r=run([out/'callback'],out,'callback');assert r.returncode==0

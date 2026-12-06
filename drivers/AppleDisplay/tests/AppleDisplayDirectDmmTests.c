@@ -166,7 +166,7 @@ static void test_pairing(void)
           "EDID plus the driver's sample monitor mode commits (BasicDisplay)");
     check(!model_commits(DISPLAY_ONLY, &edid, with_driver_mode, 2),
           "boot 73's explicit target still fails, monitor modes or not");
-    check(ASI_DISP_J813_DMM_PUBLISHES_EDID == 1,
+    check(ASI_DISP_DIRECT_DMM_PUBLISHES_EDID == 1,
           "the J813 keeps BasicDisplay's EDID");
     monitor.active_cx = 2559;
     check(!asi_disp_signal_equal(&target, &monitor), "a size change breaks the pair");

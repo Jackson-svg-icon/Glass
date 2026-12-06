@@ -8,7 +8,7 @@ def main():
  out=pathlib.Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=False);(out/'replay').mkdir()
  src=(D/'tests/run-host-tests.sh').read_text().split('j813_session_sources="',1)[1].split('"',1)[0].replace('$root',str(D)).split()[:-1]
  spec=importlib.util.spec_from_file_location('owning_extract',R/'integration/j813-primary-scanout/verify.py');v=importlib.util.module_from_spec(spec);spec.loader.exec_module(v)
- platform=D/'AppleDisplayDirectSessionPlatform.c';names=['J813sLock','J813sUnlock','J813sDeliver','AppleDisplayJ813OwnerQuiesce','AppleDisplayJ813OwnerTryStop','AppleDisplayJ813ScanoutCaps']
+ platform=D/'AppleDisplayDirectSessionPlatform.c';names=['J813sLock','J813sUnlock','J813sDeliver','AppleDisplayDirectOwnerQuiesce','AppleDisplayDirectOwnerTryStop','AppleDisplayDirectScanoutCaps']
  display=R/'drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c';dt=display.read_text()
  start=dt.index('static BOOLEAN AgxwDisplayCapsMatchBackend(');end=dt.index('\n}\n',start)+3
  (out/'scanout-consumer.inc').write_text(dt[start:end])

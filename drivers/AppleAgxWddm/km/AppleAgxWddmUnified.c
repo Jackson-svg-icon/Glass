@@ -246,8 +246,8 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     /* Establish which backend owns the normalized snapshot. No MMIO, arm
      * consumption, POST acquisition, firmware boot or adapter publication.
      * The future start transaction must reuse this snapshot, never re-query. */
-    status = AppleDisplayLibrarySetJ813ResourceInventory(&Adapter->Display,
-                         inventory.display, ASI_J813_RESOURCE_COUNT);
+    status = AppleDisplayLibrarySetDirectResourceInventory(&Adapter->Display,
+                         inventory.display, ASI_DIRECT_RESOURCE_COUNT);
     if (NT_SUCCESS(status)) {
         Adapter->J813UnifiedResources = inventory;
         Adapter->IsJ516cUnified = isJ516c;

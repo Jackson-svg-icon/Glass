@@ -15,23 +15,23 @@ def main():
  out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
  source=R/'drivers/AppleDisplay/AppleDisplay.c';s=source.read_text()
  core=R/'drivers/AppleDisplay/AppleDisplayDirectCore.c';c=core.read_text()
- start=c.index('static const struct asi_j813_range j813_windows');ranges=c[start:c.index('\n};',start)+3]
- start=s.index('static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;');end=s.index('\n#else',start)
+ start=c.index('static const struct asi_direct_range j813_windows');ranges=c[start:c.index('\n};',start)+3]
+ start=s.index('static PAPPLE_DISPLAY_DEVICE AppleDisplayDirectEmbeddedDevice;');end=s.index('\n#else',start)
  block=s[start:end]
- have='AppleDisplayJ813EmbeddedEnter(' in block
- text=ranges+'\n'+function(c,'asi_j813_resources_validate')+'\n'+block+'\n'
- text+=function(s,'AppleDisplayLibrarySetJ813ResourceInventory')+'\n'+function(s,'AppleDisplayRemoveDeviceCommon')
+ have='AppleDisplayDirectEmbeddedEnter(' in block
+ text=ranges+'\n'+function(c,'asi_direct_resources_validate')+'\n'+block+'\n'
+ text+=function(s,'AppleDisplayLibrarySetDirectResourceInventory')+'\n'+function(s,'AppleDisplayRemoveDeviceCommon')
  (out/'actual.inc').write_text(text)
  compiler=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
  cmd=[str(compiler),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-fsanitize=address,undefined','-g','-DHAS_LIFECYCLE='+str(int(have)),'-I'+str(out),'-I'+str(core.parent),str(H/'e2e.c'),'-o',str(out/'e2e')]
  r=subprocess.run(cmd,capture_output=True,text=True);(out/'build.log').write_text(r.stdout+r.stderr);assert r.returncode==0,r.stderr
  r=subprocess.run([str(out/'e2e')],capture_output=True,text=True);(out/'run.log').write_text(r.stdout+r.stderr)
  if a.expect_baseline_failure:
-  assert not have and r.returncode==1 and 'AppleDisplayJ813EmbeddedDevice==NULL' in r.stderr,r.stderr
+  assert not have and r.returncode==1 and 'AppleDisplayDirectEmbeddedDevice==NULL' in r.stderr,r.stderr
  else:
   assert have and r.returncode==0,r.stderr
   startbody=function(s,'AppleDisplayStartDevice')
-  assert startbody.index('AppleDisplayJ813EmbeddedEnter(Device)')<startbody.index('AppleDisplayDirectPlatformProbeInventoryStart(')
+  assert startbody.index('AppleDisplayDirectEmbeddedEnter(Device)')<startbody.index('AppleDisplayDirectPlatformProbeInventoryStart(')
  inputs={str(x):digest(x) for x in [source,core,core.with_suffix('.h'),compiler,*sorted(H.glob('*'))] if x.is_file()}
  result={'result':'BASELINE_FAILURE_REPRODUCED' if a.expect_baseline_failure else 'PASS','hardware_qualified':False,'command':cmd,'returncode':r.returncode,'workflow':None if r.returncode else json.loads(r.stdout),'inputs':inputs,'artifacts':{str(x.relative_to(out)):digest(x) for x in out.iterdir() if x.is_file()},'limits':['Actual setter/resource validator/remove body; Windows cleanup boundaries modeled.','No firmware retirement, Windows run or post-entry cleanup completion.']}
  (out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({k:result[k] for k in ['result','returncode','workflow']}))

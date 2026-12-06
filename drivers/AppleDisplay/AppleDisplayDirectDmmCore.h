@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef APPLE_DISPLAY_J813_DMM_CORE_H
-#define APPLE_DISPLAY_J813_DMM_CORE_H
+#ifndef APPLE_DISPLAY_DIRECT_DMM_CORE_H
+#define APPLE_DISPLAY_DIRECT_DMM_CORE_H
 
 /*
  * The J813 display-only (KMDOD) VidPN signal: Microsoft's KMDOD sample shape
@@ -12,7 +12,7 @@
  * committed a VidPN and Windows never drew. The full-WDDM2 AppleAgxWddm path
  * on this Windows build behaves the other way round (explicit accepted,
  * NOTSPECIFIED rejected), which is why the shape is chosen per driver kind.
- * See tests/J813-GATE-FAILURE-MODEL.md items 48-54.
+ * See tests/DIRECT-GATE-FAILURE-MODEL.md items 48-54.
  *
  * Portable: no WDK types. AppleDisplay.c copies the fields into
  * D3DKMDT_VIDEO_SIGNAL_INFO and checks the NOTSPECIFIED value against the WDK.
@@ -30,7 +30,7 @@
  * EDID's DTD is explicit, so it can never equal a display-only target; the
  * driver therefore also recommends the sample's monitor mode, which does
  * (item 49). */
-#define ASI_DISP_J813_DMM_PUBLISHES_EDID 1
+#define ASI_DISP_DIRECT_DMM_PUBLISHES_EDID 1
 
 #define ASI_DISP_DMM_OK 0
 #define ASI_DISP_DMM_ERR_ARGUMENT (-1)

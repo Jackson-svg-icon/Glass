@@ -10,9 +10,9 @@
 #undef main
 #include "scanout-model.h"
 
-static struct asi_j813_gate sm_gate;
-static struct asi_j813_owner sm_owner;
-static struct asi_j813_external sm_b;
+static struct asi_direct_gate sm_gate;
+static struct asi_direct_owner sm_owner;
+static struct asi_direct_external sm_b;
 
 int sm_start(void)
 {
@@ -21,14 +21,14 @@ int sm_start(void)
     serve(100000);
     memset(&sm_gate, 0, sizeof(sm_gate));
     memset(ext_expected, 0, sizeof(ext_expected));
-    sm_gate.arm = ASI_J813_GATE_ARM_H;
-    if (asi_j813_owner_init(&sm_owner, &session, &sm_gate, &boot_scanout) != 0)
+    sm_gate.arm = ASI_DIRECT_GATE_ARM_H;
+    if (asi_direct_owner_init(&sm_owner, &session, &sm_gate, &boot_scanout) != 0)
         return -1;
-    asi_j813_external_init(&sm_b);
-    if (asi_j813_owner_attach_surface(&sm_owner, &session, &sm_gate, SHADOW_PA, FB_W, FB_H,
+    asi_direct_external_init(&sm_b);
+    if (asi_direct_owner_attach_surface(&sm_owner, &session, &sm_gate, SHADOW_PA, FB_W, FB_H,
                                       FB_STRIDE) != 0)
         return -2;
-    return asi_j813_external_acquire(&sm_b, &session, &sm_owner);
+    return asi_direct_external_acquire(&sm_b, &session, &sm_owner);
 }
 
 uint32_t sm_pages_per_surface(void)
@@ -60,7 +60,7 @@ int sm_map(int slot, uint64_t *token)
     int st;
     if (slot < 0 || slot > 1)
         return -1;
-    st = asi_j813_external_map(&sm_b, ext_expected[slot].pages, EXT_PAGES, FB_W, FB_H, FB_STRIDE,
+    st = asi_direct_external_map(&sm_b, ext_expected[slot].pages, EXT_PAGES, FB_W, FB_H, FB_STRIDE,
                                APPLE_DISPLAY_FMT_BGRA8888, token, &dva);
     if (st == 0)
         ext_expected[slot].dva = dva;
@@ -81,7 +81,7 @@ void sm_serve(uint32_t us)
 int sm_event(uint32_t *swap_id, uint32_t *status)
 {
     struct apple_display_present_completion e;
-    if (!asi_j813_external_event(&sm_b, &e))
+    if (!asi_direct_external_event(&sm_b, &e))
         return 0;
     *swap_id = e.swap_id;
     *status = (uint32_t)e.status;
@@ -100,12 +100,12 @@ int sm_pending(void)
 
 int sm_retired(uint64_t token, uint32_t *retired)
 {
-    return asi_j813_external_retired(&sm_b, token, retired);
+    return asi_direct_external_retired(&sm_b, token, retired);
 }
 
 int sm_unmap(uint64_t token)
 {
-    return asi_j813_external_unmap(&sm_b, token);
+    return asi_direct_external_unmap(&sm_b, token);
 }
 
 unsigned sm_finish(void)

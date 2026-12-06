@@ -3,14 +3,14 @@
 """J813 owner record writes (AppleDisplayDirectSessionPlatform.c): which writes flush the key.
 
 Harness entry H-U3 of the 0.20.3.0 design (A0). j813-unified-power stubs ZwFlushKey and takes only two SP
-functions (AppleDisplayJ813OwnerActive, AppleDisplayJ813OwnerSetPanelPower), so no workflow reached the record
+functions (AppleDisplayDirectOwnerActive, AppleDisplayDirectOwnerSetPanelPower), so no workflow reached the record
 writes. This one extracts, from SP's text and never rewritten:
 - J813sWriteRecord, J813sWriteRecords, J813sClampUs, the macros J813S_RECORD_PERIOD_US and J813S_OWNER_ARM;
 - the service thread's record block (J813sServiceThread: from the line with the Dirty exchange through
   "LastRecord = Now;"), closed by one brace and wrapped as record_service_pass();
 - each other caller's record-write call expression, from its own function: J813sCaptureCrashlog,
-  AppleDisplayJ813SessionGateRun, AppleDisplayJ813OwnerStart, AppleDisplayJ813OwnerCollect,
-  AppleDisplayJ813OwnerBurst, AppleDisplayJ813OwnerStop.
+  AppleDisplayDirectSessionGateRun, AppleDisplayDirectOwnerStart, AppleDisplayDirectOwnerCollect,
+  AppleDisplayDirectOwnerBurst, AppleDisplayDirectOwnerStop.
 It compiles them with e2e.c (a counting registry model) by the host clang, with ASan and UBSan, and runs it.
 
 usage: run.py --out O [--tree T] [--mutants]
@@ -37,11 +37,11 @@ CC = Path("/opt/homebrew/opt/llvm/bin/clang")
 CALLERS = (
     ("record_call_crashlog", "J813sCaptureCrashlog", "J813sWriteRecord",
      "PDEVICE_OBJECT Pdo, const UCHAR *Record, SIZE_T RecordSize"),
-    ("record_call_gate", "AppleDisplayJ813SessionGateRun", "J813sWriteRecords", "PJ813S_RUN Run"),
-    ("record_call_start", "AppleDisplayJ813OwnerStart", "J813sWriteRecords", "PJ813S_RUN Run"),
-    ("record_call_collect", "AppleDisplayJ813OwnerCollect", "J813sWriteRecord", "PJ813S_RUN Run"),
-    ("record_call_burst", "AppleDisplayJ813OwnerBurst", "J813sWriteRecord", "PJ813S_RUN Run"),
-    ("record_call_stop", "AppleDisplayJ813OwnerStop", "J813sWriteRecords", "PJ813S_RUN Run, SIZE_T Size"),
+    ("record_call_gate", "AppleDisplayDirectSessionGateRun", "J813sWriteRecords", "PDIRECT_SESSION_RUN Run"),
+    ("record_call_start", "AppleDisplayDirectOwnerStart", "J813sWriteRecords", "PDIRECT_SESSION_RUN Run"),
+    ("record_call_collect", "AppleDisplayDirectOwnerCollect", "J813sWriteRecord", "PDIRECT_SESSION_RUN Run"),
+    ("record_call_burst", "AppleDisplayDirectOwnerBurst", "J813sWriteRecord", "PDIRECT_SESSION_RUN Run"),
+    ("record_call_stop", "AppleDisplayDirectOwnerStop", "J813sWriteRecords", "PDIRECT_SESSION_RUN Run, SIZE_T Size"),
 )
 
 # Mutants (--mutants): one exact edit of SP's text before extraction. Killed only when it BUILDS, every witness
@@ -71,7 +71,7 @@ MUTANTS = (
      "must_fail": ["FAIL c3_dirty: a dirty write: ZwFlushKey x2",
                    "FAIL c3_stop: the stop write: ZwFlushKey x2"]},
     {"name": "m3-collect-unflushed",
-     "what": "the collect escape (AppleDisplayJ813OwnerCollect) passes FALSE",
+     "what": "the collect escape (AppleDisplayDirectOwnerCollect) passes FALSE",
      "old": "                Run->BurstRecord, sizeof(Run->BurstRecord), TRUE)))",
      "new": "                Run->BurstRecord, sizeof(Run->BurstRecord), FALSE)))",
      "cases": ["c3_other_callers"],
@@ -126,10 +126,10 @@ def record_block(thread):
 
 def extract(sp, core):
     parts = ["/* Extracted by run.py from %s and %s. Do not edit. */" % (SP_REL, CORE_REL)]
-    parts += [mac(core, n) for n in ("ASI_J813_GATE_ARM_G", "ASI_J813_GATE_ARM_H", "ASI_J813_GATE_ARM_I")]
+    parts += [mac(core, n) for n in ("ASI_DIRECT_GATE_ARM_G", "ASI_DIRECT_GATE_ARM_H", "ASI_DIRECT_GATE_ARM_I")]
     parts += [mac(sp, "J813S_OWNER_ARM"), mac(sp, "J813S_RECORD_PERIOD_US")]
     parts += [fn(sp, n) for n in ("J813sClampUs", "J813sWriteRecord", "J813sWriteRecords")]
-    parts += ["static BOOLEAN record_service_pass(PJ813S_RUN Run, uint64_t Now, uint64_t *LastRecordInOut)\n{\n"
+    parts += ["static BOOLEAN record_service_pass(PDIRECT_SESSION_RUN Run, uint64_t Now, uint64_t *LastRecordInOut)\n{\n"
               "    uint64_t LastRecord = *LastRecordInOut, Wrote = 0;\n"
               "    uint32_t PriorServiceUs = 0, PriorRecordUs = 0;\n"
               "    SIZE_T Size = 0;\n"

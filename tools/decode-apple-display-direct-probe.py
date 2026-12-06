@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Decode AppleDisplayDirectProbeV1 (REG_BINARY in the ACPI\\AURA8180 device key)
 into JSON. Layout: drivers/AppleDisplay/AppleDisplayDirectCore.c
-asi_j813_probe_serialize(). Input is the raw bytes or a hex string."""
+asi_direct_probe_serialize(). Input is the raw bytes or a hex string."""
 import argparse
 import json
 import struct

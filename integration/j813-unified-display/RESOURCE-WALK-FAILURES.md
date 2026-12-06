@@ -78,6 +78,6 @@ Both must make the real-translated case fail.
 Everything in AgxwJ813UnifiedPreflight after the old count check
 (AppleAgxWddmJ813.c:165) has never run on hardware: the descriptor walk,
 agxw_j813_unified_resources on real addresses, the RAM-overlap test against
-MmGetPhysicalMemoryRanges, AppleDisplayLibrarySetJ813ResourceInventory, the
+MmGetPhysicalMemoryRanges, AppleDisplayLibrarySetDirectResourceInventory, the
 arm reads, the admission, and the V1 and V2 records with resources. Its
 first run is the next key-on boot.

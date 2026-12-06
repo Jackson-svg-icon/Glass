@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Replay of the J813 read-only DCP probe against a scripted register file
- * and synthetic T8110 page tables. Cases follow J813-PROBE-FAILURE-MODEL.md. */
+ * and synthetic T8110 page tables. Cases follow DIRECT-PROBE-FAILURE-MODEL.md. */
 #include "../AppleDisplayDirectCore.h"
 #include "../../AppleDart/AppleDartCore.h"
 #include "../../AppleDart/AppleDartT8110HandoffMmioCore.h"
@@ -28,7 +28,7 @@
 #define TABLE_PA_BASE UINT64_C(0x800000000)
 
 struct reg {
-    enum asi_j813_role role;
+    enum asi_direct_role role;
     uint32_t offset;
     uint32_t value;
 };
@@ -40,7 +40,7 @@ struct fake {
     uint64_t table_pa[MAX_TABLES];
     size_t table_count;
     uint64_t fail_map_pa;
-    enum asi_j813_role fail_role;
+    enum asi_direct_role fail_role;
     uint32_t fail_offset;
     int fail_read;
     unsigned int reads, foreign_reads, maps, unmaps;
@@ -50,7 +50,7 @@ struct fake {
 
 static struct fake *g;
 
-static void set_reg(struct fake *f, enum asi_j813_role role, uint32_t offset,
+static void set_reg(struct fake *f, enum asi_direct_role role, uint32_t offset,
                     uint32_t value)
 {
     for (size_t i = 0; i < f->reg_count; ++i) {
@@ -63,12 +63,12 @@ static void set_reg(struct fake *f, enum asi_j813_role role, uint32_t offset,
     f->regs[f->reg_count++] = (struct reg){role, offset, value};
 }
 
-static int fake_read32(void *ctx, enum asi_j813_role role, uint32_t offset,
+static int fake_read32(void *ctx, enum asi_direct_role role, uint32_t offset,
                        uint32_t *value)
 {
     struct fake *f = ctx;
     f->reads++;
-    if (!asi_j813_probe_offset_allowed(role, offset))
+    if (!asi_direct_probe_offset_allowed(role, offset))
         f->foreign_reads++;
     if (f->fail_read && role == f->fail_role && offset == f->fail_offset)
         return -1;
@@ -150,7 +150,7 @@ static uint32_t ttbr_offset(uint32_t sid)
     return NTASI_DART_T8110_HANDOFF_TTBR_BASE_OFFSET + 4u * sid;
 }
 
-static void dart_params(struct fake *f, enum asi_j813_role role,
+static void dart_params(struct fake *f, enum asi_direct_role role,
                         uint32_t pa_width)
 {
     set_reg(f, role, NTASI_DART_T8110_HANDOFF_PARAMS1_OFFSET, 14u << 24);
@@ -162,7 +162,7 @@ static void dart_params(struct fake *f, enum asi_j813_role role,
 /* The J813 as Linux describes it: DCP running, the boot framebuffer mapped
  * at the same IOVA for DCP (23) and scanout (0), a PIODMA run, DCP-private
  * runs, and one DCP run inside OS RAM. */
-static void build_j813(struct fake *f)
+static void build_direct(struct fake *f)
 {
     uint64_t root0_pa, root16_pa, root23_pa, a_pa, b_pa, c_pa, d_pa;
     uint64_t *root0, *root16, *root23, *a, *b, *c, *d;
@@ -170,12 +170,12 @@ static void build_j813(struct fake *f)
     memset(f, 0, sizeof(*f));
     f->fail_map_pa = UINT64_MAX;
     f->ram_error_pa = UINT64_MAX;
-    set_reg(f, ASI_J813_DISP_3, ASI_J813_ASC_CPU_CONTROL, 0x10);
-    set_reg(f, ASI_J813_DISP_3, ASI_J813_ASC_CPU_STATUS, 0x1);
-    set_reg(f, ASI_J813_DISP_3, ASI_J813_MBOX_A2I_CONTROL, 1u << 17);
-    set_reg(f, ASI_J813_DISP_3, ASI_J813_MBOX_I2A_CONTROL, 1u << 17);
-    dart_params(f, ASI_J813_DISP0_DART, 42);
-    dart_params(f, ASI_J813_DCP_DART, 42);
+    set_reg(f, ASI_DIRECT_DISP_3, ASI_J813_ASC_CPU_CONTROL, 0x10);
+    set_reg(f, ASI_DIRECT_DISP_3, ASI_J813_ASC_CPU_STATUS, 0x1);
+    set_reg(f, ASI_DIRECT_DISP_3, ASI_J813_MBOX_A2I_CONTROL, 1u << 17);
+    set_reg(f, ASI_DIRECT_DISP_3, ASI_J813_MBOX_I2A_CONTROL, 1u << 17);
+    dart_params(f, ASI_DIRECT_DISP0_DART, 42);
+    dart_params(f, ASI_DIRECT_DCP_DART, 42);
 
     root0 = new_table(f, &root0_pa);
     a = new_table(f, &a_pa);
@@ -203,41 +203,41 @@ static void build_j813(struct fake *f)
     d[7] = pte(UINT64_C(0x10010000000)); /* inside OS RAM */
     d[8] = pte(UINT64_C(0x10010004000));
 
-    set_reg(f, ASI_J813_DISP0_DART, tcr_offset(0), 1);
-    set_reg(f, ASI_J813_DISP0_DART, ttbr_offset(0), ttbr(root0_pa));
-    set_reg(f, ASI_J813_DISP0_DART, tcr_offset(16), 1);
-    set_reg(f, ASI_J813_DISP0_DART, ttbr_offset(16), ttbr(root16_pa));
+    set_reg(f, ASI_DIRECT_DISP0_DART, tcr_offset(0), 1);
+    set_reg(f, ASI_DIRECT_DISP0_DART, ttbr_offset(0), ttbr(root0_pa));
+    set_reg(f, ASI_DIRECT_DISP0_DART, tcr_offset(16), 1);
+    set_reg(f, ASI_DIRECT_DISP0_DART, ttbr_offset(16), ttbr(root16_pa));
     /* DCP bypasses DAPF while translating: measured on J414s, adoptable. */
-    set_reg(f, ASI_J813_DCP_DART, tcr_offset(23),
+    set_reg(f, ASI_DIRECT_DCP_DART, tcr_offset(23),
             NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE |
                 NTASI_DART_T8110_HANDOFF_TCR_BYPASS_DAPF);
-    set_reg(f, ASI_J813_DCP_DART, ttbr_offset(23), ttbr(root23_pa));
+    set_reg(f, ASI_DIRECT_DCP_DART, ttbr_offset(23), ttbr(root23_pa));
 }
 
-static struct asi_j813_probe_io io_for(struct fake *f)
+static struct asi_direct_probe_io io_for(struct fake *f)
 {
-    struct asi_j813_probe_io io = {f, fake_read32, fake_map, fake_unmap,
+    struct asi_direct_probe_io io = {f, fake_read32, fake_map, fake_unmap,
                                    fake_ram};
     return io;
 }
 
-static struct asi_j813_probe_result result;
+static struct asi_direct_probe_result result;
 
 static void test_normal(void)
 {
-    struct asi_j813_probe_io io;
-    uint8_t record[ASI_J813_PROBE_RECORD_MAX];
+    struct asi_direct_probe_io io;
+    uint8_t record[ASI_DIRECT_PROBE_RECORD_MAX];
     size_t n;
 
-    build_j813(g);
+    build_direct(g);
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
     CHECK(g->foreign_reads == 0 && g->ram_maps == 0);
     CHECK(g->maps == g->unmaps);
     CHECK(result.armed && result.registers_read && !result.runs_truncated);
     CHECK(result.asc_cpu_control & ASI_J813_ASC_CPU_CONTROL_RUN);
     CHECK(result.dart_params[1][1] == 42u << 24);
-    for (size_t i = 0; i < ASI_J813_PROBE_STREAMS; ++i) {
+    for (size_t i = 0; i < ASI_DIRECT_PROBE_STREAMS; ++i) {
         CHECK(result.streams[i].attach_status == 0);
         CHECK(result.streams[i].walked == 1);
         CHECK(result.streams[i].pa_width == 42);
@@ -253,13 +253,13 @@ static void test_normal(void)
           ASI_J813_DVA_BASE + 1 * UINT64_C(2048) * PAGE + 5 * PAGE);
     CHECK(result.runs[1].length == 4 * PAGE);
     CHECK(result.runs[5].os_ram == 1 && result.runs[5].length == 2 * PAGE);
-    CHECK(result.fb_status == ASI_J813_OK);
+    CHECK(result.fb_status == ASI_DIRECT_OK);
     CHECK(result.fb_iova == ASI_J813_DVA_BASE);
     CHECK(result.fb_physical_address == FB_PA);
     CHECK(result.fb_length == FB_PAGES * PAGE);
 
-    n = asi_j813_probe_serialize(&result, record, sizeof(record));
-    CHECK(n == ASI_J813_PROBE_HEADER_SIZE + 6 * ASI_J813_PROBE_RUN_SIZE);
+    n = asi_direct_probe_serialize(&result, record, sizeof(record));
+    CHECK(n == ASI_DIRECT_PROBE_HEADER_SIZE + 6 * ASI_DIRECT_PROBE_RUN_SIZE);
     CHECK(record[0] == 'J' && record[1] == '8' && record[2] == 'D' &&
           record[3] == 'P');
     CHECK(record[0x10] == 3);            /* armed | registers_read */
@@ -267,7 +267,7 @@ static void test_normal(void)
     CHECK(record[0x58 + 0x30 * 2 + 1] == 23);
     CHECK(record[0x58 + 0x30 * 2 + 0x28] == 2); /* os_ram_pages */
     CHECK(record[0xe8] == 6);
-    CHECK(asi_j813_probe_serialize(&result, record, n - 1) == 0);
+    CHECK(asi_direct_probe_serialize(&result, record, n - 1) == 0);
 
     /* Leave the record for the host decoder check. */
     {
@@ -283,59 +283,59 @@ static void test_normal(void)
 
 static void test_unsupported_streams(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
 
-    build_j813(g);
-    set_reg(g, ASI_J813_DISP0_DART, tcr_offset(16),
+    build_direct(g);
+    set_reg(g, ASI_DIRECT_DISP0_DART, tcr_offset(16),
             NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE |
                 NTASI_DART_T8110_HANDOFF_TCR_FOUR_LEVELS);
-    set_reg(g, ASI_J813_DCP_DART, ttbr_offset(23), 0);
+    set_reg(g, ASI_DIRECT_DCP_DART, ttbr_offset(23), 0);
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
     CHECK(result.streams[1].attach_status ==
           NTASI_DART_T8110_HANDOFF_MMIO_ERR_TCR);
     CHECK(result.streams[1].tcr ==
           (NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE |
            NTASI_DART_T8110_HANDOFF_TCR_FOUR_LEVELS));
-    CHECK(result.streams[1].walk_status == ASI_J813_ERR_UNSUPPORTED);
+    CHECK(result.streams[1].walk_status == ASI_DIRECT_ERR_UNSUPPORTED);
     CHECK(result.streams[2].attach_status ==
           NTASI_DART_T8110_HANDOFF_MMIO_ERR_TTBR);
     CHECK(result.streams[0].walked == 1);
-    CHECK(result.fb_status == ASI_J813_ERR_INCOMPLETE);
+    CHECK(result.fb_status == ASI_DIRECT_ERR_INCOMPLETE);
     CHECK(g->foreign_reads == 0 && g->maps == g->unmaps);
 }
 
 static void test_bad_tables(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
 
     /* PA beyond the DART's PA width: a corrupt or foreign table. */
-    build_j813(g);
-    dart_params(g, ASI_J813_DISP0_DART, 36);
+    build_direct(g);
+    dart_params(g, ASI_DIRECT_DISP0_DART, 36);
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
-    CHECK(result.streams[0].walk_status == ASI_J813_ERR_WIRE);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
+    CHECK(result.streams[0].walk_status == ASI_DIRECT_ERR_WIRE);
     CHECK(result.streams[0].walked == 0);
     CHECK(result.streams[2].walked == 1);
-    CHECK(result.fb_status == ASI_J813_ERR_INCOMPLETE);
+    CHECK(result.fb_status == ASI_DIRECT_ERR_INCOMPLETE);
     CHECK(g->maps == g->unmaps);
 
     /* A table Windows cannot map. */
-    build_j813(g);
+    build_direct(g);
     g->fail_map_pa = TABLE_PA_BASE + 6 * PAGE; /* DCP stream's second leaf */
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
-    CHECK(result.streams[2].walk_status == ASI_J813_ERR_MAP);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
+    CHECK(result.streams[2].walk_status == ASI_DIRECT_ERR_MAP);
     CHECK(result.streams[0].walked == 1 && result.streams[1].walked == 1);
     CHECK(g->maps == g->unmaps);
 }
 
 static void test_truncation(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
     uint64_t *leaf = NULL;
 
-    build_j813(g);
+    build_direct(g);
     /* 300 single-page DCP runs, every one inside OS RAM. */
     for (size_t i = 0; i < g->table_count; ++i)
         if (g->table_pa[i] == TABLE_PA_BASE + 6 * PAGE)
@@ -344,76 +344,76 @@ static void test_truncation(void)
     for (uint32_t i = 100; i < 700; i += 2)
         leaf[i] = pte(UINT64_C(0x10020000000) + i * PAGE);
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
     CHECK(result.runs_truncated);
-    CHECK(result.run_count == ASI_J813_PROBE_MAX_RUNS);
+    CHECK(result.run_count == ASI_DIRECT_PROBE_MAX_RUNS);
     CHECK(result.streams[2].run_count == 4 + 300);
     CHECK(result.streams[2].os_ram_pages == 2 + 300);
     /* The framebuffer was recorded before truncation but cannot be proven
      * unique. */
-    CHECK(result.fb_status == ASI_J813_ERR_INCOMPLETE);
+    CHECK(result.fb_status == ASI_DIRECT_ERR_INCOMPLETE);
     CHECK(result.fb_iova == ASI_J813_DVA_BASE);
 }
 
 static void test_ram_query_error(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
 
-    build_j813(g);
+    build_direct(g);
     g->ram_error_pa = UINT64_C(0x10900100000); /* DCP-private, not in RAM */
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
     CHECK(result.streams[2].os_ram_pages == 3);
     CHECK(result.runs[4].os_ram == 1);
 }
 
 static void test_table_in_os_ram(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
     unsigned int maps_before;
 
     /* Move the DCP stream's second leaf table into OS RAM. */
-    build_j813(g);
+    build_direct(g);
     for (size_t i = 0; i < g->table_count; ++i)
         if (g->table_pa[i] == TABLE_PA_BASE + 6 * PAGE)
             g->table_pa[i] = UINT64_C(0x10030000000);
     g->tables[4][3] = pte(UINT64_C(0x10030000000)); /* root23[3] */
     io = io_for(g);
     maps_before = g->maps;
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
-    CHECK(result.streams[2].walk_status == ASI_J813_ERR_TABLE_IN_OS_RAM);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
+    CHECK(result.streams[2].walk_status == ASI_DIRECT_ERR_TABLE_IN_OS_RAM);
     CHECK(g->maps > maps_before && g->maps == g->unmaps);
     CHECK(g->ram_maps == 0); /* the RAM table itself was never mapped */
 }
 
 static void test_register_error(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
 
-    build_j813(g);
+    build_direct(g);
     g->fail_read = 1;
-    g->fail_role = ASI_J813_DISP_3;
+    g->fail_role = ASI_DIRECT_DISP_3;
     g->fail_offset = ASI_J813_MBOX_I2A_CONTROL;
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_ERR_IO);
-    CHECK(result.status == ASI_J813_ERR_IO && !result.registers_read);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_ERR_IO);
+    CHECK(result.status == ASI_DIRECT_ERR_IO && !result.registers_read);
     CHECK(g->reads == 4 && g->maps == 0);
 
-    build_j813(g);
+    build_direct(g);
     g->fail_read = 1;
-    g->fail_role = ASI_J813_DCP_DART;
+    g->fail_role = ASI_DIRECT_DCP_DART;
     g->fail_offset = ttbr_offset(23);
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_ERR_IO);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_ERR_IO);
     CHECK(g->maps == g->unmaps);
 }
 
 static void test_ambiguous_framebuffer(void)
 {
-    struct asi_j813_probe_io io;
+    struct asi_direct_probe_io io;
     uint64_t *scanout_leaf = NULL, *dcp_leaf = NULL;
 
-    build_j813(g);
+    build_direct(g);
     for (size_t i = 0; i < g->table_count; ++i) {
         if (g->table_pa[i] == TABLE_PA_BASE + 1 * PAGE)
             scanout_leaf = g->tables[i];
@@ -426,14 +426,14 @@ static void test_ambiguous_framebuffer(void)
         dcp_leaf[i] = pte(UINT64_C(0x10500000000) + i * PAGE);
     }
     io = io_for(g);
-    CHECK(asi_j813_probe_collect(&io, &result) == ASI_J813_OK);
-    CHECK(result.fb_status == ASI_J813_ERR_AMBIGUOUS);
+    CHECK(asi_direct_probe_collect(&io, &result) == ASI_DIRECT_OK);
+    CHECK(result.fb_status == ASI_DIRECT_ERR_AMBIGUOUS);
     CHECK(result.fb_iova == 0 && result.fb_length == 0);
 }
 
 static void test_resources(void)
 {
-    struct asi_j813_range in[ASI_J813_RESOURCE_COUNT + 1] = {
+    struct asi_direct_range in[ASI_DIRECT_RESOURCE_COUNT + 1] = {
         {ASI_J813_DISP_4_BASE, ASI_J813_DISP_4_LENGTH},
         {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
         {ASI_J813_DCP_DART_BASE, ASI_J813_DCP_DART_LENGTH},
@@ -443,47 +443,47 @@ static void test_resources(void)
         {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
         {0, 0},
     };
-    struct asi_j813_range out[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range out[ASI_DIRECT_RESOURCE_COUNT];
 
-    CHECK(asi_j813_resources_validate(in, 7, 0, out) == ASI_J813_OK);
-    CHECK(out[ASI_J813_DISP_3].start == ASI_J813_DISP_3_BASE);
-    CHECK(out[ASI_J813_DCP_DART].length == ASI_J813_DCP_DART_LENGTH);
-    CHECK(asi_j813_resources_validate(in, 7, 1, out) ==
-          ASI_J813_ERR_INTERRUPT);
-    CHECK(asi_j813_resources_validate(in, 6, 0, out) == ASI_J813_ERR_COUNT);
+    CHECK(asi_direct_resources_validate(in, 7, 0, out) == ASI_DIRECT_OK);
+    CHECK(out[ASI_DIRECT_DISP_3].start == ASI_J813_DISP_3_BASE);
+    CHECK(out[ASI_DIRECT_DCP_DART].length == ASI_J813_DCP_DART_LENGTH);
+    CHECK(asi_direct_resources_validate(in, 7, 1, out) ==
+          ASI_DIRECT_ERR_INTERRUPT);
+    CHECK(asi_direct_resources_validate(in, 6, 0, out) == ASI_DIRECT_ERR_COUNT);
     in[7] = in[0];
-    CHECK(asi_j813_resources_validate(in, 8, 0, out) == ASI_J813_ERR_COUNT);
+    CHECK(asi_direct_resources_validate(in, 8, 0, out) == ASI_DIRECT_ERR_COUNT);
     in[6] = in[0]; /* duplicate replaces disp-2 */
-    CHECK(asi_j813_resources_validate(in, 7, 0, out) == ASI_J813_ERR_MEMORY);
-    in[6] = (struct asi_j813_range){ASI_J813_DISP_2_BASE, 0x8000};
-    CHECK(asi_j813_resources_validate(in, 7, 0, out) == ASI_J813_ERR_MEMORY);
+    CHECK(asi_direct_resources_validate(in, 7, 0, out) == ASI_DIRECT_ERR_MEMORY);
+    in[6] = (struct asi_direct_range){ASI_J813_DISP_2_BASE, 0x8000};
+    CHECK(asi_direct_resources_validate(in, 7, 0, out) == ASI_DIRECT_ERR_MEMORY);
     /* The J414s set is never mistaken for J813. */
     {
-        const struct asi_j813_range j414s[6] = {
+        const struct asi_direct_range j414s[6] = {
             {0x388000000, 0x61c000}, {0x38930c000, 0x4000},
             {0x389304000, 0x4000},   {0x389320000, 0x4000},
             {0x389344000, 0x4000},   {0x389800000, 0x800000}};
-        CHECK(asi_j813_resources_validate(j414s, 6, 0, out) ==
-              ASI_J813_ERR_COUNT);
+        CHECK(asi_direct_resources_validate(j414s, 6, 0, out) ==
+              ASI_DIRECT_ERR_COUNT);
     }
-    CHECK(asi_j813_resources_validate(NULL, 7, 0, out) ==
-          ASI_J813_ERR_ARGUMENT);
+    CHECK(asi_direct_resources_validate(NULL, 7, 0, out) ==
+          ASI_DIRECT_ERR_ARGUMENT);
 }
 
 static void test_allow_list(void)
 {
-    CHECK(asi_j813_probe_offset_allowed(ASI_J813_DISP_3,
+    CHECK(asi_direct_probe_offset_allowed(ASI_DIRECT_DISP_3,
                                         ASI_J813_ASC_CPU_CONTROL));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DISP_3,
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DISP_3,
                                          ASI_J813_MAILBOX_OFFSET + 0x800));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DISP_3,
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DISP_3,
                                          ASI_J813_MAILBOX_OFFSET + 0x830));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DISP_3, 0));
-    CHECK(asi_j813_probe_offset_allowed(ASI_J813_DCP_DART, ttbr_offset(23)));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DCP_DART, ttbr_offset(5)));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DISP0_DART, 0x34));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DISP_0, 0));
-    CHECK(!asi_j813_probe_offset_allowed(ASI_J813_DISP_4, 0x20000));
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DISP_3, 0));
+    CHECK(asi_direct_probe_offset_allowed(ASI_DIRECT_DCP_DART, ttbr_offset(23)));
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DCP_DART, ttbr_offset(5)));
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DISP0_DART, 0x34));
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DISP_0, 0));
+    CHECK(!asi_direct_probe_offset_allowed(ASI_DIRECT_DISP_4, 0x20000));
 }
 
 /* Every iBoot run the armed probe found on boot windows-n1-56
@@ -499,38 +499,38 @@ static const struct {
 
 static void test_arena(void)
 {
-    static uint64_t root[ASI_J813_ROOT_ENTRIES];
+    static uint64_t root[ASI_DIRECT_ROOT_ENTRIES];
     uint32_t busy = 0;
-    uint32_t first = asi_j813_root_slot(ASI_J813_ARENA_BASE);
-    uint32_t last = asi_j813_root_slot(ASI_J813_ARENA_BASE +
+    uint32_t first = asi_direct_root_slot(ASI_J813_ARENA_BASE);
+    uint32_t last = asi_direct_root_slot(ASI_J813_ARENA_BASE +
                                        ASI_J813_ARENA_LENGTH - 1);
 
     /* Same slot arithmetic as AppleDartHandoffCore's slot_for_iova. */
     CHECK(first == (uint32_t)((ASI_J813_ARENA_BASE >> 25) & 0x7ffu));
     CHECK(first == 4 && last == 11);
-    CHECK(asi_j813_root_slot(ASI_J813_DVA_BASE - 1) == UINT32_MAX);
-    CHECK(asi_j813_root_slot(ASI_J813_DVA_BASE + UINT64_C(64) * 1024 * 1024 *
+    CHECK(asi_direct_root_slot(ASI_J813_DVA_BASE - 1) == UINT32_MAX);
+    CHECK(asi_direct_root_slot(ASI_J813_DVA_BASE + UINT64_C(64) * 1024 * 1024 *
                                                      1024) == UINT32_MAX);
     /* No run iBoot left in streams 0, 16 or 23 reaches the arena. */
     for (size_t i = 0; i < sizeof(boot56_runs) / sizeof(boot56_runs[0]); ++i) {
         uint64_t end = boot56_runs[i].iova + boot56_runs[i].length;
         CHECK(end <= ASI_J813_ARENA_BASE ||
               boot56_runs[i].iova >= ASI_J813_ARENA_BASE + ASI_J813_ARENA_LENGTH);
-        CHECK(asi_j813_root_slot(end - 1) < first);
-        root[asi_j813_root_slot(boot56_runs[i].iova)] = pte(TABLE_PA_BASE);
+        CHECK(asi_direct_root_slot(end - 1) < first);
+        root[asi_direct_root_slot(boot56_runs[i].iova)] = pte(TABLE_PA_BASE);
     }
-    CHECK(asi_j813_arena_check(root, &busy) == ASI_J813_OK);
+    CHECK(asi_direct_arena_check(root, &busy) == ASI_DIRECT_OK);
     root[7] = pte(TABLE_PA_BASE + PAGE);
-    CHECK(asi_j813_arena_check(root, &busy) == ASI_J813_ERR_AMBIGUOUS &&
+    CHECK(asi_direct_arena_check(root, &busy) == ASI_DIRECT_ERR_AMBIGUOUS &&
           busy == 7);
     root[7] = 0;
     root[11] = 1;
-    CHECK(asi_j813_arena_check(root, &busy) == ASI_J813_ERR_AMBIGUOUS &&
+    CHECK(asi_direct_arena_check(root, &busy) == ASI_DIRECT_ERR_AMBIGUOUS &&
           busy == 11);
     root[11] = 0;
     root[12] = 1; /* just past the arena */
-    CHECK(asi_j813_arena_check(root, &busy) == ASI_J813_OK);
-    CHECK(asi_j813_arena_check(NULL, &busy) == ASI_J813_ERR_ARGUMENT);
+    CHECK(asi_direct_arena_check(root, &busy) == ASI_DIRECT_OK);
+    CHECK(asi_direct_arena_check(NULL, &busy) == ASI_DIRECT_ERR_ARGUMENT);
 }
 
 int main(void)

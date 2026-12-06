@@ -111,7 +111,7 @@ def main():
             if re.search(r'\bAgxwGetScanLine\(', disp) else True,
         'no prewarm in the unified start': 'AgxwG17SessionStartPrewarm(adapter);' in backend and
             re.search(r'if \(!Unified\)\s*\n?\s*AgxwG17SessionStartPrewarm\(adapter\);', backend) is not None,
-        'the 40 ms flip wait is unchanged': re.search(r'#define ASI_J813_FLIP_WAIT_US\s+UINT64_C\(40000\)', session_h) is not None,
+        'the 40 ms flip wait is unchanged': re.search(r'#define ASI_DIRECT_FLIP_WAIT_US\s+UINT64_C\(40000\)', session_h) is not None,
         'the adapter crash snapshot grew by appended fields only, size assertion moved':
             '_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b818u,' in hdr,
     }

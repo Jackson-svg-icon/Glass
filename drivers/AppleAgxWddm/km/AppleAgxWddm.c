@@ -1686,7 +1686,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                 AgxwIsJ516cUnifiedOwner(adapter)
                     ? &asi_dcp_board_j516c
                     : &asi_dcp_board_j813;
-            status = AppleDisplayJ813IrqPrepareEx(
+            status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwJ813DcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {
                 adapter->G17PrimaryWriteContract = FALSE;
@@ -1802,7 +1802,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     (VOID)InterlockedExchange(&adapter->G17IrqInBoot, 0);
 #if APPLE_DISPLAY_DIRECT_SESSION
     if (Unified && AgxwHasDcpInterrupt(adapter))
-        AppleDisplayJ813IrqEnterRuntime();
+        AppleDisplayDirectIrqEnterRuntime();
 #endif
     KeMemoryBarrier();
     if (AgxwG17IrqRingHasPending(adapter))
@@ -3045,7 +3045,7 @@ static BOOLEAN AgxwJ813KeepContext(const AGXW_ADAPTER *Adapter)
  * - the present-completion callback registered at the flip start: the owner
  *   thread's D590 delivery reaches AgxwDisplayPresentCompletion ->
  *   DxgkCbQueueDpc, gated on nothing here. Unregistered as AgxwQuiesceDisplay-
- *   Flip does; for J813 that is AppleDisplayJ813ScanoutRegister, software only
+ *   Flip does; for J813 that is AppleDisplayDirectScanoutRegister, software only
  *   and serialized with delivery, so none is in flight once it returns.
  * - on a Remove exit (WaitVsyncWorker), a vsync worker that already passed its
  *   gate holds DisplayVsyncRundown across DxgkCbNotifyInterrupt: the timer is
@@ -3595,7 +3595,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
         }
 #if APPLE_DISPLAY_DIRECT_SESSION
         if (AgxwHasDcpInterrupt(adapter)) {
-            AppleDisplayJ813DpcRoutine();
+            AppleDisplayDirectDpcRoutine();
         }
 #endif
         if (!notify_available)
