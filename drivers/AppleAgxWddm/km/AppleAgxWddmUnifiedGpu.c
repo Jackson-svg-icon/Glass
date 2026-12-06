@@ -1289,8 +1289,11 @@ static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
     if (Out == NULL || Bytes == 0u || (Bytes & (AGXW_G17_ALIGN - 1u)) != 0u ||
         Bytes > (64u << 20))
         return -1;
-    /* Roots are never planned (device-VM opens own none): always live. */
-    if (Purpose != AGXW_G17_JOB_MEM_ROOT && AgxwG17PoolTake(p, Purpose, Bytes, &pooled) &&
+    /* Roots and CPU-only host state are never pooled: always live, with
+     * AGXW_G17_JOB_MEM_HOST allocated cached (MmCached) so hot job bookkeeping
+     * and command-encode scratch buffers never pay uncached WC reads. */
+    if (Purpose != AGXW_G17_JOB_MEM_ROOT && Purpose != AGXW_G17_JOB_MEM_HOST &&
+        AgxwG17PoolTake(p, Purpose, Bytes, &pooled) &&
         pooled.cpu != NULL && pooled.bytes == Bytes)
     {
         cpu = pooled.cpu;
@@ -1300,7 +1303,8 @@ static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
     {
         ULONGLONG start = KeQueryInterruptTime();
 
-        cpu = AgxwG17AllocateContiguous((SIZE_T)Bytes, TRUE, &pa);
+        cpu = AgxwG17AllocateContiguous((SIZE_T)Bytes,
+                                        Purpose != AGXW_G17_JOB_MEM_HOST, &pa);
         (VOID)InterlockedIncrement(&p->prewarm.live);
         (VOID)InterlockedExchangeAdd64(&p->prewarm.live_us,
                                        (LONG64)((KeQueryInterruptTime() - start) / 10u));
@@ -2227,8 +2231,9 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                 p->job->postmortem.clock_physical = AgxwG17CounterPhysical(NULL);
             }
         }
-        /* Items 48-50: after any stop, the read-only register snapshot. */
-        if (p->boot.faulted)
+        /* Items 48-50: after any stop, the read-only register snapshot (G15C only;
+         * G17+ GFX1 idle power-gating can clock-gate SGX +0x21168 and SError). */
+        if (p->boot.faulted && p->boot.config.is_g15c != 0u)
             agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
         AgxwG17PersistJob(Adapter, p, jobResult);
         /* The image is evidence either way: on a failure past publication it is
@@ -2287,6 +2292,31 @@ VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter)
     if (result != AGXW_G17_PARAMS_OK)
         return;
     agxw_g17_params_identity_fill(&Adapter->G17Params, &Adapter->Identity);
+    /* Mirror UMD admission switches into Identity.features so sandboxed
+     * AppContainer/UWP/WinUI3 processes (which get ERROR_ACCESS_DENIED on
+     * HKLM service/class keys) obtain the exact KMD-owned policy over
+     * QueryAdapterInfo instead of falling back to CPU software WARP. */
+    if (Adapter->PhysicalDeviceObject != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL)
+    {
+        ULONG sw = 0u;
+        uint64_t policy = AGXW_IDENTITY_FEAT_GATE_POLICY;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwFirstDrawUmd", &sw) &&
+            sw == AGXW_UNIFIED_FIRST_DRAW_LIFT)
+            policy |= AGXW_IDENTITY_FEAT_D3D11_UMD;
+        sw = 0u;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwFirstDrawAll", &sw) &&
+            sw == AGXW_UNIFIED_FIRST_DRAW_LIFT)
+            policy |= AGXW_IDENTITY_FEAT_D3D11_ALL;
+        sw = 0u;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwFirstDrawPresent", &sw) &&
+            sw == AGXW_UNIFIED_FIRST_DRAW_LIFT)
+            policy |= AGXW_IDENTITY_FEAT_D3D11_PRESENT;
+        sw = 0u;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwFirstDrawTest", &sw) &&
+            sw == AGXW_UNIFIED_FIRST_DRAW_LIFT)
+            policy |= AGXW_IDENTITY_FEAT_D3D11_TEST;
+        Adapter->Identity.features |= policy;
+    }
     KeMemoryBarrier();
     Adapter->G17ParamsValid = TRUE;
 }
@@ -2340,8 +2370,10 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
         return STATUS_INVALID_DEVICE_STATE;
     }
     /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
-     * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it. */
-    if (p->boot.faulted && p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+     * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it.
+     * Skip on G17+ where GFX1 idle power-gating can clock-gate SGX +0x21168. */
+    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
+        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
@@ -2554,7 +2586,8 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
         return;
     if (Job != NULL)
         p->job = Job;
-    if (p->boot.faulted && p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
+        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                     : AGXW_G17_STATUS_FAILED);

@@ -103,7 +103,8 @@ enum agxw_g17_job_purpose {
     AGXW_G17_JOB_MEM_PARAMETER = 3, /* parameter buffer */
     AGXW_G17_JOB_MEM_TARGET = 4,    /* target memory */
     AGXW_G17_JOB_MEM_COMPUTE = 5,   /* compute storage (reserved) */
-    AGXW_G17_JOB_MEM_KERNEL = 6     /* job graph, signals, queues, SKSM rings */
+    AGXW_G17_JOB_MEM_KERNEL = 6,    /* job graph, signals, queues, SKSM rings */
+    AGXW_G17_JOB_MEM_HOST = 7       /* CPU-only cached job state & encode scratch */
 };
 
 /* Zeroed, physically contiguous, write-combined, never freed. */

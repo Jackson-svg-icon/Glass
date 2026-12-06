@@ -3584,7 +3584,7 @@ AddReg = AppleAgxWddm_Security_AddReg
 ; Administrators full, INTERACTIVE read/write. S-1-5-4 is the Windows spelling
 ; of "the active seat", which is who logind hands a Linux render node to.
 [AppleAgxWddm_Security_AddReg]
-HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 
 [AppleAgxWddm_Device.NT.SoftwareSettings]
 AddReg = AppleAgxWddm_SoftwareDeviceSettings

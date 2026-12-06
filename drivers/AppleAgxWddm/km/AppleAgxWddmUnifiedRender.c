@@ -87,6 +87,10 @@ typedef struct _AGXW_G17R_PENDING_SUBMIT {
     uint32_t Bytes;
     BOOLEAN FinalInSubmit;
     AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
+    /* Non-owning pointer on command 0 of a queued multi-command submit that
+     * targets a Standard Primary: drained at idle to validate & copy CPU->Native
+     * once before command 0 runs (owned & retired by the FinalInSubmit entry). */
+    AGXW_PRIMARY_WRITE_SET *PrepPrimaryWrites;
     /* 0.19.18.0: the header and context, so a refusal at publication keeps
      * the bytes the KMD received (FAILURE-MODES-refusal-evidence.md C6).
      * 0.19.20.0: Header.cmd_type routes the publication to render or compute
@@ -3444,7 +3448,8 @@ VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
 
     if (st == NULL)
         return;
-    AgxwBumpUatMutationGenerationLocked(Adapter);
+    if (Process == NULL)
+        AgxwBumpUatMutationGenerationLocked(Adapter);
     st->PteChangeSeqGen++;
     for (v = 1u; v < AGXW_G17R_SLOTS; v++)
     {
@@ -3453,6 +3458,14 @@ VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
         if (Process == NULL || st->Vm[v].Process == Process)
             st->Vm[v].LastPteChangeSeq = st->PteChangeSeqGen;
     }
+}
+
+uint64_t AgxwG17RenderVmUatGenLocked(PAGXW_ADAPTER Adapter, ULONG VmId)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    if (st == NULL || VmId == 0u || VmId >= AGXW_G17R_SLOTS || !st->Vm[VmId].Assigned)
+        return 0u;
+    return st->Vm[VmId].LastPteChangeSeq;
 }
 
 _Use_decl_annotations_
@@ -4187,11 +4200,12 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
     AgxwG17rSchedulePersist(St, Job, Result);
 }
 
-/* Fix 1c/1d: check every driver object of a slot's job; re-assert once on a
- * mismatch (or always, after a VidMm PDE change). A mapping still wrong after
- * that breaks the job: no later submit may reach the firmware. */
-static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
-                                          USHORT Ddi, uint32_t Flags)
+/* Fix 1c/1d: check driver objects [StartIndex .. StartIndex + Count) of a slot's job;
+ * re-assert once on a mismatch (or always, after a VidMm PDE change). A mapping
+ * still wrong after that breaks the job: no later submit may reach the firmware. */
+static BOOLEAN AgxwG17rObjectsSliceIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                                USHORT Ddi, uint32_t Flags,
+                                                uint32_t StartIndex, uint32_t Count)
 {
     struct agxw_g17_vm_check check;
     struct agxw_g17_vm_object *objects =
@@ -4202,7 +4216,8 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
     int result;
 
     if (Vm->Mapper == NULL || objects == NULL || checkPages == NULL || checkJournal == NULL ||
-        Vm->ObjectCount == 0u)
+        Vm->ObjectCount == 0u || Count == 0u || StartIndex >= Vm->ObjectCount ||
+        StartIndex + Count > Vm->ObjectCount)
     {
         Vm->JobBroken = TRUE;
         AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST,
@@ -4211,7 +4226,7 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
     }
     if (St->TableFreeCount == 0u && St->TableCount >= 128u)
         AgxwG17rReclaimOrphanedTablesForProcessLocked(St, Vm->Process);
-    result = agxw_g17_vm_objects_check(Vm->Mapper, objects, Vm->ObjectCount,
+    result = agxw_g17_vm_objects_check(Vm->Mapper, objects + StartIndex, Count,
                                        &AgxwG17rObjectProt, checkPages, checkJournal,
                                        AGXW_G17R_OBJECT_PAGES, Flags, &check);
     if (check.reasserted != 0u && (Flags & AGXW_G17_VM_CHECK_REASSERT_ALWAYS) == 0u)
@@ -4229,15 +4244,31 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
     return FALSE;
 }
 
+static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                          USHORT Ddi, uint32_t Flags)
+{
+    return AgxwG17rObjectsSliceIntactLocked(St, Vm, Slot, Ddi, Flags, 0u, Vm->ObjectCount);
+}
+
 /* The user objects agxw_agx3_job.c placed in the driver range, one per
- * map_pages call (user_object). */
-static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
-                                        struct agxw_g17_vm_object *Out, uint32_t Capacity)
+ * map_pages call (user_object). When PrevCount > 0 and PrefixUnchanged != NULL,
+ * checks whether [0 .. PrevCount) in Out still matches the newly collected prefix
+ * byte-for-byte so target-cache growth only needs to verify the appended tail. */
+static uint32_t AgxwG17rCollectObjectsPrefixCheck(PAGXW_ADAPTER Adapter,
+                                                  struct agxw_g17_job *Job,
+                                                  struct agxw_g17_vm_object *Out,
+                                                  uint32_t Capacity,
+                                                  uint32_t PrevCount,
+                                                  BOOLEAN *PrefixUnchanged)
 {
     const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     const struct agxw_g17_job_object **list;
     uint32_t count;
+    BOOLEAN samePrefix = FALSE;
+
+    if (PrefixUnchanged != NULL)
+        *PrefixUnchanged = FALSE;
     if (st == NULL)
         return 0;
     list = st->CollectScratch;
@@ -4252,6 +4283,20 @@ static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_jo
             !agxw_profile_in_driver_range(profile, o->va, o->bytes))
             return 0;
     }
+    if (PrevCount != 0u && count >= PrevCount)
+    {
+        samePrefix = TRUE;
+        for (uint32_t i = 0; i < PrevCount; i++)
+        {
+            if (Out[i].va != list[i]->va ||
+                Out[i].physical != list[i]->memory.physical ||
+                Out[i].pages != (uint32_t)(list[i]->bytes / AGXW_G17R_PAGE))
+            {
+                samePrefix = FALSE;
+                break;
+            }
+        }
+    }
     for (uint32_t i = 0; i < count; i++)
     {
         Out[i].va = list[i]->va;
@@ -4259,7 +4304,15 @@ static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_jo
         Out[i].pages = (uint32_t)(list[i]->bytes / AGXW_G17R_PAGE);
         Out[i].reserved = 0;
     }
+    if (PrefixUnchanged != NULL)
+        *PrefixUnchanged = samePrefix;
     return count;
+}
+
+static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
+                                        struct agxw_g17_vm_object *Out, uint32_t Capacity)
+{
+    return AgxwG17rCollectObjectsPrefixCheck(Adapter, Job, Out, Capacity, 0u, NULL);
 }
 
 /* A7: the second JOB_OPEN entry, this open's use of the prewarmed pool
@@ -4415,6 +4468,7 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
             return STATUS_INVALID_PARAMETER;
         }
         /* Transfer live job ownership pointer to incoming VM. */
+        const BOOLEAN wasAliased = Vm->PoolsAliased;
         if (St->SharedJobOwner != 0u && St->SharedJobOwner != Slot &&
             St->SharedJobOwner < AGXW_VM_CONTEXT_COUNT)
             St->Vm[St->SharedJobOwner].Job = NULL;
@@ -4431,13 +4485,30 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
         }
         else
         {
-            Vm->ObjectCount =
-                AgxwG17rCollectObjects(St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS);
-            /* Verify every aliased driver object in the incoming VM BEFORE publishing
-             * its root into hardware TTBAT (keeps TTBAT on EmptyRoot on failure). */
-            (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
-            if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, Ddi, 0u))
-                return STATUS_INVALID_PARAMETER;
+            const uint32_t prevVerified =
+                (wasAliased && Vm->VerifiedObjectCount != 0u &&
+                 Vm->DriverPdeSnapValid && AgxwG17rDriverPdesIntactLocked(St, Vm))
+                    ? Vm->VerifiedObjectCount
+                    : 0u;
+            BOOLEAN prefixUnchanged = FALSE;
+            Vm->ObjectCount = AgxwG17rCollectObjectsPrefixCheck(
+                St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS,
+                prevVerified, &prefixUnchanged);
+            /* Verify newly aliased driver objects (or the full census on first
+             * bind / PDE mutation) in the incoming VM BEFORE publishing its
+             * root into hardware TTBAT (keeps TTBAT on EmptyRoot on failure). */
+            if (prefixUnchanged && Vm->ObjectCount > prevVerified)
+            {
+                if (!AgxwG17rObjectsSliceIntactLocked(St, Vm, Slot, Ddi, 0u,
+                                                     prevVerified, Vm->ObjectCount - prevVerified))
+                    return STATUS_INVALID_PARAMETER;
+            }
+            else if (!(prefixUnchanged && Vm->ObjectCount == prevVerified))
+            {
+                (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
+                if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, Ddi, 0u))
+                    return STATUS_INVALID_PARAMETER;
+            }
             Vm->ObjectsVerified = TRUE;
             Vm->VerifiedObjectCount = Vm->ObjectCount;
             St->SharedObjectCount = Vm->ObjectCount;
@@ -4730,26 +4801,52 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
             (VOID)InterlockedExchangeAdd64(&St->PrepTargetTotalUs, tgtUs);
         }
         /* New graphics state, target-cache slot allocation, or target growth
-         * adds mappings. Invalidate other VMs' verified flags so their next
-         * hand-off aliases the new objects, then refresh and verify the active
-         * VM's census before publication. */
+         * adds mappings. Verify only the newly appended objects on the active
+         * VM when the previously verified prefix is unchanged (avoiding ~77 MiB
+         * full UAT re-walks during Start Menu / shell surface creation), and
+         * invalidate other VMs' verified flags so their next hand-off aliases
+         * the new objects. */
         if (!hadGraphics || retainedTargets != Vm->Job->retired_target_count ||
             cachedTargets != Vm->Job->target_cache_count)
         {
             struct agxw_g17_vm_object *objs =
                 St->SharedObjects != NULL ? St->SharedObjects : Vm->Objects;
+            const uint32_t prevCount =
+                (Vm->ObjectsVerified && Vm->VerifiedObjectCount == Vm->ObjectCount)
+                    ? Vm->ObjectCount
+                    : 0u;
+            BOOLEAN prefixUnchanged = FALSE;
+            uint32_t newCount = AgxwG17rCollectObjectsPrefixCheck(
+                St->Adapter, Vm->Job, objs, AGXW_G17R_OBJECTS, prevCount, &prefixUnchanged);
             for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
             {
+                if (v == Slot)
+                    continue;
                 St->Vm[v].ObjectsVerified = FALSE;
-                St->Vm[v].VerifiedObjectCount = 0u;
-                St->Vm[v].DriverPdeSnapValid = FALSE;
+                if (!prefixUnchanged)
+                {
+                    St->Vm[v].VerifiedObjectCount = 0u;
+                    St->Vm[v].DriverPdeSnapValid = FALSE;
+                }
             }
-            Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, objs, AGXW_G17R_OBJECTS);
-            (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
-            if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
+            Vm->ObjectCount = newCount;
+            if (prefixUnchanged && newCount > prevCount)
             {
-                *Lost = TRUE;
-                return STATUS_DEVICE_HARDWARE_ERROR;
+                if (!AgxwG17rObjectsSliceIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u,
+                                                     prevCount, newCount - prevCount))
+                {
+                    *Lost = TRUE;
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+            }
+            else if (!(prefixUnchanged && newCount == prevCount))
+            {
+                (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
+                if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
+                {
+                    *Lost = TRUE;
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
             }
             Vm->ObjectsVerified = TRUE;
             Vm->VerifiedObjectCount = Vm->ObjectCount;
@@ -5559,8 +5656,21 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         {
             const BOOLEAN wasPipelined = (vm->InflightCount > 0u);
             const BOOLEAN replayFirst = (i == 0u && first && !pc->Compute);
-            if (i == 0u && !isFinal && AgxwPrimaryWritesHasStandardPrimary(primaryWrites))
-                AgxwPrimaryWritesPublishedLocked(primaryWrites);
+            const BOOLEAN prepMultiStandard =
+                (i == 0u && !isFinal && AgxwPrimaryWritesHasStandardPrimary(primaryWrites));
+            if (prepMultiStandard)
+            {
+                /* Validate Standard Primary readiness and copy CPU->Native ONCE
+                 * before command 0 runs; mark Published ONLY after command 0
+                 * succeeds so a failure never leaves StandardGpuActive stuck or
+                 * quarantines the backbuffer. */
+                status = AgxwPrimaryWritesValidateLocked(Adapter, primaryWrites, TRUE);
+                if (!NT_SUCCESS(status))
+                {
+                    AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
+                    return status;
+                }
+            }
             status = AgxwG17rPublish(
                 st, vm, VmId, &pc->Header,
                 replayFirst ? NULL : pc->Payload,
@@ -5568,7 +5678,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 pc->Compute ? &pc->ComputeResourcePlan : NULL,
                 pc->Compute ? NULL : &pc->RenderResourcePlan,
                 SubmissionFenceId, Context->ContextId, cmdPrimary,
-                TRUE, isFinal, &lost);
+                !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary), isFinal, &lost);
             if (!NT_SUCCESS(status))
             {
                 if (lost || publishedAny)
@@ -5589,6 +5699,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 }
                 return status;
             }
+            if (prepMultiStandard)
+                AgxwPrimaryWritesPublishedLocked(primaryWrites);
             if (wasPipelined)
                 (VOID)InterlockedIncrement(&st->PipelineHits);
             if (isFinal)
@@ -5611,6 +5723,10 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             p->ComputeResourcePlan = pc->ComputeResourcePlan;
             p->RenderResourcePlan = pc->RenderResourcePlan;
             p->PrimaryWrites = cmdPrimary;
+            p->PrepPrimaryWrites =
+                (i == 0u && !isFinal && AgxwPrimaryWritesHasStandardPrimary(primaryWrites))
+                    ? primaryWrites
+                    : NULL;
             p->FinalInSubmit = isFinal;
             RtlCopyMemory(p->Payload, pc->Payload, pc->Header.size);
             if (st->SharedContext != 0u)
@@ -6122,6 +6238,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         if (p->Slot != Slot ||
             (p->Header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && !pCompute) ||
             AgxwPrimaryWritesHasStandardPrimary(p->PrimaryWrites) ||
+            p->PrepPrimaryWrites != NULL ||
             (pCompute ? (agxw_g17_job_can_pipeline_compute(vm->Job) == 0)
                       : (agxw_g17_job_can_pipeline(vm->Job, p->Payload, p->Bytes) == 0)))
             break;
@@ -6171,12 +6288,14 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         AGXW_G17R_VM *nextVm =
             (nextSlot != 0u && nextSlot < AGXW_VM_CONTEXT_COUNT) ? &St->Vm[nextSlot] : NULL;
         AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
+        AGXW_PRIMARY_WRITE_SET *prepPrimary = p->PrepPrimaryWrites;
         const BOOLEAN pFinal = p->FinalInSubmit;
         struct agxw_vm_g17_fence *f;
         BOOLEAN lost = FALSE;
         NTSTATUS status;
 
         p->PrimaryWrites = NULL;
+        p->PrepPrimaryWrites = NULL;
         St->PendingHead = (St->PendingHead + 1u) % AGXW_G17R_PENDING_GLOBAL;
         St->PendingCount--;
         if (nextVm != NULL && nextVm->PendingCount != 0u)
@@ -6192,6 +6311,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
             if (St->SharedJobOwner != nextSlot || St->ActiveSlot != nextSlot)
                 status = AgxwG17rHandOffToVmLocked(St, nextVm, nextSlot, AGXW_G17_DDI_SERVICE,
                                                    p->ContextId, &lost);
+            if (NT_SUCCESS(status) && prepPrimary != NULL)
+                status = AgxwPrimaryWritesValidateLocked(St->Adapter, prepPrimary, TRUE);
             if (NT_SUCCESS(status))
                 status = AgxwG17rPublish(
                     St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
@@ -6204,6 +6325,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         if (NT_SUCCESS(status))
         {
             int refill;
+            if (prepPrimary != NULL)
+                AgxwPrimaryWritesPublishedLocked(prepPrimary);
             if (f != NULL && pFinal)
                 f->state = AGXW_VM_G17_FENCE_PUBLISHED;
             St->LastServiceDrainedPending = TRUE;
@@ -6463,6 +6586,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
            (!vm->Inflight ||
             (vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
              !AgxwPrimaryWritesHasStandardPrimary(vm->Pending[vm->PendingHead].PrimaryWrites) &&
+             vm->Pending[vm->PendingHead].PrepPrimaryWrites == NULL &&
              !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
              (vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE
                   ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
@@ -6472,23 +6596,30 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
     {
         AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
         AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
+        AGXW_PRIMARY_WRITE_SET *prepPrimary = p->PrepPrimaryWrites;
         const BOOLEAN wasPipelined = vm->InflightCount > 0u;
         const BOOLEAN pCompute = p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
         const BOOLEAN pFinal = p->FinalInSubmit;
         struct agxw_vm_g17_fence *f;
         BOOLEAN lost = FALSE;
-        NTSTATUS status;
+        NTSTATUS status = STATUS_SUCCESS;
 
         p->PrimaryWrites = NULL;
+        p->PrepPrimaryWrites = NULL;
         vm->PendingHead = (vm->PendingHead + 1u) % AGXW_G17R_PENDING;
         vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
-        status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
-                                 pCompute ? &p->ComputeResourcePlan : NULL,
-                                 pCompute ? NULL : &p->RenderResourcePlan, p->Fence,
-                                 p->ContextId, primaryWrites, FALSE, pFinal, &lost);
+        if (prepPrimary != NULL)
+            status = AgxwPrimaryWritesValidateLocked(St->Adapter, prepPrimary, TRUE);
+        if (NT_SUCCESS(status))
+            status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
+                                     pCompute ? &p->ComputeResourcePlan : NULL,
+                                     pCompute ? NULL : &p->RenderResourcePlan, p->Fence,
+                                     p->ContextId, primaryWrites, FALSE, pFinal, &lost);
         if (NT_SUCCESS(status))
         {
+            if (prepPrimary != NULL)
+                AgxwPrimaryWritesPublishedLocked(prepPrimary);
             if (f != NULL && pFinal)
                 f->state = AGXW_VM_G17_FENCE_PUBLISHED;
             if (wasPipelined)

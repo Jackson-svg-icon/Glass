@@ -118,7 +118,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->max_frequency_khz = 1380000u;
         out->usc_generation = USC_GENERATION;
         out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
-        out->max_commands_per_submission = 1u; /* G15C: single hardware command per submission */
+        out->max_commands_per_submission = MAX_COMMANDS; /* multi-command submission parity across AGX3 */
         out->max_attachments = MAX_ATTACHMENTS;
         out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
         out->vm_start = profile->user_start;
