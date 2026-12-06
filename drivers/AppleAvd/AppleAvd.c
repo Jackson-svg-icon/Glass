@@ -20,13 +20,12 @@
 
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
+#include "AppleAdtCore.h"
 #include "AppleAvdIoctl.h"
 #include "avd_fw_v5_t2.h"
 #include "avd_fw_v4_t0.h"
 
 #define AVD_POOL_TAG                  'dvAA'
-#define AVD_ADT_EL2_PHYS              0x5300000000ULL
-#define AVD_ADT_SCAN_BYTES            0x64000u
 #define AVD_MAX_FABRIC_PARENTS        4u
 
 typedef struct _AVD_SOC_PROFILE {
@@ -348,49 +347,28 @@ AvdDelayMs(_In_ uint32_t Ms)
 
 /* --------------------------------------------------------- SoC Detection */
 
-static BOOLEAN
-AvdBufContainsStr(_In_reads_bytes_(Len) const uint8_t *Buf,
-                  _In_ uint32_t Len,
-                  _In_z_ const char *Needle)
-{
-    uint32_t nlen = 0;
-    while (Needle[nlen] != '\0')
-        nlen++;
-    if (nlen == 0u || Len < nlen)
-        return FALSE;
-    for (uint32_t i = 0; i + nlen <= Len; ++i) {
-        if (RtlEqualMemory(Buf + i, Needle, nlen))
-            return TRUE;
-    }
-    return FALSE;
-}
-
 static const AVD_SOC_PROFILE *
 AvdSelectProfileFromAdt(VOID)
 {
     /*
-     * Aura EL2 maps the live unfiltered ADT at 0x5300000000 with Stage-2
-     * Normal WB. Map with MmCached (never MmNonCached, which is Device-nGnRnE
-     * and faults on unaligned accesses) within 0x64000 bytes (smaller than
-     * both J813 0x7C000 and J516c 0x98000).
+     * Aura EL2 maps the live unfiltered ADT at APPLE_ADT_AURA_EL2_PA with
+     * Stage-2 Normal WB. Map with MmCached (never MmNonCached, which is
+     * Device-nGnRnE and faults on unaligned accesses).
      */
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AVD_ADT_EL2_PHYS;
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, AVD_ADT_SCAN_BYTES, MmCached);
+    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
     if (!adt)
+        return NULL;
+
+    uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
+
+    if (chipId == 0x6031u || chipId == 0x6034u)
+        return &g_AvdProfileT6031;
+    if (chipId == 0x8142u)
         return &g_AvdProfileT8142;
-
-    const AVD_SOC_PROFILE *selected = &g_AvdProfileT8142;
-    uint32_t nProps = 0, nChildren = 0;
-    RtlCopyMemory(&nProps, adt + 0, 4);
-    RtlCopyMemory(&nChildren, adt + 4, 4);
-    if (nProps > 0u && nProps < 128u && nChildren > 0u && nChildren < 128u) {
-        if (AvdBufContainsStr(adt, AVD_ADT_SCAN_BYTES, "arm-io,t6031"))
-            selected = &g_AvdProfileT6031;
-    }
-
-    MmUnmapIoSpace((PVOID)adt, AVD_ADT_SCAN_BYTES);
-    return selected;
+    return NULL;
 }
 
 /* --------------------------------------------------------- PMGR control */
@@ -2003,6 +1981,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ExInitializeFastMutex(&g_Avd.DartLock);
 
     g_Avd.Profile = AvdSelectProfileFromAdt();
+    if (!g_Avd.Profile)
+        return STATUS_NOT_SUPPORTED;
 
     /* Map MMIO apertures for the detected SoC's PMGR, dart-avd, and AVD. */
     g_Avd.Pmgr = (PUCHAR)AvdMapMmio(g_Avd.Profile->PmgrBase, g_Avd.Profile->PmgrSize);

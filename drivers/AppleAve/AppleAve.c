@@ -24,14 +24,11 @@
 
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
+#include "AppleAdtCore.h"
 #include "AppleAveIoctl.h"
 #include "AppleAveImage.h"
 
 #define AVE_POOL_TAG                   'evAA'
-#define AVE_ADT_EL2_PHYS               0x5300000000ULL
-#define AVE_ADT_PROBE_BYTES            0x64000u
-#define AVE_ADT_T6031_BYTES            0x98000u
-#define AVE_ADT_T8142_BYTES            0x7C000u
 #define AVE_MAX_ENGINES                2u
 #define AVE_MAX_FABRIC_PARENTS         4u
 #define AVE_MAX_CAND_PAIRS             6u
@@ -687,107 +684,21 @@ AveF64(_In_ uint64_t Num, _In_ uint64_t Den)
 
 /* --------------------------------------------------------- Live EL2 ADT Parser */
 
-static BOOLEAN
-AveBufContainsStr(_In_reads_bytes_(Len) const uint8_t *Buf, _In_ uint32_t Len, _In_z_ const char *Needle)
-{
-    uint32_t nlen = 0;
-    while (Needle[nlen] != '\0')
-        nlen++;
-    if (nlen == 0u || Len < nlen)
-        return FALSE;
-    for (uint32_t i = 0; i + nlen <= Len; ++i) {
-        if (RtlEqualMemory(Buf + i, Needle, nlen))
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static BOOLEAN
-AveAdtWalkNode(_In_reads_bytes_(Len) const uint8_t *Buf,
-               _In_ uint32_t Len,
-               _Inout_ uint32_t *Pos,
-               _In_ uint32_t Depth,
-               _In_ BOOLEAN InArmIo,
-               _In_z_ const char *TargetName,
-               _Out_ AVE_ADT_SEG_INFO *OutInfo)
-{
-    if (Depth > 8u || *Pos + 8u > Len)
-        return FALSE;
-
-    uint32_t nProps = AveGet32(Buf + *Pos);
-    uint32_t nChildren = AveGet32(Buf + *Pos + 4u);
-    *Pos += 8u;
-    if (nProps > 512u || nChildren > 512u)
-        return FALSE;
-
-    char nodeName[32];
-    RtlZeroMemory(nodeName, sizeof(nodeName));
-    BOOLEAN hasPreloaded = FALSE;
-    uint32_t preloaded = 0u;
-    uint32_t segOff = 0u, segLen = 0u;
-
-    for (uint32_t i = 0; i < nProps; ++i) {
-        if (*Pos + 36u > Len)
-            return FALSE;
-        const char *pname = (const char *)(Buf + *Pos);
-        uint32_t plen = AveGet32(Buf + *Pos + 32u) & 0x7fffffffu;
-        *Pos += 36u;
-        uint32_t aligned = (plen + 3u) & ~3u;
-        if (aligned > Len - *Pos)
-            return FALSE;
-        const uint8_t *pval = Buf + *Pos;
-
-        if (strncmp(pname, "name", 32) == 0 && plen > 0u) {
-            uint32_t copy = (plen < sizeof(nodeName) - 1u) ? plen : (sizeof(nodeName) - 1u);
-            RtlCopyMemory(nodeName, pval, copy);
-            nodeName[copy] = '\0';
-        } else if (InArmIo && strncmp(pname, "pre-loaded", 32) == 0 && plen >= 4u) {
-            preloaded = AveGet32(pval);
-            hasPreloaded = TRUE;
-        } else if (InArmIo && strncmp(pname, "segment-ranges", 32) == 0 && plen >= 64u) {
-            segOff = *Pos;
-            segLen = plen;
-        }
-
-        *Pos += aligned;
-    }
-
-    if (InArmIo && strcmp(nodeName, TargetName) == 0) {
-        if (hasPreloaded && preloaded != 0u && segLen >= 64u) {
-            OutInfo->Preloaded = TRUE;
-            OutInfo->TextPhys = AveGet64(Buf + segOff + 0x00u);
-            OutInfo->TextSize = AveGet32(Buf + segOff + 0x18u);
-            OutInfo->DataPhys = AveGet64(Buf + segOff + 0x20u);
-            OutInfo->DataSize = AveGet32(Buf + segOff + 0x38u);
-        }
-        return TRUE;
-    }
-
-    BOOLEAN childInArmIo = InArmIo || (Depth == 1u && strcmp(nodeName, "arm-io") == 0);
-    for (uint32_t c = 0; c < nChildren; ++c) {
-        if (AveAdtWalkNode(Buf, Len, Pos, Depth + 1u, childInArmIo, TargetName, OutInfo))
-            return TRUE;
-    }
-    return FALSE;
-}
-
 static uint32_t
 AveDetectSocFromAdt(VOID)
 {
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AVE_ADT_EL2_PHYS;
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, AVE_ADT_PROBE_BYTES, MmCached);
+    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
     if (!adt)
-        return 0x8142u;
+        return 0u;
 
-    uint32_t soc = 0x8142u;
-    uint32_t nProps = AveGet32(adt);
-    uint32_t nChildren = AveGet32(adt + 4u);
-    if (nProps > 0u && nProps < 128u && nChildren > 0u && nChildren < 128u) {
-        if (AveBufContainsStr(adt, AVE_ADT_PROBE_BYTES, "arm-io,t6031"))
-            soc = 0x6031u;
-    }
-    MmUnmapIoSpace((PVOID)adt, AVE_ADT_PROBE_BYTES);
+    uint32_t soc = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
+    if (soc == 0x6034u)
+        soc = 0x6031u;
+    if (soc != 0x6031u && soc != 0x8142u)
+        return 0u;
     return soc;
 }
 
@@ -797,18 +708,25 @@ AveLookupAdtSegments(_In_ uint32_t SocId,
                      _Out_ AVE_ADT_SEG_INFO *OutInfo)
 {
     RtlZeroMemory(OutInfo, sizeof(*OutInfo));
-    uint32_t mapBytes = (SocId == 0x6031u) ? AVE_ADT_T6031_BYTES : AVE_ADT_T8142_BYTES;
+    uint32_t mapBytes = AppleAdtMapBytesForChip(SocId);
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AVE_ADT_EL2_PHYS;
+    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
     const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, mapBytes, MmCached);
     if (!adt)
         return FALSE;
 
-    uint32_t pos = 0u;
-    BOOLEAN found = AveAdtWalkNode(adt, mapBytes, &pos, 0u, FALSE, NodeName, OutInfo);
+    APPLE_ADT_SEG textSeg, dataSeg;
+    int found = AppleAdtFindArmIoSegments(adt, mapBytes, NodeName, 1, &textSeg, &dataSeg);
     MmUnmapIoSpace((PVOID)adt, mapBytes);
-    return found && OutInfo->Preloaded && OutInfo->TextPhys != 0ULL &&
-           OutInfo->TextSize != 0u && OutInfo->DataPhys != 0ULL && OutInfo->DataSize != 0u;
+    if (!found)
+        return FALSE;
+
+    OutInfo->Preloaded = TRUE;
+    OutInfo->TextPhys = textSeg.Phys;
+    OutInfo->TextSize = textSeg.Size;
+    OutInfo->DataPhys = dataSeg.Phys;
+    OutInfo->DataSize = dataSeg.Size;
+    return TRUE;
 }
 
 /* --------------------------------------------------------- PMGR (VENC Tree) */
@@ -3962,6 +3880,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     RtlZeroMemory(&g_AveMgr, sizeof(g_AveMgr));
 
     g_AveMgr.SocId = AveDetectSocFromAdt();
+    if (g_AveMgr.SocId == 0u)
+        return STATUS_NOT_SUPPORTED;
     uint32_t numProfiles = (g_AveMgr.SocId == 0x6031u) ? 2u : 1u;
 
     for (uint32_t i = 0; i < numProfiles; ++i) {

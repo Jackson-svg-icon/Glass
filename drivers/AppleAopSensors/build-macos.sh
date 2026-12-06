@@ -35,6 +35,7 @@ includes=(
     /I "$shim" /I "$wdf_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
     /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver"
+    /I "$project_dir/common/adt"
 )
 flags=(
     --target=aarch64-pc-windows-msvc /nologo /c /O2 /Z7 /W4 /WX /kernel /GS-
