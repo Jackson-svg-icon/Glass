@@ -65,6 +65,7 @@ typedef struct _ANE_INIT_IN {
 #define ANE_MAX_REGIONS            8u
 #define ANE_MAX_SURFACES           16u
 #define ANE_AUX_COUNT              4u
+#define ANE_MAX_CUSTOM_BARS        2u
 
 /* Region kinds matching Linux ane_h16_hwx */
 #define ANE_REGION_TEXT            1u
@@ -172,6 +173,16 @@ typedef struct _ANE_SURFACE_DESC {
     uint64_t WireSize;        /* Wire buffer size declared in generic section */
 } ANE_SURFACE_DESC;
 
+typedef struct _ANE_CUSTOM_BAR {
+    uint32_t Configuration;
+    uint32_t ValueType;
+    uint32_t Bar;
+    uint8_t  BitOffset;
+    uint8_t  BitWidth;
+    uint16_t Flags;
+    uint64_t Value;
+} ANE_CUSTOM_BAR;
+
 typedef struct _ANE_LOAD_PROGRAM_IN {
     uint32_t RegionCount;
     uint32_t SurfaceCount;
@@ -187,6 +198,11 @@ typedef struct _ANE_LOAD_PROGRAM_IN {
     /* Offsets & sizes of the 4 aux sections inside trailing payload */
     uint32_t AuxOffset[ANE_AUX_COUNT];
     uint32_t AuxSize[ANE_AUX_COUNT];
+
+    /* Optional H15/H16 custom BAR descriptors (0 on H17) */
+    uint32_t CustomBarCount;
+    uint32_t CustomBarReserved;
+    ANE_CUSTOM_BAR CustomBars[ANE_MAX_CUSTOM_BARS];
 
     ANE_REGION_DESC Regions[ANE_MAX_REGIONS];
     ANE_SURFACE_DESC Surfaces[ANE_MAX_SURFACES];

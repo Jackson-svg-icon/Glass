@@ -364,8 +364,10 @@ AneDdiStartDevice(
     RtlZeroMemory(&a->DxgkInterface, sizeof(a->DxgkInterface));
     RtlCopyMemory(&a->DxgkInterface, DxgkInterface, copySz);
 
-    /* Query device info to check if ACPI/PnP provided a hardware interrupt resource */
+    /* Query device info to check if ACPI/PnP provided a hardware interrupt resource
+     * and capture the primary ANE engine MMIO base for SoC profile selection. */
     a->HasInterrupt = FALSE;
+    uint64_t enginePhys = 0ULL;
     if (a->DxgkInterface.DxgkCbGetDeviceInformation) {
         RtlZeroMemory(&a->DeviceInfo, sizeof(a->DeviceInfo));
         if (NT_SUCCESS(a->DxgkInterface.DxgkCbGetDeviceInformation(
@@ -375,12 +377,20 @@ AneDdiStartDevice(
             for (ULONG i = 0; i < rl->Count; ++i) {
                 PCM_PARTIAL_RESOURCE_LIST prl = &rl->List[i].PartialResourceList;
                 for (ULONG j = 0; j < prl->Count; ++j) {
-                    if (prl->PartialDescriptors[j].Type == CmResourceTypeInterrupt) {
+                    PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &prl->PartialDescriptors[j];
+                    if (desc->Type == CmResourceTypeInterrupt) {
                         a->HasInterrupt = TRUE;
+                    } else if (desc->Type == CmResourceTypeMemory &&
+                               enginePhys == 0ULL &&
+                               desc->u.Memory.Length >= 0x1000000u) {
+                        enginePhys = (uint64_t)desc->u.Memory.Start.QuadPart;
                     }
                 }
             }
         }
+    }
+    if (enginePhys != 0ULL && a->Hw) {
+        AneHwConfigureFromResources(a->Hw, enginePhys);
     }
 
     /* MCDM ComputeOnly adapter: 0 video sources, 0 display children */
@@ -820,10 +830,17 @@ AneDdiQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         }
         DXGK_GPUVERSION *ver = (DXGK_GPUVERSION *)pQueryAdapterInfo->pOutputData;
         RtlZeroMemory(ver, pQueryAdapterInfo->OutputDataSize);
-        static const WCHAR bios[] = L"Apple H17 RTKit";
-        static const WCHAR arch[] = L"Apple M5 ANE (T8142 H17)";
-        RtlCopyMemory(ver->BiosVersion, bios, sizeof(bios));
-        RtlCopyMemory(ver->GpuArchitecture, arch, sizeof(arch));
+        const WCHAR *bios = L"Apple H17 RTKit";
+        const WCHAR *arch = L"Apple M5 ANE (T8142 H17)";
+        AneHwGetVersionStrings(a->Hw, &bios, &arch);
+        SIZE_T biosBytes = (wcslen(bios) + 1u) * sizeof(WCHAR);
+        SIZE_T archBytes = (wcslen(arch) + 1u) * sizeof(WCHAR);
+        if (biosBytes > sizeof(ver->BiosVersion))
+            biosBytes = sizeof(ver->BiosVersion);
+        if (archBytes > sizeof(ver->GpuArchitecture))
+            archBytes = sizeof(ver->GpuArchitecture);
+        RtlCopyMemory(ver->BiosVersion, bios, biosBytes);
+        RtlCopyMemory(ver->GpuArchitecture, arch, archBytes);
         status = STATUS_SUCCESS;
         break;
     }

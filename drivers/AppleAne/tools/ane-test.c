@@ -1277,7 +1277,8 @@ void mainCRTStartup(void)
             ExitProcess(20);
         }
         print_caps(&caps);
-        out_str("PASS: Apple H17 ANE MCDM NPU verified (DXCore NPU="); out_u64(foundNpu);
+        out_str("PASS: Apple H"); out_u64(caps.ChipFamily);
+        out_str(" ANE MCDM NPU verified (DXCore NPU="); out_u64(foundNpu);
         out_str(", clean cold power cycle, 0 DART faults)\r\n");
         out_str("Note: pass --fixture-dir <dir> (containing user-compiled model.hwx + aux .bin files) for live inference testing.\r\n");
         ane_channel_close(&ch);
@@ -1291,7 +1292,7 @@ void mainCRTStartup(void)
         ExitProcess((UINT)rc);
     }
 
-    out_str("=== PHASE 1: User-supplied H17 HWX (5x exec + WDDM Node 0 submission) ===\r\n");
+    out_str("=== PHASE 1: User-supplied HWX (5x exec + WDDM Node 0 submission) ===\r\n");
     uint32_t crc1 = 0;
     int rc = run_fixture_suite(&ch, fixtureDir, 5u, 400u, dxCoreAdp, &crc1);
     if (rc != 0) {
@@ -1309,7 +1310,7 @@ void mainCRTStartup(void)
     }
     print_caps(&caps);
 
-    out_str("=== PHASE 3: Post-Cycle H17 HWX (2x deterministic exec) ===\r\n");
+    out_str("=== PHASE 3: Post-Cycle HWX (2x deterministic exec) ===\r\n");
     uint32_t crc2 = 0;
     rc = run_fixture_suite(&ch, fixtureDir, 2u, 0u, dxCoreAdp, &crc2);
     if (rc != 0 || crc1 != crc2) {
@@ -1317,7 +1318,8 @@ void mainCRTStartup(void)
         ExitProcess((UINT)(30 + rc));
     }
 
-    out_str("PASS: Apple H17 ANE MCDM NPU E2E verified (DXCore NPU="); out_u64(foundNpu);
+    out_str("PASS: Apple H"); out_u64(caps.ChipFamily);
+    out_str(" ANE MCDM NPU E2E verified (DXCore NPU="); out_u64(foundNpu);
     out_str(", 7/7 deterministic execs, CRC32=0x"); out_hex(crc1, 8);
     out_str(", WDDM Node 0 verified, clean cold power cycle, 0 DART faults)\r\n");
 

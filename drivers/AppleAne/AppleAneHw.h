@@ -13,6 +13,11 @@ typedef struct _ANE_DEVICE_STATE *ANE_HW_HANDLE;
 
 NTSTATUS AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle);
 VOID AneHwDestroy(_In_opt_ ANE_HW_HANDLE Handle);
+VOID AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysBase);
+VOID AneHwGetVersionStrings(
+    _In_opt_ ANE_HW_HANDLE Handle,
+    _Out_ const WCHAR **OutBios,
+    _Out_ const WCHAR **OutArch);
 NTSTATUS AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage);
 NTSTATUS AneHwDispatch(
     _In_ ANE_HW_HANDLE Handle,
