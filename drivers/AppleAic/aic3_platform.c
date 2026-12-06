@@ -201,6 +201,24 @@ static const struct ntasi_csrt_alias_entry_v1 t6031_aliases[] = {
     {993, 1032}, /* dcp: display coprocessor ASC recv-not-empty */
     {992, 1246}, /* gfx-asc: G15C GPU ASC recv-not-empty */
     {991, 1303}, /* uart0: serial console (COM0) */
+    {990, 1366}, /* dart-usb0: USB0 DART fault */
+    {989, 1394}, /* dart-usb1: USB1 DART fault */
+    {988, 1422}, /* dart-usb2: USB2 DART fault */
+    {987, 1540}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {986, 1552}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {985, 1567}, /* dart-acio0: ACIO0 DART fault */
+    {982, 1347}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {981, 1348}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {980, 1588}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {979, 1600}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {977, 1615}, /* dart-acio1: ACIO1 DART fault */
+    {976, 1375}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {975, 1376}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {974, 1636}, /* acio2: USB4/TBT NHI TX ring 0 */
+    {973, 1648}, /* acio2: USB4/TBT NHI RX ring 0 */
+    {972, 1663}, /* dart-acio2: ACIO2 DART fault */
+    {971, 1403}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {970, 1404}, /* dart-apciec2: TBT PCIe2 DART fault */
 };
 
 _Static_assert(sizeof(t6031_aliases) / sizeof(t6031_aliases[0]) ==

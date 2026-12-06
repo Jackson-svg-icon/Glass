@@ -47,24 +47,28 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         Present;
     uint32_t        PortIndex;
 
-    /* 14 MMIO windows per guest port from ACPI\AURA8159 */
-    volatile uint8_t *Nhi;          ULONG NhiLen;
-    volatile uint8_t *Rc;           ULONG RcLen;
-    volatile uint8_t *PcieAdapter;  ULONG PcieAdapterLen;
-    volatile uint8_t *RouterApFw;   ULONG RouterApFwLen;
-    volatile uint8_t *Cpu;          ULONG CpuLen;
-    volatile uint8_t *Mbox;         ULONG MboxLen;
-    volatile uint8_t *Sram;         ULONG SramLen;
-    volatile uint8_t *DartAcio;     ULONG DartAcioLen;
-    volatile uint8_t *ApciecRc;     ULONG ApciecRcLen;
-    volatile uint8_t *ApciecPort0;  ULONG ApciecPort0Len;
-    volatile uint8_t *ApciecFabric; ULONG ApciecFabricLen;
-    volatile uint8_t *ApciecLtssm;  ULONG ApciecLtssmLen;
-    volatile uint8_t *DartApciec;   ULONG DartApciecLen;
-    volatile uint8_t *ApciecEcam;   ULONG ApciecEcamLen;
+    /* Per-guest-port MMIO windows from ACPI\AURA8159 (14/port) or ACPI\AURA6039 (16/port) */
+    volatile uint8_t *Nhi;             ULONG NhiLen;
+    volatile uint8_t *Pdf;             ULONG PdfLen;          /* T6031 ACIO v1 PDF (+0x1DB0000) */
+    volatile uint8_t *Rc;              ULONG RcLen;
+    volatile uint8_t *PcieAdapter;     ULONG PcieAdapterLen;
+    volatile uint8_t *RouterApFw;      ULONG RouterApFwLen;   /* T8142 only (NULL on T6031) */
+    volatile uint8_t *Cpu;             ULONG CpuLen;
+    volatile uint8_t *Mbox;            ULONG MboxLen;
+    volatile uint8_t *Sram;            ULONG SramLen;
+    volatile uint8_t *DartAcio;        ULONG DartAcioLen;
+    volatile uint8_t *ApciecRc;        ULONG ApciecRcLen;
+    volatile uint8_t *ApciecPort0;     ULONG ApciecPort0Len;
+    volatile uint8_t *ApciecFabric;    ULONG ApciecFabricLen;
+    volatile uint8_t *ApciecDebug;     ULONG ApciecDebugLen;  /* T6031 only */
+    volatile uint8_t *ApciecLtssm;     ULONG ApciecLtssmLen;
+    volatile uint8_t *ApciecIntr2Axi;  ULONG ApciecIntr2AxiLen; /* T6031 only */
+    volatile uint8_t *DartApciec;      ULONG DartApciecLen;
+    volatile uint8_t *ApciecEcam;      ULONG ApciecEcamLen;
 
     /* DART & NHI ring 0 DMA */
     APPLE_USB4_DART_TABLES Dart;
+    BOOLEAN         DartIsV24;
     USB4_NHI_DESC  *TxRing;
     uint64_t        TxRingIova;
     USB4_NHI_DESC  *RxRing;
@@ -80,6 +84,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         NhiActive;
     BOOLEAN         DartActive;
     BOOLEAN         RtkitActive;
+    BOOLEAN         CioResetDone;
     BOOLEAN         Powered;
 
     /* Runtime state & telemetry */
@@ -150,13 +155,15 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
 
-    /* Shared MMIO [0..3] from ACPI\AURA8159 */
+    /* Shared MMIO [0..3] (J813) / [0..4] (J516c) from ACPI\AURA8159 / ACPI\AURA6039 */
     volatile uint8_t *CioResetBase;    ULONG CioResetLen;
     volatile uint8_t *PmgrCioBase;     ULONG PmgrCioLen;
     volatile uint8_t *PmgrCioSubBase;  ULONG PmgrCioSubLen;
     uint8_t          *HandoffBase;     ULONG HandoffLen;
+    volatile uint8_t *AopGpioBase;     ULONG AopGpioLen;      /* T6031 AOP GPIO from _CRS */
 
     BOOLEAN           HandoffValid;
+    BOOLEAN           IsT6031;
     uint32_t          ChipId;
     uint32_t          BoardId;
     uint32_t          GuestPortMask;

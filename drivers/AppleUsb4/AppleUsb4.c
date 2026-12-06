@@ -29,13 +29,17 @@
 #define PMGR_PS_ACTIVE              0x0Fu
 #define PMGR_PS_OFF                 0x00u
 
-/* T8142 CIO Reset (0x380780000) */
+/* T8142 CIO Reset (0x380780000) & T6031 CIO Reset (0x292818000, t6000-cio-reset) */
 #define T8142_CIO_RESET_CTRL        0x30u
 #define T8142_CIO_INIT_REQ(p)       (1u << (2u * (p)))
 #define T8142_CIO_INIT_BUSY(p)      (1u << (2u * (p) + 1u))
 #define T8142_CIO_BUSY_MASK         0xAAu
 
-/* ACIO RC (0x401AC0000) */
+#define T6031_CIO_RESET_CTRL        0x2028u
+#define T6031_CIO_INIT_REQ(p)       (1u << (p))
+#define T6031_CIO_INIT_BUSY(p)      (1u << (16u + (p)))
+
+/* ACIO RC & MxWrap CPU wrapper */
 #define ACIO_M3_CTRL                0x0Cu
 #define ACIO_M3_CTRL_START          (1u << 1)
 #define ACIO_LSTX_CTRL_LEVEL        (1u << 0)
@@ -43,14 +47,25 @@
 #define ACIO_M3_STAT                0xA8u
 #define ACIO_M3_STAT_STATE_MASK     0x7F000000u
 #define ACIO_M3_STAT_READY          0x01000000u
+#define ACIO_M3_STAT_CODE_VALID     (1u << 31)
+#define ACIO_M3_STAT_CODE_MASK      0x00FFFFFFu
 
-/* J813 / T8142 AOP GPIO (0x390824000) for ACIO LSTX sideband pinmux
- * Verified from live J813 ADT: /arm-io/aop-gpio = 0x390824000,
- * /arm-io/acio0 gpio-lstx = AOP pin 0x13 (19), /arm-io/acio1 = AOP pin 0x15 (21). */
+#define APPLE_MXWRAP_CPU_CTRL       0x28u
+#define APPLE_MXWRAP_CPU_CTRL_RUN   (1u << 4)
+#define APPLE_MXWRAP_CPU_STATUS     0x44u
+
+#define APCIEC_INTR2AXI_CTRL        0x00u
+#define APCIEC_INTR2AXI_ENABLE      (1u << 0)
+
+/* AOP GPIO for ACIO LSTX sideband pinmux:
+ * - J813 (T8142): /arm-io/aop-gpio @ 0x390824000, acio0=0x13, acio1=0x15
+ * - J516c (T6031): /arm-io/aop-gpio0 @ 0x2A8824000 (mapped via _CRS),
+ *   acio0=0x37 (55), acio1=0x39 (57), acio2=0x3B (59) */
 #define J813_AOP_GPIO_PA            0x0000000390824000ULL
 #define J813_AOP_GPIO_SIZE          0x4000u
 #define J813_ACIO0_LSTX_PIN         0x13u
 #define J813_ACIO1_LSTX_PIN         0x15u
+static const uint32_t gT6031AcioLstxPins[APPLE_USB4_MAX_PORTS] = { 0x37u, 0x39u, 0x3Bu, 0x37u };
 #define APPLE_GPIO_DATA             (1u << 0)
 #define APPLE_GPIO_MODE_MASK        (0xFu << 1)
 #define APPLE_GPIO_MODE_OUT         (1u << 1)
@@ -112,6 +127,8 @@
 #define DART_TLB_CMD_V2             (1u << 15)
 #define DART_TLB_CMD_STT            (1u << 13)
 #define DART_TLB_CMD_FLUSH_ALL      0u
+#define DART_T8110_ERROR            0x100u
+#define DART_T8110_ERROR_FLAG       (1u << 31)
 #define DART_PROTECT                0x200u
 #define DART_UNPROTECT              0x204u
 #define DART_CTC_FLUSH              0x600u
@@ -316,6 +333,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
 
     Ctx->ChipId = hdr->ChipId;
     Ctx->BoardId = hdr->BoardId;
+    Ctx->IsT6031 = (Ctx->ChipId == 0x6031u || Ctx->ChipId == 0x6034u) ? TRUE : FALSE;
     Ctx->GuestPortMask = hdr->GuestPortMask;
     Ctx->HandoffSections = hdr->SectionCount;
     Ctx->HandoffValid = TRUE;
@@ -446,7 +464,9 @@ static NTSTATUS SetTypecPipeTarget(uint32_t PortIndex, uint32_t PipeTarget)
 static BOOLEAN PmgrSetState(volatile uint8_t *Base, ULONG Off, uint32_t Target)
 {
     uint32_t v = RegRead32(Base, Off);
-    v = (v & ~PMGR_PS_TARGET_MASK) | (Target & PMGR_PS_TARGET_MASK);
+    /* Clear AUTO_PM_EN (BIT28) and sticky gate bits (BIT8|BIT9) like Aura pmgr.c */
+    v = (v & ~(PMGR_PS_TARGET_MASK | (1u << 28) | (1u << 8) | (1u << 9))) |
+        (Target & PMGR_PS_TARGET_MASK);
     RegWrite32(Base, Off, v);
     return PollReg32(Base, Off, PMGR_PS_ACTUAL_MASK, (Target << PMGR_PS_ACTUAL_SHIFT) & PMGR_PS_ACTUAL_MASK, 20000);
 }
@@ -454,10 +474,11 @@ static BOOLEAN PmgrSetState(volatile uint8_t *Base, ULONG Off, uint32_t Target)
 static NTSTATUS AcioPowerUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     uint32_t p = Port->PortIndex;
-    ULONG cioOff = p * 0x10u + 0x08u;      /* ATC{p}_CIO */
-    ULONG pcieOff = p * 0x10u + 0x00u;     /* ATC{p}_PCIE */
-    ULONG cioPcieOff = p * 0x10u + 0x00u;  /* ATC{p}_CIO_PCIE */
-    ULONG cioUsbOff = p * 0x10u + 0x08u;   /* ATC{p}_CIO_USB */
+    /* T6031 pmgr1 swaps CIO (+0x00) and PCIE (+0x08) relative to T8142! */
+    ULONG cioOff     = Ctx->IsT6031 ? (p * 0x10u + 0x00u) : (p * 0x10u + 0x08u); /* ATC{p}_CIO */
+    ULONG pcieOff    = Ctx->IsT6031 ? (p * 0x10u + 0x08u) : (p * 0x10u + 0x00u); /* ATC{p}_PCIE */
+    ULONG cioPcieOff = p * 0x10u + 0x00u;                                        /* ATC{p}_CIO_PCIE */
+    ULONG cioUsbOff  = p * 0x10u + 0x08u;                                        /* ATC{p}_CIO_USB */
 
     if (!PmgrSetState(Ctx->PmgrCioBase, cioOff, PMGR_PS_ACTIVE)) {
         return STATUS_IO_TIMEOUT;
@@ -479,18 +500,34 @@ static void AcioPowerDown(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE
         return;
     }
     uint32_t p = Port->PortIndex;
-    ULONG cioOff = p * 0x10u + 0x08u;
+    ULONG cioOff     = Ctx->IsT6031 ? (p * 0x10u + 0x00u) : (p * 0x10u + 0x08u);
     ULONG cioPcieOff = p * 0x10u + 0x00u;
-    ULONG cioUsbOff = p * 0x10u + 0x08u;
+    ULONG cioUsbOff  = p * 0x10u + 0x08u;
 
     (void)PmgrSetState(Ctx->PmgrCioSubBase, cioUsbOff, PMGR_PS_OFF);
     (void)PmgrSetState(Ctx->PmgrCioSubBase, cioPcieOff, PMGR_PS_OFF);
     (void)PmgrSetState(Ctx->PmgrCioBase, cioOff, PMGR_PS_OFF);
+    Port->CioResetDone = FALSE;
     Port->Powered = FALSE;
 }
 
 static NTSTATUS AcioCioResetDeassert(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex)
 {
+    if (Ctx->IsT6031) {
+        /* t6000-cio-reset (T6031 0x292818000 + 0x2028): REQ=BIT(p), BUSY=BIT(16+p). */
+        if (!PollReg32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL, T6031_CIO_INIT_BUSY(PortIndex), 0, 100000)) {
+            USB4_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6031 CIO reset busy before request (0x%08x)\n",
+                     PortIndex, RegRead32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL));
+        }
+        RegWrite32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL, T6031_CIO_INIT_REQ(PortIndex));
+        if (!PollReg32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL, T6031_CIO_INIT_BUSY(PortIndex), 0, 100000)) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6031 CIO reset busy timeout (0x%08x)\n",
+                     PortIndex, RegRead32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL));
+            return STATUS_IO_TIMEOUT;
+        }
+        return STATUS_SUCCESS;
+    }
+
     if (!PollReg32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL, T8142_CIO_BUSY_MASK, 0, 100000)) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: CIO reset busy before request (0x%08x)\n",
                  PortIndex, RegRead32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL));
@@ -809,15 +846,20 @@ static void AcioDartFree(PAPPLE_USB4_PORT_STATE Port)
     Port->Dart.Allocated = FALSE;
 }
 
-static void AcioDartFlushAll(volatile uint8_t *DartBase)
+static void AcioDartFlushAll(volatile uint8_t *DartBase, uint32_t VerMaj, uint32_t VerMin)
 {
+    BOOLEAN isV22 = (VerMaj > 2u || (VerMaj == 2u && VerMin >= 2u)) ? TRUE : FALSE;
     uint32_t params2 = RegRead32(DartBase, DART_PARAMS2);
-    if ((params2 & DART_PARAMS2_CTC) != 0) {
+    if (isV22 && (params2 & DART_PARAMS2_CTC) != 0) {
         RegWrite32(DartBase, DART_CTC_FLUSH, 1u);
     }
-    RegWrite32(DartBase, DART_TLB_CMD, DART_TLB_CMD_V2 | DART_TLB_CMD_STT | DART_TLB_CMD_FLUSH_ALL);
+    uint32_t cmd = isV22 ? (DART_TLB_CMD_V2 | DART_TLB_CMD_STT | DART_TLB_CMD_FLUSH_ALL)
+                         : DART_TLB_CMD_FLUSH_ALL;
+    RegWrite32(DartBase, DART_TLB_CMD, cmd);
     (void)PollReg32(DartBase, DART_TLB_CMD, DART_TLB_CMD_BUSY, 0, 50000);
-    (void)PollReg32(DartBase, DART_TLB_BUSY2, 1u, 0, 50000);
+    if (isV22) {
+        (void)PollReg32(DartBase, DART_TLB_BUSY2, 1u, 0, 50000);
+    }
 }
 
 static NTSTATUS AcioDartStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
@@ -885,15 +927,24 @@ static NTSTATUS AcioDartStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_S
         }
     }
 
-    RegWrite32(Port->DartAcio, DART_ENABLE_STREAMS, sidMask);
-    AcioDartFlushAll(Port->DartAcio);
-
-    /* Clear any stale error status (keep IRQs masked while polled; faults are read in PollAllPorts) */
     uint32_t verMaj = (p3 >> 8) & 0xFFu;
     uint32_t verMin = p3 & 0xFFu;
-    if (verMaj > 2u || (verMaj == 2u && verMin >= 4u)) {
+    Port->DartIsV24 = ((verMaj > 2u || (verMaj == 2u && verMin >= 4u)) &&
+                       Port->DartAcioLen >= 0x4300u) ? TRUE : FALSE;
+
+    RegWrite32(Port->DartAcio, DART_ENABLE_STREAMS, sidMask);
+    AcioDartFlushAll(Port->DartAcio, verMaj, verMin);
+
+    /* Clear any stale error status (keep IRQs masked while polled; faults are read in PollAllPorts).
+     * Never touch +0x4200/+0x4204 on DART v2.0 (0x4000 MMIO aperture). */
+    if (Port->DartIsV24) {
         RegWrite32(Port->DartAcio, DART_V24_ERR_IRQ_ENABLE, 0u);
         RegWrite32(Port->DartAcio, DART_V24_ERR_IRQ_STATUS, 0xFFFFFFFFu);
+    } else {
+        uint32_t err0 = RegRead32(Port->DartAcio, DART_T8110_ERROR);
+        if ((err0 & DART_T8110_ERROR_FLAG) != 0) {
+            RegWrite32(Port->DartAcio, DART_T8110_ERROR, err0);
+        }
     }
 
     Port->LastDartP1 = RegRead32(Port->DartAcio, DART_PARAMS1);
@@ -945,13 +996,16 @@ static NTSTATUS AcioNhiStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_ST
     RegWrite32(Port->Nhi, NHI_TX_RING_BASE + NHI_RING_OPTIONS, NHI_OPT_VALID | NHI_OPT_RAW);
 
     /* Configure RX Ring 0 (Type 7 keeps SOF/EOF PDF masks inside RX ring +0x14 only;
-     * RX doorbell at +0x08 takes consumer/head index in LOW 16 bits, NOT shifted << 16!) */
+     * ACIO v1 on T6031 also requires writing sof_eof_mask to pdf_base + hop * 0x4000). */
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_OPTIONS, 0u);
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_DESC_LO, (uint32_t)(Port->RxRingIova & 0xFFFFFFFFULL));
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_DESC_HI, (uint32_t)(Port->RxRingIova >> 32));
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_SIZE_REG,
                ((uint32_t)USB4_FRAME_STRIDE << 16) | USB4_RX_RING_ENTRIES);
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_PARAM, 0xFFFFFFFFu);
+    if (Port->Pdf != NULL && Port->PdfLen >= 4u) {
+        RegWrite32(Port->Pdf, 0u, 0xFFFFFFFFu);
+    }
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_OPTIONS, NHI_OPT_VALID | NHI_OPT_RAW);
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_PROD_CONS, Port->RxProd & 0xFFFFu);
 
@@ -1702,6 +1756,11 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
             if (NT_SUCCESS(e1) && NT_SUCCESS(e2)) {
                 Port->PcieTunnelActive = 1u;
                 Port->State = APPLE_USB4_STATE_TUNNELS_UP;
+                if (Port->ApciecIntr2Axi != NULL) {
+                    /* T6031 PCIe-C requires pulsing Intr2AXI bridge open before accessing DART/ECAM */
+                    RegWrite32(Port->ApciecIntr2Axi, APCIEC_INTR2AXI_CTRL, APCIEC_INTR2AXI_ENABLE);
+                    KeMemoryBarrier();
+                }
                 if (Port->ApciecEcam) {
                     Port->PcieRootId = RegRead32(Port->ApciecEcam, 0x0000u);
                     Port->PcieDownstreamId = RegRead32(Port->ApciecEcam, 0x100000u);
@@ -1722,16 +1781,27 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
  * Full ACIO Bring-Up & Teardown
  * ------------------------------------------------------------------------- */
 
-static void AcioLstxSetMux(uint32_t PortIndex, BOOLEAN ToRouter, BOOLEAN HoldHigh,
+static void AcioLstxSetMux(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex,
+                           BOOLEAN ToRouter, BOOLEAN HoldHigh,
                            uint32_t *OutBefore, uint32_t *OutAfter)
 {
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)J813_AOP_GPIO_PA;
-    volatile uint8_t *gpio = (volatile uint8_t *)MmMapIoSpace(pa, J813_AOP_GPIO_SIZE, MmNonCached);
+    volatile uint8_t *gpio = Ctx->AopGpioBase;
+    BOOLEAN mappedLocally = FALSE;
     if (!gpio) {
-        return;
+        if (Ctx->IsT6031) {
+            return;
+        }
+        PHYSICAL_ADDRESS pa;
+        pa.QuadPart = (LONGLONG)J813_AOP_GPIO_PA;
+        gpio = (volatile uint8_t *)MmMapIoSpace(pa, J813_AOP_GPIO_SIZE, MmNonCached);
+        if (!gpio) {
+            return;
+        }
+        mappedLocally = TRUE;
     }
-    uint32_t pin = (PortIndex == 0) ? J813_ACIO0_LSTX_PIN : J813_ACIO1_LSTX_PIN;
+    uint32_t pin = Ctx->IsT6031
+                       ? gT6031AcioLstxPins[PortIndex < APPLE_USB4_MAX_PORTS ? PortIndex : 0u]
+                       : ((PortIndex == 0) ? J813_ACIO0_LSTX_PIN : J813_ACIO1_LSTX_PIN);
     uint32_t off = 4u * pin;
     uint32_t cur = RegRead32(gpio, off);
     if (OutBefore) *OutBefore = cur;
@@ -1748,7 +1818,9 @@ static void AcioLstxSetMux(uint32_t PortIndex, BOOLEAN ToRouter, BOOLEAN HoldHig
     RegWrite32(gpio, off, next);
     uint32_t rb = RegRead32(gpio, off);
     if (OutAfter) *OutAfter = rb;
-    MmUnmapIoSpace((PVOID)gpio, J813_AOP_GPIO_SIZE);
+    if (mappedLocally) {
+        MmUnmapIoSpace((PVOID)gpio, J813_AOP_GPIO_SIZE);
+    }
 }
 
 static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
@@ -1759,9 +1831,12 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
     }
     AcioNhiStop(Port);
     Port->DartActive = FALSE;
-    BOOLEAN lstxHigh = (Port->Rc != NULL && (RegRead32(Port->Rc, ACIO_M3_CTRL) & ACIO_LSTX_CTRL_LEVEL) != 0);
+    BOOLEAN lstxHigh = (Port->Powered && Port->CioResetDone && Port->Rc != NULL &&
+                        (RegRead32(Port->Rc, ACIO_M3_CTRL) & ACIO_LSTX_CTRL_LEVEL) != 0);
     AcioRtkitShutdown(Port);
-    AcioLstxSetMux(Port->PortIndex, FALSE, lstxHigh, NULL, NULL);
+    if (!Ctx->IsT6031 && Port->Powered && Port->CioResetDone) {
+        AcioLstxSetMux(Ctx, Port->PortIndex, FALSE, lstxHigh, NULL, NULL);
+    }
     AcioPowerDown(Ctx, Port);
 
     Port->State = APPLE_USB4_STATE_OFF;
@@ -1806,17 +1881,33 @@ static NTSTATUS AcioStartPort(
         goto fail;
     }
 
-    /* 2. Deassert T8142 CIO reset (0x380780030) */
+    /* 2. Deassert CIO reset (on T6031, CIO_RESET starts the M3 coprocessor directly
+     *    and brings RC/MBOX/NHI/DART onto the fabric; touching RC before CIO_RESET
+     *    triggers a Synchronous External Abort). */
     st = AcioCioResetDeassert(Ctx, Port->PortIndex);
     if (!NT_SUCCESS(st)) {
         Port->FailStage = 2;
         goto fail;
     }
+    Port->CioResetDone = TRUE;
 
-    /* 3. Record M3_CTRL before RTKit boot (on T8142 mxwrap-acio, CIO reset starts the CPU;
-     *    LSTX handoff to the router happens right after RTKit boot per apple_cio_lstx_release). */
+    /* 3. Record M3_CTRL before RTKit boot:
+     *    - T6031 (t6031-dieX.dtsi -> apple,t8103-usb4-acio): CIO reset already starts
+     *      the M3 coprocessor with MxWrap CPU_CTRL=0 (do NOT write MxWrap RUN!); preserve
+     *      existing M3_CTRL bits while ensuring LSTX_CTRL_ENABLE (BIT 1) and route the
+     *      AOP GPIO LSTX pin to peripheral function 1.
+     *    - T8142 (type7): CIO reset starts the CPU; LSTX handoff happens right after RTKit boot. */
     uint32_t m3CtrlBefore = RegRead32(Port->Rc, ACIO_M3_CTRL);
+    uint32_t m3CtrlAfter = m3CtrlBefore;
     uint32_t gpioBefore = 0, gpioAfter = 0;
+
+    if (Ctx->IsT6031) {
+        RegWrite32(Port->Rc, ACIO_M3_CTRL, m3CtrlBefore | ACIO_LSTX_CTRL_ENABLE);
+        AcioLstxSetMux(Ctx, Port->PortIndex, TRUE, FALSE, &gpioBefore, &gpioAfter);
+        m3CtrlAfter = RegRead32(Port->Rc, ACIO_M3_CTRL);
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: T6031 ACIO started via CIO_RESET (m3ctrl=0x%x->0x%x gpio=0x%x->0x%x)\n",
+                 Port->PortIndex, m3CtrlBefore, m3CtrlAfter, gpioBefore, gpioAfter);
+    }
 
     /* 4. Boot M3 RTKit over ASC v4 mailbox */
     st = AcioRtkitBoot(Port);
@@ -1826,15 +1917,44 @@ static NTSTATUS AcioStartPort(
     }
     Port->State = APPLE_USB4_STATE_RTKIT_UP;
 
-    /* 4b. Hand LSTX sideband pin from AOP GPIO over to the router (apple.c:3210-3231) */
-    RegWrite32(Port->Rc, ACIO_M3_CTRL, ACIO_LSTX_CTRL_ENABLE);
-    AcioLstxSetMux(Port->PortIndex, TRUE, FALSE, &gpioBefore, &gpioAfter);
-    uint32_t m3CtrlAfter = RegRead32(Port->Rc, ACIO_M3_CTRL);
-    USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: LSTX release m3ctrl=0x%x->0x%x aop_gpio=0x%x->0x%x\n",
-             Port->PortIndex, m3CtrlBefore, m3CtrlAfter, gpioBefore, gpioAfter);
+    /* 4b. T8142: Hand LSTX sideband pin from AOP GPIO over to the router after RTKit boot */
+    if (!Ctx->IsT6031) {
+        RegWrite32(Port->Rc, ACIO_M3_CTRL, ACIO_LSTX_CTRL_ENABLE);
+        AcioLstxSetMux(Ctx, Port->PortIndex, TRUE, FALSE, &gpioBefore, &gpioAfter);
+        m3CtrlAfter = RegRead32(Port->Rc, ACIO_M3_CTRL);
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: LSTX release m3ctrl=0x%x->0x%x aop_gpio=0x%x->0x%x\n",
+                 Port->PortIndex, m3CtrlBefore, m3CtrlAfter, gpioBefore, gpioAfter);
+    }
 
-    /* 5. Wait for T8142 Type-7 M3_STAT ready ((state & 0x7F000000) == 0x01000000) */
-    if (!PollReg32(Port->Rc, ACIO_M3_STAT, ACIO_M3_STAT_STATE_MASK, ACIO_M3_STAT_READY, 500000)) {
+    /* 5. Wait for M3_STAT ready (strict_fw_ready on T6031: fail immediately on BIT(31) assert) */
+    if (Ctx->IsT6031) {
+        BOOLEAN ready = FALSE;
+        uint32_t m3Stat = 0;
+        ULONG elapsed = 0;
+        while (elapsed <= 500000u) {
+            m3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
+            if ((m3Stat & ACIO_M3_STAT_CODE_VALID) != 0) {
+                USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6031 M3 firmware assert code=0x%06x (M3_STAT=0x%08x)\n",
+                         Port->PortIndex, m3Stat & ACIO_M3_STAT_CODE_MASK, m3Stat);
+                st = STATUS_DEVICE_HARDWARE_ERROR;
+                Port->FailStage = 5;
+                goto fail;
+            }
+            if ((m3Stat & ACIO_M3_STAT_STATE_MASK) == ACIO_M3_STAT_READY) {
+                ready = TRUE;
+                break;
+            }
+            DelayUs(100);
+            elapsed += 100;
+        }
+        if (!ready) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6031 M3_STAT ready timeout (0x%08x)\n",
+                     Port->PortIndex, RegRead32(Port->Rc, ACIO_M3_STAT));
+            st = STATUS_IO_TIMEOUT;
+            Port->FailStage = 5;
+            goto fail;
+        }
+    } else if (!PollReg32(Port->Rc, ACIO_M3_STAT, ACIO_M3_STAT_STATE_MASK, ACIO_M3_STAT_READY, 500000)) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: M3_STAT ready timeout (0x%08x)\n",
                  Port->PortIndex, RegRead32(Port->Rc, ACIO_M3_STAT));
         st = STATUS_IO_TIMEOUT;
@@ -1853,14 +1973,14 @@ static NTSTATUS AcioStartPort(
     USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: applied ACIO tunables (rc=%lu pcie_adp=%lu ap_fw=%lu drom=%uB)\n",
              Port->PortIndex, nRc, nPa, nFw, Port->DromLength);
 
-    /* 7. Start dart-acio v2.4 IOMMU */
+    /* 7. Start dart-acio IOMMU */
     st = AcioDartStart(Ctx, Port);
     if (!NT_SUCCESS(st)) {
         Port->FailStage = 7;
         goto fail;
     }
 
-    /* 8. Start Type-7 NHI control ring 0 */
+    /* 8. Start NHI control ring 0 */
     st = AcioNhiStart(Ctx, Port);
     if (!NT_SUCCESS(st)) {
         Port->FailStage = 8;
@@ -1972,8 +2092,13 @@ fail:
         Port->LastM3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
     }
     if (Port->DartActive && Port->DartAcio) {
-        uint32_t derr = RegRead32(Port->DartAcio, DART_V24_ERR_IRQ_STATUS);
-        if (derr != 0) Port->DartFaultCount++;
+        if (Port->DartIsV24) {
+            uint32_t derr = RegRead32(Port->DartAcio, DART_V24_ERR_IRQ_STATUS);
+            if (derr != 0) Port->DartFaultCount++;
+        } else {
+            uint32_t derr = RegRead32(Port->DartAcio, DART_T8110_ERROR);
+            if ((derr & DART_T8110_ERROR_FLAG) != 0) Port->DartFaultCount++;
+        }
     }
     Port->LastError = (uint32_t)st;
     AcioStopPort(Ctx, Port);
@@ -2088,11 +2213,20 @@ BOOLEAN AppleUsb4EvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
             }
         }
         if (port->DartActive && port->DartAcio) {
-            uint32_t derr = RegRead32(port->DartAcio, DART_V24_ERR_IRQ_STATUS);
-            if (derr != 0) {
-                RegWrite32(port->DartAcio, DART_V24_ERR_IRQ_STATUS, derr);
-                port->DartFaultCount++;
-                InterlockedIncrement(&port->IrqCount);
+            if (port->DartIsV24) {
+                uint32_t derr = RegRead32(port->DartAcio, DART_V24_ERR_IRQ_STATUS);
+                if (derr != 0) {
+                    RegWrite32(port->DartAcio, DART_V24_ERR_IRQ_STATUS, derr);
+                    port->DartFaultCount++;
+                    InterlockedIncrement(&port->IrqCount);
+                }
+            } else {
+                uint32_t derr = RegRead32(port->DartAcio, DART_T8110_ERROR);
+                if ((derr & DART_T8110_ERROR_FLAG) != 0) {
+                    RegWrite32(port->DartAcio, DART_T8110_ERROR, derr);
+                    port->DartFaultCount++;
+                    InterlockedIncrement(&port->IrqCount);
+                }
             }
         }
     }
@@ -2373,7 +2507,7 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
 
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    CM_PARTIAL_RESOURCE_DESCRIPTOR memList[4 + APPLE_USB4_MAX_PORTS * 14];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR memList[5 + APPLE_USB4_MAX_PORTS * 16];
     ULONG memCount = 0;
 
     for (ULONG i = 0; i < count; i++) {
@@ -2403,6 +2537,20 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
     }
 
     ULONG idx = 4u;
+    ULONG perPortMems = 14u;
+    if (ctx->IsT6031) {
+        if (memCount < 5u) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "T6031 insufficient shared MMIO resources (%lu)\n", memCount);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        ctx->AopGpioBase = MapMmio(&memList[4], MmNonCached, &ctx->AopGpioLen);
+        if (!ctx->AopGpioBase) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        idx = 5u;
+        perPortMems = 16u;
+    }
+
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
         PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
         RtlZeroMemory(port, sizeof(*port));
@@ -2410,26 +2558,50 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         if ((ctx->GuestPortMask & (1u << p)) == 0) {
             continue;
         }
-        if (idx + 14u > memCount) {
-            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u missing MMIO windows (idx=%lu count=%lu)\n", p, idx, memCount);
+        if (idx + perPortMems > memCount) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u missing MMIO windows (idx=%lu need=%lu count=%lu)\n",
+                     p, idx, perPortMems, memCount);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
-        port->Nhi          = MapMmio(&memList[idx++], MmNonCached, &port->NhiLen);
-        port->Rc           = MapMmio(&memList[idx++], MmNonCached, &port->RcLen);
-        port->PcieAdapter  = MapMmio(&memList[idx++], MmNonCached, &port->PcieAdapterLen);
-        port->RouterApFw   = MapMmio(&memList[idx++], MmNonCached, &port->RouterApFwLen);
-        port->Cpu          = MapMmio(&memList[idx++], MmNonCached, &port->CpuLen);
-        port->Mbox         = MapMmio(&memList[idx++], MmNonCached, &port->MboxLen);
-        port->Sram         = MapMmio(&memList[idx++], MmNonCached, &port->SramLen);
-        port->DartAcio     = MapMmio(&memList[idx++], MmNonCached, &port->DartAcioLen);
-        port->ApciecRc     = MapMmio(&memList[idx++], MmNonCached, &port->ApciecRcLen);
-        port->ApciecPort0  = MapMmio(&memList[idx++], MmNonCached, &port->ApciecPort0Len);
-        port->ApciecFabric = MapMmio(&memList[idx++], MmNonCached, &port->ApciecFabricLen);
-        port->ApciecLtssm  = MapMmio(&memList[idx++], MmNonCached, &port->ApciecLtssmLen);
-        port->DartApciec   = MapMmio(&memList[idx++], MmNonCached, &port->DartApciecLen);
-        port->ApciecEcam   = MapMmio(&memList[idx++], MmNonCached, &port->ApciecEcamLen);
-        if (!port->Nhi || !port->Rc || !port->Mbox || !port->Sram || !port->DartAcio) {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        if (ctx->IsT6031) {
+            port->Nhi            = MapMmio(&memList[idx++], MmNonCached, &port->NhiLen);
+            port->Pdf            = MapMmio(&memList[idx++], MmNonCached, &port->PdfLen);
+            port->Rc             = MapMmio(&memList[idx++], MmNonCached, &port->RcLen);
+            port->PcieAdapter    = MapMmio(&memList[idx++], MmNonCached, &port->PcieAdapterLen);
+            port->Cpu            = MapMmio(&memList[idx++], MmNonCached, &port->CpuLen);
+            port->Mbox           = MapMmio(&memList[idx++], MmNonCached, &port->MboxLen);
+            port->Sram           = MapMmio(&memList[idx++], MmNonCached, &port->SramLen);
+            port->DartAcio       = MapMmio(&memList[idx++], MmNonCached, &port->DartAcioLen);
+            port->ApciecRc       = MapMmio(&memList[idx++], MmNonCached, &port->ApciecRcLen);
+            port->ApciecPort0    = MapMmio(&memList[idx++], MmNonCached, &port->ApciecPort0Len);
+            port->ApciecFabric   = MapMmio(&memList[idx++], MmNonCached, &port->ApciecFabricLen);
+            port->ApciecDebug    = MapMmio(&memList[idx++], MmNonCached, &port->ApciecDebugLen);
+            port->ApciecLtssm    = MapMmio(&memList[idx++], MmNonCached, &port->ApciecLtssmLen);
+            port->ApciecIntr2Axi = MapMmio(&memList[idx++], MmNonCached, &port->ApciecIntr2AxiLen);
+            port->DartApciec     = MapMmio(&memList[idx++], MmNonCached, &port->DartApciecLen);
+            port->ApciecEcam     = MapMmio(&memList[idx++], MmNonCached, &port->ApciecEcamLen);
+            if (!port->Nhi || !port->Pdf || !port->Rc || !port->Cpu || !port->Mbox ||
+                !port->Sram || !port->DartAcio) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        } else {
+            port->Nhi          = MapMmio(&memList[idx++], MmNonCached, &port->NhiLen);
+            port->Rc           = MapMmio(&memList[idx++], MmNonCached, &port->RcLen);
+            port->PcieAdapter  = MapMmio(&memList[idx++], MmNonCached, &port->PcieAdapterLen);
+            port->RouterApFw   = MapMmio(&memList[idx++], MmNonCached, &port->RouterApFwLen);
+            port->Cpu          = MapMmio(&memList[idx++], MmNonCached, &port->CpuLen);
+            port->Mbox         = MapMmio(&memList[idx++], MmNonCached, &port->MboxLen);
+            port->Sram         = MapMmio(&memList[idx++], MmNonCached, &port->SramLen);
+            port->DartAcio     = MapMmio(&memList[idx++], MmNonCached, &port->DartAcioLen);
+            port->ApciecRc     = MapMmio(&memList[idx++], MmNonCached, &port->ApciecRcLen);
+            port->ApciecPort0  = MapMmio(&memList[idx++], MmNonCached, &port->ApciecPort0Len);
+            port->ApciecFabric = MapMmio(&memList[idx++], MmNonCached, &port->ApciecFabricLen);
+            port->ApciecLtssm  = MapMmio(&memList[idx++], MmNonCached, &port->ApciecLtssmLen);
+            port->DartApciec   = MapMmio(&memList[idx++], MmNonCached, &port->DartApciecLen);
+            port->ApciecEcam   = MapMmio(&memList[idx++], MmNonCached, &port->ApciecEcamLen);
+            if (!port->Nhi || !port->Rc || !port->Mbox || !port->Sram || !port->DartAcio) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
         }
         port->Present = TRUE;
         port->State = APPLE_USB4_STATE_OFF;
@@ -2452,6 +2624,7 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
             AcioDartFree(port);
         }
         UnmapWindow(&port->Nhi, &port->NhiLen);
+        UnmapWindow(&port->Pdf, &port->PdfLen);
         UnmapWindow(&port->Rc, &port->RcLen);
         UnmapWindow(&port->PcieAdapter, &port->PcieAdapterLen);
         UnmapWindow(&port->RouterApFw, &port->RouterApFwLen);
@@ -2462,7 +2635,9 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
         UnmapWindow(&port->ApciecRc, &port->ApciecRcLen);
         UnmapWindow(&port->ApciecPort0, &port->ApciecPort0Len);
         UnmapWindow(&port->ApciecFabric, &port->ApciecFabricLen);
+        UnmapWindow(&port->ApciecDebug, &port->ApciecDebugLen);
         UnmapWindow(&port->ApciecLtssm, &port->ApciecLtssmLen);
+        UnmapWindow(&port->ApciecIntr2Axi, &port->ApciecIntr2AxiLen);
         UnmapWindow(&port->DartApciec, &port->DartApciecLen);
         UnmapWindow(&port->ApciecEcam, &port->ApciecEcamLen);
         port->Present = FALSE;
@@ -2471,6 +2646,7 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
     UnmapWindow(&ctx->CioResetBase, &ctx->CioResetLen);
     UnmapWindow(&ctx->PmgrCioBase, &ctx->PmgrCioLen);
     UnmapWindow(&ctx->PmgrCioSubBase, &ctx->PmgrCioSubLen);
+    UnmapWindow(&ctx->AopGpioBase, &ctx->AopGpioLen);
     if (ctx->HandoffBase) {
         MmUnmapIoSpace(ctx->HandoffBase, ctx->HandoffLen);
         ctx->HandoffBase = NULL;
