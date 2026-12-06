@@ -59,8 +59,7 @@
 #include "AppleIspIovaCore.h"
 #include "AppleIspIpcCore.h"
 #include "AppleIspStreamCore.h"
-#include "AppleIspT6031.h"
-#include "AppleIspT8142.h"
+#include "AppleIspDirect.h"
 #include "../AppleDart/AppleDartCore.h"
 
 #define NTASI_ISP_POOL_TAG 'psIA' /* "AIsp" */
@@ -305,7 +304,7 @@ typedef struct _NTASI_ISP_SURFACE {
  * some MISC scratch).  Sixteen is generous; exhausting it refuses the
  * allocation rather than growing an array at DISPATCH_LEVEL.
  */
-#define NTASI_ISP_SHARED_SURFACES_MAX NTASI_ISP_T8142_SHARED_MAX
+#define NTASI_ISP_SHARED_SURFACES_MAX NTASI_ISP_DIRECT_SHARED_MAX
 
 /*
  * How often the service thread wakes when nothing else has poked it.  The AIC
@@ -392,12 +391,8 @@ typedef struct _NTASI_ISP_DEVICE {
     NTASI_ISP_SURFACE MetaSurface;
     NTASI_ISP_SURFACE CapMetaSurface;
 
-    BOOLEAN IsT8142;
-    BOOLEAN IsT6031;
-    union {
-        APPLE_ISP_T8142_STATE T8142;
-        APPLE_ISP_T6031_STATE T6031;
-    };
+    const NTASI_ISP_DIRECT_BACKEND *Backend;
+    APPLE_ISP_DIRECT_STATE Direct;
 
     /* SHAREDMALLOC surfaces, kept so the buffer-return list can be read out of
      * one of them and so all of them can be freed at teardown. */
@@ -432,7 +427,7 @@ typedef struct _NTASI_ISP_DEVICE {
     BOOLEAN SurfacesAllocated;
 
     struct ntasi_isp_stream_slot MetaSlot[NTASI_ISP_META_BUFFERS];
-    struct ntasi_isp_stream_slot CapMetaSlot[NTASI_ISP_T8142_CAPMETA_BUFFERS];
+    struct ntasi_isp_stream_slot CapMetaSlot[NTASI_ISP_DIRECT_CAPMETA_MAX];
     struct ntasi_isp_stream_slot FrameSlot[NTASI_ISP_FRAME_BUFFERS];
 
     /*

@@ -10,6 +10,56 @@
 
 #include "AppleIsp.h"
 
+static VOID AppleIspT8142UnmapResources(_Inout_ PNTASI_ISP_DEVICE Device);
+static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device);
+
+#define NTASI_ISP_T8142_COPROC_PA     0x4a0000000ULL
+#define NTASI_ISP_T8142_COPROC_LEN    0x1801000u /* MUST NOT touch >= +0x1804000 */
+#define NTASI_ISP_T8142_MBOX_PA       0x4a2920000ULL
+#define NTASI_ISP_T8142_MBOX_LEN      0x1000u
+#define NTASI_ISP_T8142_MBOX2_OFF     0x410u
+#define NTASI_ISP_T8142_GPIO_PA       0x4a2921000ULL
+#define NTASI_ISP_T8142_GPIO_LEN      0x100u
+#define NTASI_ISP_T8142_WDT_PA        0x4e3b10000ULL
+#define NTASI_ISP_T8142_WDT_LEN       0x8000u
+#define NTASI_ISP_T8142_PMGR_PA       0x380700000ULL
+#define NTASI_ISP_T8142_PMGR_LEN      0x5000u
+#define NTASI_ISP_T8142_DART0_PA      0x4a28c0000ULL
+#define NTASI_ISP_T8142_DART1_PA      0x4a28e0000ULL
+#define NTASI_ISP_T8142_DART2_PA      0x4a2900000ULL
+#define NTASI_ISP_T8142_DART_LEN      0xc000u
+#define NTASI_ISP_T8142_DAPF_PA       0x4a28d0000ULL
+#define NTASI_ISP_T8142_DAPF_LEN      0x4000u
+#define NTASI_ISP_T8142_DART_VM_SIZE      0xe0000000ULL
+#define NTASI_ISP_T8142_FW_IOVA_MASK      0xfffffffffULL /* 36-bit */
+#define NTASI_ISP_T8142_SEG_END           0x16ec000ULL
+#define NTASI_ISP_T8142_HEAP_TOP          0x1800000ULL
+#define NTASI_ISP_T8142_SHARED_SIZE       0xee000000ULL
+#define NTASI_ISP_T8142_PLATFORM_ID       0x71u
+#define NTASI_ISP_T8142_META_SIZE         0x4d00u
+#define NTASI_ISP_T8142_META_STRIDE       0x8000u
+#define NTASI_ISP_T8142_CAPMETA_BUFFERS   8u
+#define NTASI_ISP_T8142_CAPMETA_SIZE      0x29fc0u
+#define NTASI_ISP_T8142_CAPMETA_STRIDE    0x2c000u
+#define NTASI_ISP_T8142_SENSOR_IMX958     0x958u
+#define NTASI_ISP_T8142_CONFIG_INDEX      8u
+
+static __forceinline ULONGLONG T8142FwIova(_In_ ULONGLONG Raw)
+{
+    return Raw & NTASI_ISP_T8142_FW_IOVA_MASK;
+}
+
+static BOOLEAN T8142SetfileValidate(_In_reads_bytes_(Len) const uint8_t *Buf, _In_ ULONG Len)
+{
+    return ntasi_isp_setfile_is_imx958(Buf, Len) ? TRUE : FALSE;
+}
+
+static VOID T8142SetfileFixup(_Inout_updates_bytes_(Len) uint8_t *Buf, _In_ ULONG Len)
+{
+    (VOID)ntasi_isp_setfile_fixup_h17(Buf, Len);
+}
+
+
 /*
  * Optional IMX958 ISP calibration setfile extracted from the user's own macOS
  * installation (not redistributed in source control). Search order prefers
@@ -28,86 +78,6 @@ static const PCWSTR g_T8142Imx958SetfilePaths[3] = {
     L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
 };
 
-static NTSTATUS
-AppleIspT8142ReadSetfileFromDisk(
-    _In_ PNTASI_ISP_DEVICE Device,
-    _Out_ ULONG *OutSize
-    )
-{
-    NTSTATUS lastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
-    ULONG i;
-
-    *OutSize = 0u;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->DataSurface.Virtual ||
-        Device->DataSurface.Size < NTASI_ISP_SETFILE_MIN_SIZE)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    for (i = 0u; i < RTL_NUMBER_OF(g_T8142Imx958SetfilePaths); i++) {
-        UNICODE_STRING path;
-        OBJECT_ATTRIBUTES oa;
-        IO_STATUS_BLOCK iosb;
-        FILE_STANDARD_INFORMATION fsi;
-        HANDLE hFile = NULL;
-        NTSTATUS st;
-        ULONG fileBytes;
-
-        RtlInitUnicodeString(&path, g_T8142Imx958SetfilePaths[i]);
-        InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-
-        st = ZwCreateFile(&hFile,
-                          GENERIC_READ | SYNCHRONIZE,
-                          &oa,
-                          &iosb,
-                          NULL,
-                          FILE_ATTRIBUTE_NORMAL,
-                          FILE_SHARE_READ,
-                          FILE_OPEN,
-                          FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-                          NULL,
-                          0u);
-        if (!NT_SUCCESS(st)) {
-            lastStatus = st;
-            continue;
-        }
-
-        RtlZeroMemory(&fsi, sizeof(fsi));
-        st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
-        if (!NT_SUCCESS(st)) {
-            ZwClose(hFile);
-            lastStatus = st;
-            continue;
-        }
-
-        if (fsi.EndOfFile.QuadPart < (LONGLONG)NTASI_ISP_SETFILE_MIN_SIZE ||
-            (ULONGLONG)fsi.EndOfFile.QuadPart > (ULONGLONG)Device->DataSurface.Size) {
-            ZwClose(hFile);
-            lastStatus = STATUS_INVALID_BUFFER_SIZE;
-            continue;
-        }
-
-        fileBytes = (ULONG)fsi.EndOfFile.QuadPart;
-        RtlZeroMemory(Device->DataSurface.Virtual, Device->DataSurface.Size);
-        st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb,
-                        Device->DataSurface.Virtual, fileBytes, NULL, NULL);
-        ZwClose(hFile);
-        if (!NT_SUCCESS(st) || iosb.Information != fileBytes) {
-            lastStatus = NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
-            continue;
-        }
-
-        if (!ntasi_isp_setfile_is_imx958((const uint8_t *)Device->DataSurface.Virtual, fileBytes)) {
-            NTASI_ISP_ERR("T8142 setfile candidate %lu rejected (bad IMX958 magic)", i);
-            lastStatus = STATUS_INVALID_IMAGE_FORMAT;
-            continue;
-        }
-
-        (VOID)ntasi_isp_setfile_fixup_h17((uint8_t *)Device->DataSurface.Virtual, fileBytes);
-        *OutSize = fileBytes;
-        return STATUS_SUCCESS;
-    }
-
-    return lastStatus;
-}
 
 /* ----------------------------------------------------- Hardware Definitions */
 
@@ -243,112 +213,8 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 
 /* ----------------------------------------------------- Little-endian helpers */
 
-static __forceinline void T8142Put16(_Out_writes_bytes_(2) PUCHAR P, _In_ USHORT V)
-{
-    P[0] = (UCHAR)(V & 0xffu);
-    P[1] = (UCHAR)((V >> 8) & 0xffu);
-}
 
-static __forceinline void T8142Put32(_Out_writes_bytes_(4) PUCHAR P, _In_ ULONG V)
-{
-    P[0] = (UCHAR)(V & 0xffu);
-    P[1] = (UCHAR)((V >> 8) & 0xffu);
-    P[2] = (UCHAR)((V >> 16) & 0xffu);
-    P[3] = (UCHAR)((V >> 24) & 0xffu);
-}
-
-static __forceinline void T8142Put64(_Out_writes_bytes_(8) PUCHAR P, _In_ ULONGLONG V)
-{
-    T8142Put32(P, (ULONG)(V & 0xffffffffULL));
-    T8142Put32(P + 4, (ULONG)(V >> 32));
-}
-
-static __forceinline ULONG T8142Rd32(_In_ PUCHAR Base, _In_ ULONG Off)
-{
-    return READ_REGISTER_ULONG((volatile ULONG *)(Base + Off));
-}
-
-static __forceinline VOID T8142Wr32(_In_ PUCHAR Base, _In_ ULONG Off, _In_ ULONG Val)
-{
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + Off), Val);
-}
-
-static __forceinline ULONGLONG T8142Rd64(_In_ PUCHAR Base, _In_ ULONG Off)
-{
-    return READ_REGISTER_ULONG64((volatile ULONGLONG *)(Base + Off));
-}
-
-static __forceinline VOID T8142Wr64(_In_ PUCHAR Base, _In_ ULONG Off, _In_ ULONGLONG Val)
-{
-    WRITE_REGISTER_ULONG64((volatile ULONGLONG *)(Base + Off), Val);
-}
-
-static __forceinline ULONGLONG T8142FwIova(_In_ ULONGLONG Raw)
-{
-    return Raw & NTASI_ISP_T8142_FW_IOVA_MASK;
-}
-
-static __forceinline ULONGLONG T8142AlignUp(_In_ ULONGLONG Val, _In_ ULONGLONG Align)
-{
-    return (Val + Align - 1ULL) & ~(Align - 1ULL);
-}
-
-static VOID T8142AppendLog(_Inout_ APPLE_ISP_T8142_STATE *S,
-                           _In_reads_bytes_(Len) const CHAR *Text,
-                           _In_ ULONG Len)
-{
-    if (!Text || Len == 0u)
-        return;
-    for (ULONG i = 0; i < Len; ++i) {
-        CHAR c = Text[i];
-        if (c == '\0')
-            continue;
-        if (S->FwLogLen + 1u >= NTASI_ISP_T8142_FWLOG_MAX) {
-            /* Keep the newest half as a rolling tail window */
-            const ULONG keep = NTASI_ISP_T8142_FWLOG_MAX / 2u;
-            RtlMoveMemory(S->FwLog, S->FwLog + (S->FwLogLen - keep), keep);
-            S->FwLogLen = keep;
-        }
-        S->FwLog[S->FwLogLen++] = c;
-    }
-    S->FwLog[S->FwLogLen] = '\0';
-}
-
-static VOID T8142LogStr(_Inout_ APPLE_ISP_T8142_STATE *S, _In_z_ const CHAR *Str)
-{
-    ULONG len = 0;
-    while (Str && Str[len])
-        len++;
-    T8142AppendLog(S, Str, len);
-}
-
-static VOID T8142LogHex(_Inout_ APPLE_ISP_T8142_STATE *S, _In_ ULONGLONG Val)
-{
-    static const CHAR hex[] = "0123456789abcdef";
-    CHAR buf[20], rev[20];
-    ULONG n = 0;
-    do {
-        buf[n++] = hex[Val & 0xfULL];
-        Val >>= 4;
-    } while (Val);
-    for (ULONG i = 0; i < n; ++i)
-        rev[i] = buf[n - 1u - i];
-    T8142AppendLog(S, rev, n);
-}
-
-VOID AppleIspT8142LogTagHex(_Inout_ PNTASI_ISP_DEVICE Device,
-                            _In_z_ const CHAR *Tag,
-                            _In_ ULONGLONG Val)
-{
-    if (!Device)
-        return;
-    T8142LogStr(&Device->T8142, Tag);
-    T8142LogHex(&Device->T8142, Val);
-}
-
-/* ----------------------------------------------------- Detection & Mapping */
-
-BOOLEAN AppleIspT8142Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
+static BOOLEAN AppleIspT8142Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
     if (Translated == NULL || Translated->Count == 0u)
         return TRUE; /* ROOT\AURORA_ISP self-maps T8142 MMIO */
@@ -368,17 +234,11 @@ BOOLEAN AppleIspT8142Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
     return (memCount == 0u) ? TRUE : FALSE;
 }
 
-static PUCHAR T8142MapPhys(_In_ ULONGLONG Phys, _In_ SIZE_T Len)
-{
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)Phys;
-    return (PUCHAR)MmMapIoSpaceEx(pa, Len, PAGE_READWRITE | PAGE_NOCACHE);
-}
 
-NTSTATUS AppleIspT8142MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
+static NTSTATUS AppleIspT8142MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
                                    _In_opt_ PCM_RESOURCE_LIST Translated)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Translated != NULL && Translated->Count > 0u) {
         PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
@@ -394,15 +254,15 @@ NTSTATUS AppleIspT8142MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
         }
     }
 
-    s->Coproc  = T8142MapPhys(NTASI_ISP_T8142_COPROC_PA, NTASI_ISP_T8142_COPROC_LEN);
-    s->Mbox    = T8142MapPhys(NTASI_ISP_T8142_MBOX_PA,   NTASI_ISP_T8142_MBOX_LEN);
-    s->Gpio    = T8142MapPhys(NTASI_ISP_T8142_GPIO_PA,   NTASI_ISP_T8142_GPIO_LEN);
-    s->Wdt     = T8142MapPhys(NTASI_ISP_T8142_WDT_PA,    NTASI_ISP_T8142_WDT_LEN);
-    s->Pmgr    = T8142MapPhys(NTASI_ISP_T8142_PMGR_PA,   NTASI_ISP_T8142_PMGR_LEN);
-    s->Dart[0] = T8142MapPhys(NTASI_ISP_T8142_DART0_PA,  NTASI_ISP_T8142_DART_LEN);
-    s->Dart[1] = T8142MapPhys(NTASI_ISP_T8142_DART1_PA,  NTASI_ISP_T8142_DART_LEN);
-    s->Dart[2] = T8142MapPhys(NTASI_ISP_T8142_DART2_PA,  NTASI_ISP_T8142_DART_LEN);
-    s->Dapf    = T8142MapPhys(NTASI_ISP_T8142_DAPF_PA,   NTASI_ISP_T8142_DAPF_LEN);
+    s->Coproc  = AppleIspDirectMapPhys(NTASI_ISP_T8142_COPROC_PA, NTASI_ISP_T8142_COPROC_LEN);
+    s->Mbox    = AppleIspDirectMapPhys(NTASI_ISP_T8142_MBOX_PA,   NTASI_ISP_T8142_MBOX_LEN);
+    s->Gpio    = AppleIspDirectMapPhys(NTASI_ISP_T8142_GPIO_PA,   NTASI_ISP_T8142_GPIO_LEN);
+    s->Wdt     = AppleIspDirectMapPhys(NTASI_ISP_T8142_WDT_PA,    NTASI_ISP_T8142_WDT_LEN);
+    s->Pmgr    = AppleIspDirectMapPhys(NTASI_ISP_T8142_PMGR_PA,   NTASI_ISP_T8142_PMGR_LEN);
+    s->Dart[0] = AppleIspDirectMapPhys(NTASI_ISP_T8142_DART0_PA,  NTASI_ISP_T8142_DART_LEN);
+    s->Dart[1] = AppleIspDirectMapPhys(NTASI_ISP_T8142_DART1_PA,  NTASI_ISP_T8142_DART_LEN);
+    s->Dart[2] = AppleIspDirectMapPhys(NTASI_ISP_T8142_DART2_PA,  NTASI_ISP_T8142_DART_LEN);
+    s->Dapf    = AppleIspDirectMapPhys(NTASI_ISP_T8142_DAPF_PA,   NTASI_ISP_T8142_DAPF_LEN);
 
     if (!s->Coproc || !s->Mbox || !s->Gpio || !s->Wdt || !s->Pmgr ||
         !s->Dart[0] || !s->Dart[1] || !s->Dart[2] || !s->Dapf) {
@@ -415,9 +275,9 @@ NTSTATUS AppleIspT8142MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
     return STATUS_SUCCESS;
 }
 
-VOID AppleIspT8142UnmapResources(_Inout_ PNTASI_ISP_DEVICE Device)
+static VOID AppleIspT8142UnmapResources(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (s->Coproc)  { MmUnmapIoSpace(s->Coproc,  NTASI_ISP_T8142_COPROC_LEN); s->Coproc = NULL; }
     if (s->Mbox)    { MmUnmapIoSpace(s->Mbox,    NTASI_ISP_T8142_MBOX_LEN);   s->Mbox = NULL; s->Mbox2 = NULL; }
@@ -443,112 +303,33 @@ VOID AppleIspT8142UnmapResources(_Inout_ PNTASI_ISP_DEVICE Device)
 
 /* ----------------------------------------------------- WDT & ISR Helpers */
 
-VOID AppleIspT8142WdtKick(_Inout_ PNTASI_ISP_DEVICE Device)
+static VOID AppleIspT8142WdtKick(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    PUCHAR wdt = Device->T8142.Wdt;
+    PUCHAR wdt = Device->Direct.Wdt;
     if (wdt == NULL)
         return;
-    T8142Wr32(wdt, T8142_WDT_CLEAR, 0u);
-    T8142Wr32(wdt, T8142_WDT_RELOAD, T8142_WDT_RELOAD_VAL);
-    T8142Wr32(wdt, T8142_WDT_KICK, 1u);
+    AppleIspWr32(wdt, T8142_WDT_CLEAR, 0u);
+    AppleIspWr32(wdt, T8142_WDT_RELOAD, T8142_WDT_RELOAD_VAL);
+    AppleIspWr32(wdt, T8142_WDT_KICK, 1u);
 }
 
-BOOLEAN AppleIspT8142IsrAck(_Inout_ PNTASI_ISP_DEVICE Device)
+static BOOLEAN AppleIspT8142IsrAck(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
     if (!s->Mbox || !s->Mbox2 || !s->PmgrSubUp)
         return FALSE;
-    ULONG pending = T8142Rd32(s->Mbox, T8142_MBOX_IRQ_INT);
+    ULONG pending = AppleIspRd32(s->Mbox, T8142_MBOX_IRQ_INT);
     if (pending == 0u)
         return FALSE;
-    T8142Wr32(s->Mbox2, T8142_MBOX2_ACK, pending);
+    AppleIspWr32(s->Mbox2, T8142_MBOX2_ACK, pending);
     KeInsertQueueDpc(&Device->Dpc, NULL, NULL);
     return TRUE;
 }
 
 /* ----------------------------------------------------- PMGR Power Helpers */
 
-static NTSTATUS T8142PmgrSet(_In_ PUCHAR Pmgr, _In_ ULONG Offset, _In_ ULONG Target)
-{
-    ULONG val = T8142Rd32(Pmgr, Offset);
-    val = (val & ~0x0fu) | (Target & 0x0fu);
-    T8142Wr32(Pmgr, Offset, val);
 
-    for (ULONG i = 0; i < 2000u; ++i) {
-        val = T8142Rd32(Pmgr, Offset);
-        if (((val >> 4) & 0x0fu) == (Target & 0x0fu))
-            return STATUS_SUCCESS;
-        KeStallExecutionProcessor(10);
-    }
-    NTASI_ISP_ERR("T8142 PMGR+%04lx failed target %lu (reg=%08lx)", Offset, Target, val);
-    return STATUS_DEVICE_POWER_FAILURE;
-}
-
-/* ----------------------------------------------------- Live ADT Discovery */
-
-static NTSTATUS T8142LoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
-{
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
-    PHYSICAL_ADDRESS adtPa;
-
-    if (s->Adt.Valid && s->Adt.IspFound && s->PristineData != NULL)
-        return STATUS_SUCCESS;
-
-    adtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, APPLE_ADT_MAP_BYTES_DEFAULT, PAGE_READONLY);
-    if (adtMap == NULL) {
-        NTASI_ISP_ERR("T8142: failed to map Aura EL2 ADT at 0x%I64x", APPLE_ADT_AURA_EL2_PA);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(&s->Adt, sizeof(s->Adt));
-    int ok = AppleAdtParseBuffer(adtMap, APPLE_ADT_MAP_BYTES_DEFAULT, APPLE_ADT_AURA_EL2_PA, &s->Adt);
-    MmUnmapIoSpace(adtMap, APPLE_ADT_MAP_BYTES_DEFAULT);
-
-    if (!ok || !s->Adt.Valid || !s->Adt.IspFound) {
-        NTASI_ISP_ERR("T8142: live ADT missing /arm-io/isp segment-ranges");
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    if (s->Adt.IspPlatformId == 0u)
-        s->Adt.IspPlatformId = NTASI_ISP_T8142_PLATFORM_ID;
-
-    Device->Telemetry.FirmwareMappingChecked = 1u;
-    Device->Telemetry.ExpectedIova0Physical = s->Adt.IspText.Phys;
-    Device->Telemetry.InheritedIova0Physical = s->Adt.IspText.Phys;
-    Device->Telemetry.FirmwareMappingIntact = 1u;
-
-    /* Map and snapshot pristine __DATA so repeated boots always start cleanly */
-    if (s->FwDataMap == NULL) {
-        PHYSICAL_ADDRESS dataPa;
-        dataPa.QuadPart = (LONGLONG)s->Adt.IspData.Phys;
-        s->FwDataMapSize = (SIZE_T)s->Adt.IspData.Size;
-        s->FwDataMap = (PUCHAR)MmMapIoSpaceEx(dataPa, s->FwDataMapSize,
-                                              PAGE_READWRITE | PAGE_NOCACHE);
-        if (s->FwDataMap == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    if (s->PristineData == NULL) {
-        s->PristineDataSize = s->FwDataMapSize;
-        s->PristineData = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                                  s->PristineDataSize,
-                                                  NTASI_ISP_POOL_TAG);
-        if (s->PristineData == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        RtlCopyMemory(s->PristineData, s->FwDataMap, s->PristineDataSize);
-    }
-
-    NTASI_ISP_INFO("T8142 ADT: plat=0x%x TEXT=%I64x(+%x) DATA=%I64x(+%x) dapf=%u",
-                   s->Adt.IspPlatformId,
-                   s->Adt.IspText.Phys, s->Adt.IspText.Size,
-                   s->Adt.IspData.Phys, s->Adt.IspData.Size,
-                   s->Adt.IspDapfCount);
-    return STATUS_SUCCESS;
-}
-
-/* ----------------------------------------------------- 3-Level DART v2.4 & DAPF */
-
-static VOID T8142DartFlushSid0(_Inout_ APPLE_ISP_T8142_STATE *S)
+static VOID T8142DartFlushSid0(_Inout_ APPLE_ISP_DIRECT_STATE *S)
 {
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
@@ -557,57 +338,36 @@ static VOID T8142DartFlushSid0(_Inout_ APPLE_ISP_T8142_STATE *S)
         PUCHAR dart = S->Dart[d];
         if (!dart)
             continue;
-        T8142Wr32(dart, T8142_DART_TLB_CMD, T8142_DART_TLB_CMD_V2_SID);
+        AppleIspWr32(dart, T8142_DART_TLB_CMD, T8142_DART_TLB_CMD_V2_SID);
         for (ULONG tries = 0; tries < 2000u; ++tries) {
-            if ((T8142Rd32(dart, T8142_DART_TLB_CMD) & T8142_DART_TLB_CMD_BUSY) == 0u)
+            if ((AppleIspRd32(dart, T8142_DART_TLB_CMD) & T8142_DART_TLB_CMD_BUSY) == 0u)
                 break;
             KeStallExecutionProcessor(5);
         }
         if (S->DartHasCtc[d])
-            T8142Wr32(dart, T8142_DART_CTC_FLUSH, 0u);
+            AppleIspWr32(dart, T8142_DART_CTC_FLUSH, 0u);
     }
     __dsb(_ARM64_BARRIER_SY);
 }
 
-static VOID T8142DartCaptureErrors(_Inout_ APPLE_ISP_T8142_STATE *S)
+static VOID T8142DartCaptureErrors(_Inout_ APPLE_ISP_DIRECT_STATE *S)
 {
     for (ULONG d = 0; d < 3u; ++d) {
         if (!S->Dart[d])
             continue;
-        ULONG err = T8142Rd32(S->Dart[d], T8142_DART_ERR_SID_BASE);
+        ULONG err = AppleIspRd32(S->Dart[d], T8142_DART_ERR_SID_BASE);
         S->DartErr[d] = err;
         if (err != 0u) {
-            ULONG lo = T8142Rd32(S->Dart[d], T8142_DART_ERR_SID_BASE + 8u);
-            ULONG hi = T8142Rd32(S->Dart[d], T8142_DART_ERR_SID_BASE + 12u);
+            ULONG lo = AppleIspRd32(S->Dart[d], T8142_DART_ERR_SID_BASE + 8u);
+            ULONG hi = AppleIspRd32(S->Dart[d], T8142_DART_ERR_SID_BASE + 12u);
             NTASI_ISP_ERR("T8142 DART%lu FAULT sid0 status=0x%08lx addr=0x%08lx%08lx",
                           d, err, hi, lo);
         }
     }
 }
 
-static NTSTATUS T8142DartAllocTable(_Out_ PVOID *OutAlloc,
-                                    _Out_ volatile ULONGLONG **OutTable,
-                                    _Out_ PULONGLONG OutPhys)
-{
-    PHYSICAL_ADDRESS low, high, boundary;
-    low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)((1ULL << 42) - 1ULL);
-    boundary.QuadPart = NTASI_ISP_DART_PAGE_SIZE;
 
-    PVOID mem = MmAllocateContiguousMemorySpecifyCache(
-        NTASI_ISP_DART_PAGE_SIZE, low, high, boundary, MmNonCached);
-    if (!mem)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    RtlZeroMemory(mem, NTASI_ISP_DART_PAGE_SIZE);
-    PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(mem);
-    *OutAlloc = mem;
-    *OutTable = (volatile ULONGLONG *)mem;
-    *OutPhys = (ULONGLONG)pa.QuadPart;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS T8142DartGetL2(_Inout_ APPLE_ISP_T8142_STATE *S,
+static NTSTATUS T8142DartGetL2(_Inout_ APPLE_ISP_DIRECT_STATE *S,
                                _In_ ULONG L1Idx,
                                _In_ BOOLEAN Create,
                                _Out_ volatile ULONGLONG **OutL2)
@@ -624,13 +384,13 @@ static NTSTATUS T8142DartGetL2(_Inout_ APPLE_ISP_T8142_STATE *S,
     }
     if (!Create)
         return STATUS_NOT_FOUND;
-    if (S->L2Count >= NTASI_ISP_T8142_L2_MAX)
+    if (S->L2Count >= NTASI_ISP_DIRECT_L2_MAX)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     PVOID alloc = NULL;
     volatile ULONGLONG *tbl = NULL;
     ULONGLONG phys = 0;
-    NTSTATUS st = T8142DartAllocTable(&alloc, &tbl, &phys);
+    NTSTATUS st = AppleIspDirectDartAllocTable(&alloc, &tbl, &phys);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -652,7 +412,7 @@ static NTSTATUS T8142DartGetL2(_Inout_ APPLE_ISP_T8142_STATE *S,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS T8142DartMapRange(_Inout_ APPLE_ISP_T8142_STATE *S,
+static NTSTATUS T8142DartMapRange(_Inout_ APPLE_ISP_DIRECT_STATE *S,
                                   _In_ ULONGLONG Iova,
                                   _In_ ULONGLONG Phys,
                                   _In_ ULONGLONG Size,
@@ -688,7 +448,7 @@ static NTSTATUS T8142DartMapRange(_Inout_ APPLE_ISP_T8142_STATE *S,
     return STATUS_SUCCESS;
 }
 
-static VOID T8142DartUnmapRange(_Inout_ APPLE_ISP_T8142_STATE *S,
+static VOID T8142DartUnmapRange(_Inout_ APPLE_ISP_DIRECT_STATE *S,
                                 _In_ ULONGLONG Iova,
                                 _In_ ULONGLONG Size)
 {
@@ -708,7 +468,7 @@ static VOID T8142DartUnmapRange(_Inout_ APPLE_ISP_T8142_STATE *S,
         T8142DartFlushSid0(S);
 }
 
-static VOID T8142ProgramDapf(_Inout_ APPLE_ISP_T8142_STATE *S)
+static VOID T8142ProgramDapf(_Inout_ APPLE_ISP_DIRECT_STATE *S)
 {
     if (!S->Dapf)
         return;
@@ -717,21 +477,21 @@ static VOID T8142ProgramDapf(_Inout_ APPLE_ISP_T8142_STATE *S)
         for (ULONG i = 0; i < S->Adt.IspDapfCount && i < 16u; ++i) {
             ULONG off = i * T8142_DAPF_STRIDE;
             ULONG r20 = S->Adt.IspDapf[i].R20 ? S->Adt.IspDapf[i].R20 : T8142_DAPF_CTRL2_DEFAULT;
-            T8142Wr32(S->Dapf, off + T8142_DAPF_CTRL0, T8142_DAPF_CTRL0_ISP);
-            T8142Wr32(S->Dapf, off + T8142_DAPF_CTRL1, 0u);
-            T8142Wr64(S->Dapf, off + T8142_DAPF_START, S->Adt.IspDapf[i].Start);
-            T8142Wr64(S->Dapf, off + T8142_DAPF_END,   S->Adt.IspDapf[i].End);
-            T8142Wr32(S->Dapf, off + T8142_DAPF_CTRL2, r20);
+            AppleIspWr32(S->Dapf, off + T8142_DAPF_CTRL0, T8142_DAPF_CTRL0_ISP);
+            AppleIspWr32(S->Dapf, off + T8142_DAPF_CTRL1, 0u);
+            AppleIspWr64(S->Dapf, off + T8142_DAPF_START, S->Adt.IspDapf[i].Start);
+            AppleIspWr64(S->Dapf, off + T8142_DAPF_END,   S->Adt.IspDapf[i].End);
+            AppleIspWr32(S->Dapf, off + T8142_DAPF_CTRL2, r20);
         }
     } else {
         for (ULONG i = 0; i < RTL_NUMBER_OF(g_T8142FwMmio); ++i) {
             ULONG off = i * T8142_DAPF_STRIDE;
-            T8142Wr32(S->Dapf, off + T8142_DAPF_CTRL0, T8142_DAPF_CTRL0_ISP);
-            T8142Wr32(S->Dapf, off + T8142_DAPF_CTRL1, 0u);
-            T8142Wr64(S->Dapf, off + T8142_DAPF_START, g_T8142FwMmio[i].Base);
-            T8142Wr64(S->Dapf, off + T8142_DAPF_END,
+            AppleIspWr32(S->Dapf, off + T8142_DAPF_CTRL0, T8142_DAPF_CTRL0_ISP);
+            AppleIspWr32(S->Dapf, off + T8142_DAPF_CTRL1, 0u);
+            AppleIspWr64(S->Dapf, off + T8142_DAPF_START, g_T8142FwMmio[i].Base);
+            AppleIspWr64(S->Dapf, off + T8142_DAPF_END,
                       g_T8142FwMmio[i].Base + g_T8142FwMmio[i].Size - 1ULL);
-            T8142Wr32(S->Dapf, off + T8142_DAPF_CTRL2, T8142_DAPF_CTRL2_DEFAULT);
+            AppleIspWr32(S->Dapf, off + T8142_DAPF_CTRL2, T8142_DAPF_CTRL2_DEFAULT);
         }
     }
     __dsb(_ARM64_BARRIER_SY);
@@ -739,11 +499,11 @@ static VOID T8142ProgramDapf(_Inout_ APPLE_ISP_T8142_STATE *S)
 
 static NTSTATUS T8142DartInitAndMap(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
     NTSTATUS st;
 
     if (!s->L1) {
-        st = T8142DartAllocTable(&s->L1Alloc, &s->L1, &s->L1Phys);
+        st = AppleIspDirectDartAllocTable(&s->L1Alloc, &s->L1, &s->L1Phys);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -756,19 +516,19 @@ static NTSTATUS T8142DartInitAndMap(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* Map preloaded __TEXT (RO) and __DATA (RW) at their 36-bit IOVAs (0x0 / 0xe50000) */
     st = T8142DartMapRange(s, s->Adt.IspText.Iova, s->Adt.IspText.Phys,
-                           T8142AlignUp(s->Adt.IspText.Size, NTASI_ISP_DART_PAGE_SIZE),
+                           AppleIspAlignUp(s->Adt.IspText.Size, NTASI_ISP_DART_PAGE_SIZE),
                            0ULL);
     if (!NT_SUCCESS(st))
         return st;
 
     st = T8142DartMapRange(s, s->Adt.IspData.Iova, s->Adt.IspData.Phys,
-                           T8142AlignUp(s->Adt.IspData.Size, NTASI_ISP_DART_PAGE_SIZE),
+                           AppleIspAlignUp(s->Adt.IspData.Size, NTASI_ISP_DART_PAGE_SIZE),
                            0ULL);
     if (!NT_SUCCESS(st))
         return st;
 
     /* Allocate & map isp-heap tail [data_top, HEAP_TOP) = [0x16ec000, 0x1800000) */
-    ULONGLONG dataTop = T8142AlignUp(s->Adt.IspData.Iova + s->Adt.IspData.Size,
+    ULONGLONG dataTop = AppleIspAlignUp(s->Adt.IspData.Iova + s->Adt.IspData.Size,
                                      NTASI_ISP_DART_PAGE_SIZE);
     if (dataTop < NTASI_ISP_T8142_HEAP_TOP) {
         ULONGLONG tailSize = NTASI_ISP_T8142_HEAP_TOP - dataTop;
@@ -783,7 +543,7 @@ static NTSTATUS T8142DartInitAndMap(_Inout_ PNTASI_ISP_DEVICE Device)
             if (!raw)
                 return STATUS_INSUFFICIENT_RESOURCES;
             PHYSICAL_ADDRESS rawPa = MmGetPhysicalAddress(raw);
-            ULONGLONG alignedPa = T8142AlignUp((ULONGLONG)rawPa.QuadPart, NTASI_ISP_DART_PAGE_SIZE);
+            ULONGLONG alignedPa = AppleIspAlignUp((ULONGLONG)rawPa.QuadPart, NTASI_ISP_DART_PAGE_SIZE);
             SIZE_T delta = (SIZE_T)(alignedPa - (ULONGLONG)rawPa.QuadPart);
             s->MainTailAlloc = raw;
             s->MainTailVirt = (PUCHAR)raw + delta;
@@ -811,26 +571,26 @@ static NTSTATUS T8142DartInitAndMap(_Inout_ PNTASI_ISP_DEVICE Device)
     ULONG ttbrVal = (ULONG)(((s->L1Phys >> 14) << 2) | T8142_DART_TTBR_VALID);
     for (ULONG d = 0; d < 3u; ++d) {
         PUCHAR dart = s->Dart[d];
-        s->DartHasCtc[d] = (T8142Rd32(dart, T8142_DART_PARAMS2) & T8142_DART_PARAMS2_CTC) != 0u;
+        s->DartHasCtc[d] = (AppleIspRd32(dart, T8142_DART_PARAMS2) & T8142_DART_PARAMS2_CTC) != 0u;
 
         /* Disable SID 0 before rewriting TTBR/TCR */
-        T8142Wr32(dart, T8142_DART_TCR_BASE + 0u, 0u);
-        T8142Wr32(dart, T8142_DART_TTBR_BASE + 0u, 0u);
+        AppleIspWr32(dart, T8142_DART_TCR_BASE + 0u, 0u);
+        AppleIspWr32(dart, T8142_DART_TTBR_BASE + 0u, 0u);
 
         /* Remap secondary ISP streams {1,2,3,6,7,10,11} -> SID 0 */
         for (ULONG r = 0; r < RTL_NUMBER_OF(g_T8142RemapSids); ++r) {
             ULONG sid = g_T8142RemapSids[r];
-            T8142Wr32(dart, T8142_DART_TTBR_BASE + sid * 4u, 0u);
-            T8142Wr32(dart, T8142_DART_TCR_BASE + sid * 4u, T8142_DART_TCR_REMAP_EN);
+            AppleIspWr32(dart, T8142_DART_TTBR_BASE + sid * 4u, 0u);
+            AppleIspWr32(dart, T8142_DART_TCR_BASE + sid * 4u, T8142_DART_TCR_REMAP_EN);
         }
 
         /* Install SID 0 3-level L1 root table and enable translation */
-        T8142Wr32(dart, T8142_DART_TTBR_BASE + 0u, ttbrVal);
-        T8142Wr32(dart, T8142_DART_TCR_BASE + 0u, T8142_DART_TCR_TRANSLATE);
+        AppleIspWr32(dart, T8142_DART_TTBR_BASE + 0u, ttbrVal);
+        AppleIspWr32(dart, T8142_DART_TCR_BASE + 0u, T8142_DART_TCR_TRANSLATE);
 
         /* RMW ENABLE_STREAMS so exclave SIDs 4/5/8/9 and bypass SID 15 stay intact */
-        ULONG en = T8142Rd32(dart, T8142_DART_ENABLE_STREAMS);
-        T8142Wr32(dart, T8142_DART_ENABLE_STREAMS, en | T8142_DART_HOST_SID_MASK);
+        ULONG en = AppleIspRd32(dart, T8142_DART_ENABLE_STREAMS);
+        AppleIspWr32(dart, T8142_DART_ENABLE_STREAMS, en | T8142_DART_HOST_SID_MASK);
     }
 
     s->DartActive = TRUE;
@@ -842,19 +602,19 @@ static NTSTATUS T8142DartInitAndMap(_Inout_ PNTASI_ISP_DEVICE Device)
     return STATUS_SUCCESS;
 }
 
-static VOID T8142DartDeactivateAndFree(_Inout_ APPLE_ISP_T8142_STATE *S)
+static VOID T8142DartDeactivateAndFree(_Inout_ APPLE_ISP_DIRECT_STATE *S)
 {
     if (S->DartActive && S->PmgrSysUp) {
         for (ULONG d = 0; d < 3u; ++d) {
             PUCHAR dart = S->Dart[d];
             if (!dart)
                 continue;
-            T8142Wr32(dart, T8142_DART_DISABLE_STREAMS, T8142_DART_HOST_SID_MASK);
-            T8142Wr32(dart, T8142_DART_TCR_BASE, 0u);
-            T8142Wr32(dart, T8142_DART_TTBR_BASE, 0u);
+            AppleIspWr32(dart, T8142_DART_DISABLE_STREAMS, T8142_DART_HOST_SID_MASK);
+            AppleIspWr32(dart, T8142_DART_TCR_BASE, 0u);
+            AppleIspWr32(dart, T8142_DART_TTBR_BASE, 0u);
             for (ULONG r = 0; r < RTL_NUMBER_OF(g_T8142RemapSids); ++r) {
                 ULONG sid = g_T8142RemapSids[r];
-                T8142Wr32(dart, T8142_DART_TCR_BASE + sid * 4u, 0u);
+                AppleIspWr32(dart, T8142_DART_TCR_BASE + sid * 4u, 0u);
             }
         }
         T8142DartFlushSid0(S);
@@ -889,643 +649,14 @@ static VOID T8142DartDeactivateAndFree(_Inout_ APPLE_ISP_T8142_STATE *S)
 
 /* ----------------------------------------------------- Surface Allocation */
 
-static VOID T8142FreeChunkList(_Inout_ APPLE_ISP_T8142_CHUNK_LIST *List)
-{
-    if (List->Alloc) {
-        for (ULONG i = 0; i < List->Count; ++i) {
-            if (List->Alloc[i]) {
-                MmFreeContiguousMemorySpecifyCache(List->Alloc[i],
-                                                   List->AllocSize[i],
-                                                   MmCached);
-            }
-        }
-        ExFreePoolWithTag(List->Alloc, NTASI_ISP_POOL_TAG);
-    }
-    if (List->AllocSize)
-        ExFreePoolWithTag(List->AllocSize, NTASI_ISP_POOL_TAG);
-    RtlZeroMemory(List, sizeof(*List));
-}
-
-static NTSTATUS T8142SurfaceCreateChunked(_Inout_ PNTASI_ISP_DEVICE Device,
-                                          _In_ ULONGLONG Size,
-                                          _Out_ PNTASI_ISP_SURFACE Surface,
-                                          _Inout_ APPLE_ISP_T8142_CHUNK_LIST *Chunks)
-{
-    PHYSICAL_ADDRESS low, high, bound;
-    ULONGLONG alignedSize = T8142AlignUp(Size, NTASI_ISP_DART_PAGE_SIZE);
-    ULONGLONG iova = 0;
-
-    RtlZeroMemory(Surface, sizeof(*Surface));
-    RtlZeroMemory(Chunks, sizeof(*Chunks));
-    if (alignedSize == 0ULL)
-        return STATUS_INVALID_PARAMETER;
-
-    if (ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova) != NTASI_ISP_IOVA_OK)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    const ULONGLONG maxChunk = 256ULL * 1024ULL;
-    ULONG maxChunks = (ULONG)((alignedSize + NTASI_ISP_DART_PAGE_SIZE - 1ULL) /
-                              NTASI_ISP_DART_PAGE_SIZE);
-    if (maxChunks > NTASI_ISP_T8142_MAX_CHUNKS)
-        maxChunks = NTASI_ISP_T8142_MAX_CHUNKS;
-
-    Chunks->Alloc = (PVOID *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                             maxChunks * sizeof(PVOID),
-                                             NTASI_ISP_POOL_TAG);
-    Chunks->AllocSize = (SIZE_T *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                                  maxChunks * sizeof(SIZE_T),
-                                                  NTASI_ISP_POOL_TAG);
-    if (!Chunks->Alloc || !Chunks->AllocSize) {
-        T8142FreeChunkList(Chunks);
-        (VOID)ntasi_isp_iova_free(&Device->Iova, iova);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)((1ULL << 42) - 1ULL);
-    bound.QuadPart = 0;
-
-    BOOLEAN prevActive = Device->T8142.DartActive;
-    Device->T8142.DartActive = FALSE; /* Batch TLB flush once at the end */
-
-    ULONGLONG mapped = 0;
-    NTSTATUS st = STATUS_SUCCESS;
-    while (mapped < alignedSize) {
-        if (Chunks->Count >= maxChunks) {
-            st = STATUS_INSUFFICIENT_RESOURCES;
-            break;
-        }
-        ULONGLONG rem = alignedSize - mapped;
-        ULONGLONG want = (rem > maxChunk) ? maxChunk : rem;
-        PVOID raw = NULL;
-        SIZE_T allocSz = 0;
-
-        while (want >= NTASI_ISP_DART_PAGE_SIZE) {
-            allocSz = (SIZE_T)want + NTASI_ISP_DART_PAGE_SIZE;
-            raw = MmAllocateContiguousMemorySpecifyCache(allocSz, low, high, bound, MmCached);
-            if (raw)
-                break;
-            want >>= 1;
-            want &= ~(ULONGLONG)(NTASI_ISP_DART_PAGE_SIZE - 1ULL);
-        }
-        if (!raw) {
-            st = STATUS_INSUFFICIENT_RESOURCES;
-            break;
-        }
-
-        PHYSICAL_ADDRESS rawPa = MmGetPhysicalAddress(raw);
-        ULONGLONG alignedPa = T8142AlignUp((ULONGLONG)rawPa.QuadPart, NTASI_ISP_DART_PAGE_SIZE);
-        SIZE_T delta = (SIZE_T)(alignedPa - (ULONGLONG)rawPa.QuadPart);
-        RtlZeroMemory((PUCHAR)raw + delta, (SIZE_T)want);
-
-        st = T8142DartMapRange(&Device->T8142, iova + mapped, alignedPa, want, 0ULL);
-        if (!NT_SUCCESS(st)) {
-            MmFreeContiguousMemorySpecifyCache(raw, allocSz, MmCached);
-            break;
-        }
-
-        Chunks->Alloc[Chunks->Count] = raw;
-        Chunks->AllocSize[Chunks->Count] = allocSz;
-        Chunks->Count++;
-        mapped += want;
-    }
-
-    __dsb(_ARM64_BARRIER_SY);
-    Device->T8142.DartActive = prevActive;
-    if (!NT_SUCCESS(st)) {
-        if (mapped > 0ULL)
-            T8142DartUnmapRange(&Device->T8142, iova, mapped);
-        T8142FreeChunkList(Chunks);
-        (VOID)ntasi_isp_iova_free(&Device->Iova, iova);
-        return st;
-    }
-
-    if (prevActive)
-        T8142DartFlushSid0(&Device->T8142);
-
-    Surface->Iova = iova;
-    Surface->Size = alignedSize;
-    Surface->Mapped = TRUE;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS T8142SurfaceCreate(_Inout_ PNTASI_ISP_DEVICE Device,
-                                   _In_ ULONGLONG Size,
-                                   _Out_ PNTASI_ISP_SURFACE Surface)
-{
-    PHYSICAL_ADDRESS low, high, bound;
-    ULONGLONG alignedSize = T8142AlignUp(Size, NTASI_ISP_DART_PAGE_SIZE);
-    ULONGLONG iova = 0;
-    NTSTATUS st;
-
-    RtlZeroMemory(Surface, sizeof(*Surface));
-    if (alignedSize == 0ULL)
-        return STATUS_INVALID_PARAMETER;
-
-    if (ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova) != NTASI_ISP_IOVA_OK)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)((1ULL << 42) - 1ULL);
-    bound.QuadPart = 0;
-
-    SIZE_T allocSz = (SIZE_T)alignedSize + NTASI_ISP_DART_PAGE_SIZE;
-    PVOID raw = MmAllocateContiguousMemorySpecifyCache(allocSz, low, high, bound, MmCached);
-    if (!raw) {
-        (VOID)ntasi_isp_iova_free(&Device->Iova, iova);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    PHYSICAL_ADDRESS rawPa = MmGetPhysicalAddress(raw);
-    ULONGLONG alignedPa = T8142AlignUp((ULONGLONG)rawPa.QuadPart, NTASI_ISP_DART_PAGE_SIZE);
-    SIZE_T delta = (SIZE_T)(alignedPa - (ULONGLONG)rawPa.QuadPart);
-    PVOID virt = (PUCHAR)raw + delta;
-    RtlZeroMemory(virt, (SIZE_T)alignedSize);
-    __dsb(_ARM64_BARRIER_SY);
-
-    st = T8142DartMapRange(&Device->T8142, iova, alignedPa, alignedSize, 0ULL);
-    if (!NT_SUCCESS(st)) {
-        MmFreeContiguousMemorySpecifyCache(raw, allocSz, MmCached);
-        (VOID)ntasi_isp_iova_free(&Device->Iova, iova);
-        return st;
-    }
-
-    Surface->Allocation = raw;
-    Surface->AllocationSize = allocSz;
-    Surface->Virtual = virt;
-    Surface->Physical.QuadPart = (LONGLONG)alignedPa;
-    Surface->Iova = iova;
-    Surface->Size = alignedSize;
-    Surface->Mapped = TRUE;
-    return STATUS_SUCCESS;
-}
-
-static VOID T8142SurfaceDestroy(_Inout_ PNTASI_ISP_DEVICE Device,
-                                _Inout_ PNTASI_ISP_SURFACE Surface)
-{
-    if (Surface->Mapped) {
-        T8142DartUnmapRange(&Device->T8142, Surface->Iova, Surface->Size);
-        (VOID)ntasi_isp_iova_free(&Device->Iova, Surface->Iova);
-    }
-    if (Surface->Allocation) {
-        MmFreeContiguousMemorySpecifyCache(Surface->Allocation,
-                                           Surface->AllocationSize,
-                                           MmCached);
-    }
-    RtlZeroMemory(Surface, sizeof(*Surface));
-}
-
-/* ----------------------------------------------------- IPC Ring Helpers */
-
-static PUCHAR T8142RingSlot(_In_ PNTASI_ISP_DEVICE Device,
-                            _In_ const struct ntasi_isp_channel *Ch,
-                            _In_ ULONG Idx)
-{
-    return (PUCHAR)Device->IpcSurface.Virtual +
-           ntasi_isp_channel_message_offset(Ch, Idx);
-}
-
-static VOID T8142RingDoorbell(_In_ PNTASI_ISP_DEVICE Device,
-                              _In_ const struct ntasi_isp_channel *Ch)
-{
-    KeMemoryBarrier();
-    __dsb(_ARM64_BARRIER_SY);
-    T8142Wr32(Device->T8142.Mbox2, T8142_MBOX2_DOORBELL, Ch->doorbell);
-}
-
-static VOID T8142ReadMsg(_In_ PNTASI_ISP_DEVICE Device,
-                         _In_ const struct ntasi_isp_channel *Ch,
-                         _In_ ULONG Idx,
-                         _Out_ struct ntasi_isp_message *Msg)
-{
-    __dsb(_ARM64_BARRIER_SY);
-    ntasi_isp_message_decode(T8142RingSlot(Device, Ch, Idx), Msg);
-}
-
-static VOID T8142WriteMsg(_In_ PNTASI_ISP_DEVICE Device,
-                          _In_ const struct ntasi_isp_channel *Ch,
-                          _In_ ULONG Idx,
-                          _In_ const struct ntasi_isp_message *Msg)
-{
-    PUCHAR slot = T8142RingSlot(Device, Ch, Idx);
-    ntasi_isp_message_encode_tail(slot, Msg);
-    KeMemoryBarrier();
-    __dsb(_ARM64_BARRIER_SY);
-    ntasi_isp_message_encode_arg0(slot, Msg->arg[0]);
-    KeMemoryBarrier();
-    __dsb(_ARM64_BARRIER_SY);
-}
-
-static BOOLEAN T8142TxAcked(_In_ ULONGLONG SentArg0, _In_ ULONGLONG RspArg0)
-{
-    return T8142FwIova(RspArg0) == T8142FwIova(SentArg0 | NTASI_ISP_IPC_FLAG_ACK);
-}
-
-static PVOID T8142ResolveIova(_In_ PNTASI_ISP_DEVICE Device,
-                              _In_ ULONGLONG RawIova,
-                              _In_ ULONGLONG Size)
-{
-    ULONGLONG iova = T8142FwIova(RawIova);
-    const NTASI_ISP_SURFACE *surfs[5] = {
-        &Device->IpcSurface, &Device->DataSurface, &Device->ExtraSurface,
-        &Device->MetaSurface, &Device->CapMetaSurface
-    };
-    for (ULONG i = 0; i < RTL_NUMBER_OF(surfs); ++i) {
-        if (surfs[i]->Virtual && iova >= surfs[i]->Iova &&
-            iova - surfs[i]->Iova < surfs[i]->Size &&
-            Size <= surfs[i]->Size - (iova - surfs[i]->Iova))
-            return (PUCHAR)surfs[i]->Virtual + (iova - surfs[i]->Iova);
-    }
-    for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
-        const NTASI_ISP_SURFACE *sf = &Device->SharedSurface[i];
-        if (sf->Virtual && iova >= sf->Iova &&
-            iova - sf->Iova < sf->Size &&
-            Size <= sf->Size - (iova - sf->Iova))
-            return (PUCHAR)sf->Virtual + (iova - sf->Iova);
-    }
-    return NULL;
-}
-
-static VOID T8142HandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
-                                    _In_ const struct ntasi_isp_message *Req,
-                                    _Out_ struct ntasi_isp_message *Rsp)
-{
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
-
-    if (Req->arg[0] != 0ULL) {
-        /* Free notification: acknowledge without unmapping until teardown */
-        ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
-        return;
-    }
-
-    ULONGLONG reqSize = Req->arg[1];
-    ULONGLONG reqType = Req->arg[2];
-
-    if (reqSize == 0ULL || reqSize > (512ULL * 1024ULL * 1024ULL) ||
-        Device->SharedSurfaceCount >= NTASI_ISP_SHARED_SURFACES_MAX) {
-        T8142LogStr(s, "SM_REFUSE t=0x"); T8142LogHex(s, reqType);
-        T8142LogStr(s, " sz=0x"); T8142LogHex(s, reqSize);
-        T8142LogStr(s, " cnt=0x"); T8142LogHex(s, Device->SharedSurfaceCount);
-        T8142LogStr(s, "\n");
-        NTASI_ISP_ERR("T8142 SHAREDMALLOC refused size=0x%I64x count=%lu",
-                      reqSize, Device->SharedSurfaceCount);
-        ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
-        return;
-    }
-
-    ULONG idx = Device->SharedSurfaceCount;
-    NTASI_ISP_SURFACE surf;
-    NTSTATUS st;
-    BOOLEAN needsCpuVa = (reqType == 0x4c4f47ULL) ||
-                         (reqType == 0x4d495343ULL && reqSize <= 0x100000ULL) ||
-                         (reqSize <= 0x100000ULL);
-    if (needsCpuVa)
-        st = T8142SurfaceCreate(Device, reqSize, &surf);
-    else
-        st = T8142SurfaceCreateChunked(Device, reqSize, &surf, &s->SharedChunks[idx]);
-    if (!NT_SUCCESS(st)) {
-        T8142LogStr(s, "SM_FAIL t=0x"); T8142LogHex(s, reqType);
-        T8142LogStr(s, " sz=0x"); T8142LogHex(s, reqSize);
-        T8142LogStr(s, " st=0x"); T8142LogHex(s, (ULONG)st);
-        T8142LogStr(s, "\n");
-        NTASI_ISP_ERR("T8142 SHAREDMALLOC alloc 0x%I64x failed 0x%08lx", reqSize, st);
-        ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
-        return;
-    }
-
-    Device->SharedSurface[idx] = surf;
-    Device->SharedSurfaceCount++;
-    if (reqType == 0x4c4f47ULL) { /* "LOG" */
-        s->LogVirt = surf.Virtual;
-        s->LogIova = surf.Iova;
-        s->LogSize = surf.Size;
-    } else if (reqType == 0x4d495343ULL && surf.Size == 0xc000ULL) { /* "MISC" 0xc000 */
-        s->BtVirt = surf.Virtual;
-        s->BtIova = surf.Iova;
-        s->BtSize = surf.Size;
-    }
-
-    ntasi_isp_sm_reply_allocated(Rsp, surf.Iova);
-    T8142LogStr(s, "SM t=0x"); T8142LogHex(s, reqType);
-    T8142LogStr(s, " sz=0x"); T8142LogHex(s, surf.Size);
-    T8142LogStr(s, " -> 0x"); T8142LogHex(s, surf.Iova);
-    T8142LogStr(s, "\n");
-    NTASI_ISP_INFO("T8142 SHAREDMALLOC type=0x%I64x sz=0x%I64x -> iova=0x%I64x",
-                   reqType, surf.Size, surf.Iova);
-}
-
-static VOID T8142HandleBufReturn(_Inout_ PNTASI_ISP_DEVICE Device,
-                                 _In_ const struct ntasi_isp_message *Req,
-                                 _Out_ struct ntasi_isp_message *Rsp)
-{
-    ntasi_isp_stream_bt_reply(Rsp, Req->arg[0]);
-
-    if (!Device->SurfacesAllocated)
-        return;
-
-    ULONGLONG declared = Req->arg[1];
-    const uint8_t *list = (const uint8_t *)T8142ResolveIova(Device, Req->arg[0], declared);
-    if (!list) {
-        Device->Telemetry.ReturnsUnmatched++;
-        return;
-    }
-
-    uint64_t type = 0, count = 0;
-    if (!ntasi_isp_buflist_read_header(list, (size_t)declared, &type, &count) ||
-        !ntasi_isp_buflist_return_is_sane(declared, count, declared)) {
-        Device->Telemetry.ReturnsUnmatched++;
-        return;
-    }
-
-    AppleIspAdvancePhase(Device, NtasiIspPhaseFirstBufferReturned);
-    BOOLEAN rendered = ntasi_isp_stream_return_is_rendered(Req->arg[2]) ? TRUE : FALSE;
-    if (rendered)
-        AppleIspAdvancePhase(Device, NtasiIspPhaseFirstFrameRendered);
-
-    BOOLEAN woke = FALSE;
-    KIRQL irql;
-    for (uint64_t i = 0; i < count; ++i) {
-        struct ntasi_isp_buflist_entry entry;
-        if (!ntasi_isp_buflist_read_entry(list, (size_t)declared, (uint32_t)i, &entry))
-            break;
-
-        Device->Telemetry.BuffersReturned++;
-
-        if (entry.pool_type == H17_POOL_META) {
-            uint32_t idx = ntasi_isp_stream_find_slot(Device->MetaSlot,
-                                                      NTASI_ISP_META_BUFFERS,
-                                                      entry.iova[0]);
-            if (idx == NTASI_ISP_STREAM_NO_SLOT) {
-                Device->Telemetry.ReturnsUnmatched++;
-                continue;
-            }
-            KeAcquireSpinLock(&Device->StateLock, &irql);
-            Device->MetaSlot[idx].submitted = false;
-            KeReleaseSpinLock(&Device->StateLock, irql);
-            woke = TRUE;
-            continue;
-        }
-
-        if (entry.pool_type == H17_BUFLIST_POOL_CAPMETA) {
-            uint32_t idx = ntasi_isp_stream_find_slot(Device->CapMetaSlot,
-                                                      NTASI_ISP_T8142_CAPMETA_BUFFERS,
-                                                      entry.iova[0]);
-            if (idx == NTASI_ISP_STREAM_NO_SLOT) {
-                Device->Telemetry.ReturnsUnmatched++;
-                continue;
-            }
-            KeAcquireSpinLock(&Device->StateLock, &irql);
-            Device->CapMetaSlot[idx].submitted = false;
-            KeReleaseSpinLock(&Device->StateLock, irql);
-            woke = TRUE;
-            continue;
-        }
-
-        /* Rendered frame buffer */
-        uint32_t idx = ntasi_isp_stream_find_slot(Device->FrameSlot,
-                                                  NTASI_ISP_FRAME_BUFFERS,
-                                                  entry.iova[0]);
-        if (idx == NTASI_ISP_STREAM_NO_SLOT) {
-            Device->Telemetry.ReturnsUnmatched++;
-            continue;
-        }
-
-        if (!rendered) {
-            KeAcquireSpinLock(&Device->StateLock, &irql);
-            Device->FrameSlot[idx].submitted = false;
-            Device->FrameSlot[idx].held = false;
-            KeReleaseSpinLock(&Device->StateLock, irql);
-            Device->Telemetry.FramesDropped++;
-            woke = TRUE;
-            continue;
-        }
-
-        Device->Telemetry.FramesRendered++;
-
-        /* Sample Y-plane luma stats */
-        if (Device->Frame[idx].Virtual) {
-            struct ntasi_isp_luma_stats stats;
-            if (ntasi_isp_frame_luma_stats((const uint8_t *)Device->Frame[idx].Virtual,
-                                           (size_t)Device->Frame[idx].Size,
-                                           Device->Geometry.width,
-                                           Device->Geometry.height,
-                                           Device->Geometry.stride[0],
-                                           16u, &stats)) {
-                Device->Telemetry.LumaValid = 1u;
-                Device->Telemetry.LumaMean = stats.mean;
-                Device->Telemetry.LumaMin = stats.min;
-                Device->Telemetry.LumaMax = stats.max;
-            }
-        }
-
-        KeAcquireSpinLock(&Device->StateLock, &irql);
-        Device->FrameSlot[idx].submitted = false;
-        if (Device->ReadyCount < NTASI_ISP_FRAME_BUFFERS) {
-            Device->FrameSlot[idx].held = true;
-            Device->ReadyQueue[(Device->ReadyHead + Device->ReadyCount) %
-                               NTASI_ISP_FRAME_BUFFERS] = idx;
-            Device->ReadyCount++;
-            KeReleaseSpinLock(&Device->StateLock, irql);
-        } else {
-            Device->FrameSlot[idx].held = false;
-            KeReleaseSpinLock(&Device->StateLock, irql);
-            Device->Telemetry.FramesDropped++;
-        }
-        woke = TRUE;
-    }
-
-    if (declared >= NTASI_ISP_BUFEXC_STAT_SIZE) {
-        struct ntasi_isp_bufexc_stat stat;
-        if (ntasi_isp_bufexc_stat_decode(list, (size_t)declared, &stat)) {
-            Device->Telemetry.BesWidth = stat.bes_width;
-            Device->Telemetry.BesHeight = stat.bes_height;
-        }
-    }
-
-    if (woke) {
-        InterlockedExchange(&Device->ResubmitPending, 1);
-        if (Device->CapturePin != NULL)
-            (VOID)KsPinAttemptProcessing(Device->CapturePin, TRUE);
-    }
-}
-
-static BOOLEAN T8142DrainChannel(_Inout_ PNTASI_ISP_DEVICE Device,
-                                 _In_ enum ntasi_isp_chan_role Role)
-{
-    ULONG idx = Device->Channels.role_index[Role];
-    if (idx >= Device->Channels.count)
-        return FALSE;
-
-    struct ntasi_isp_channel *ch = &Device->Channels.channels[idx];
-    BOOLEAN handledAny = FALSE;
-
-    for (ULONG guard = 0; guard < ch->num; ++guard) {
-        struct ntasi_isp_message req, rsp;
-        T8142ReadMsg(Device, ch, ch->cursor, &req);
-        if (ntasi_isp_message_rx_done(req.arg[0]))
-            break;
-
-        RtlZeroMemory(&rsp, sizeof(rsp));
-        switch (Role) {
-        case NTASI_ISP_CHAN_TERMINAL: {
-            ULONGLONG logIova = T8142FwIova(req.arg[0] & ~0x3ULL);
-            ULONGLONG logLen = req.arg[1];
-            if (logLen > 512ULL)
-                logLen = 512ULL;
-            if (logIova && logLen) {
-                const CHAR *line = (const CHAR *)T8142ResolveIova(Device, logIova, logLen);
-                if (line)
-                    T8142AppendLog(&Device->T8142, line, (ULONG)logLen);
-            }
-            ntasi_isp_tm_reply(&rsp);
-            break;
-        }
-        case NTASI_ISP_CHAN_SHAREDMALLOC:
-            T8142HandleSharedMalloc(Device, &req, &rsp);
-            break;
-        case NTASI_ISP_CHAN_BUF_T2H:
-            T8142HandleBufReturn(Device, &req, &rsp);
-            break;
-        default:
-            ntasi_isp_sm_reply_ack(&rsp, req.arg[0]);
-            break;
-        }
-
-        T8142WriteMsg(Device, ch, ch->cursor, &rsp);
-        T8142RingDoorbell(Device, ch);
-        ch->cursor = ntasi_isp_channel_next_cursor(ch->cursor, ch->num);
-        handledAny = TRUE;
-    }
-
-    return handledAny;
-}
-
-VOID AppleIspT8142ServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
-{
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
-
-    PAGED_CODE();
-
-    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
-
-    /* Acknowledge any pending mailbox interrupt in polled mode (matches apple_isp_isr) */
-    if (s->Mbox && s->Mbox2) {
-        ULONG pending = T8142Rd32(s->Mbox, T8142_MBOX_IRQ_INT);
-        if (pending != 0u)
-            T8142Wr32(s->Mbox2, T8142_MBOX2_ACK, pending);
-    }
-
-    /* Service SHAREDMALLOC, TERMINAL, BUF_T2H by role regardless of chan->type */
-    for (ULONG pass = 0; pass < 4u; ++pass) {
-        BOOLEAN more = FALSE;
-        more |= T8142DrainChannel(Device, NTASI_ISP_CHAN_SHAREDMALLOC);
-        more |= T8142DrainChannel(Device, NTASI_ISP_CHAN_TERMINAL);
-        more |= T8142DrainChannel(Device, NTASI_ISP_CHAN_BUF_T2H);
-        if (!more)
-            break;
-    }
-
-    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
-}
-
-NTSTATUS AppleIspT8142CommandSend(_Inout_ PNTASI_ISP_DEVICE Device,
-                                  _In_ ULONG InSize,
-                                  _In_ ULONG OutSize)
-{
-    const struct ntasi_isp_channel *chan =
-        ntasi_isp_channel_for_role(&Device->Channels, NTASI_ISP_CHAN_IO);
-    if (!chan)
-        return STATUS_DEVICE_NOT_READY;
-    if (InSize == 0u || InSize > Device->Layout.cmd_space || OutSize > Device->Layout.cmd_space)
-        return STATUS_INVALID_PARAMETER;
-
-    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
-
-    struct ntasi_isp_channel *mut =
-        &Device->Channels.channels[Device->Channels.role_index[NTASI_ISP_CHAN_IO]];
-    ULONG slot = mut->cursor;
-
-    /* Record opcode for failure diagnostics */
-    if (InSize >= 8u && Device->CommandBlock) {
-        ULONG hi = (ULONG)Device->CommandBlock[4] |
-                   ((ULONG)Device->CommandBlock[5] << 8) |
-                   ((ULONG)Device->CommandBlock[6] << 16) |
-                   ((ULONG)Device->CommandBlock[7] << 24);
-        Device->T8142.LastCispOpcode = hi;
-    }
-
-    struct ntasi_isp_message req, rsp;
-    ntasi_isp_cisp_request(&req, Device->CommandIova, InSize, OutSize);
-    T8142WriteMsg(Device, mut, slot, &req);
-    T8142RingDoorbell(Device, mut);
-
-    NTSTATUS status = STATUS_IO_TIMEOUT;
-    ULONGLONG start100ns = KeQueryInterruptTime();
-    ULONGLONG deadline100ns = start100ns + (ULONGLONG)NTASI_ISP_CISP_TIMEOUT_MS * 10000ULL;
-    ULONG spins = 0;
-    for (;;) {
-        T8142ReadMsg(Device, mut, slot, &rsp);
-        if (T8142TxAcked(req.arg[0], rsp.arg[0])) {
-            status = STATUS_SUCCESS;
-            break;
-        }
-        AppleIspT8142ServiceChannels(Device);
-        if (Device->T8142.LastCispOpcode == NTASI_ISP_CMD_CH_START)
-            AppleIspT8142WdtKick(Device);
-        if (KeQueryInterruptTime() >= deadline100ns)
-            break;
-        if (spins < 10u) {
-            KeStallExecutionProcessor(200u);
-            spins++;
-        } else {
-            AppleIspDelayMs(1);
-        }
-    }
-
-    if (NT_SUCCESS(status)) {
-        mut->cursor = ntasi_isp_channel_next_cursor(mut->cursor, mut->num);
-    } else {
-        APPLE_ISP_T8142_STATE *s = &Device->T8142;
-        Device->Telemetry.CommandTimeouts++;
-        T8142DartCaptureErrors(s);
-        T8142LogStr(s, "CISP_TO op=0x"); T8142LogHex(s, s->LastCispOpcode);
-        T8142LogStr(s, " req0=0x"); T8142LogHex(s, req.arg[0]);
-        T8142LogStr(s, " rsp0=0x"); T8142LogHex(s, rsp.arg[0]);
-        T8142LogStr(s, " db=0x"); T8142LogHex(s, mut->doorbell);
-        T8142LogStr(s, " mbox=0x"); T8142LogHex(s, T8142Rd32(s->Mbox, T8142_MBOX_IRQ_INT));
-        T8142LogStr(s, " st=0x"); T8142LogHex(s, T8142Rd32(s->Coproc, T8142_COPROC_STATUS));
-        T8142LogStr(s, " derr=0x"); T8142LogHex(s, s->DartErr[0]);
-        T8142LogStr(s, "/0x"); T8142LogHex(s, s->DartErr[1]);
-        T8142LogStr(s, "/0x"); T8142LogHex(s, s->DartErr[2]);
-        T8142LogStr(s, "\n");
-        NTASI_ISP_ERR("T8142 CISP cmd 0x%04lx timed out (in=%lu out=%lu)",
-                      s->LastCispOpcode, InSize, OutSize);
-    }
-
-    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
-    return status;
-}
-
-/* ----------------------------------------------------- 3-Stage H17 Boot */
-
-static NTSTATUS T8142PollGpio(_In_ PUCHAR Gpio, _In_ ULONG Idx, _In_ ULONG Want, _In_ ULONG Ms)
-{
-    for (ULONG i = 0; i < Ms; ++i) {
-        if (T8142Rd32(Gpio, Idx * 4u) == Want)
-            return STATUS_SUCCESS;
-        AppleIspDelayMs(1);
-    }
-    NTASI_ISP_ERR("T8142 gpio[%lu]=0x%08lx want=0x%08lx", Idx, T8142Rd32(Gpio, Idx * 4u), Want);
-    return STATUS_IO_TIMEOUT;
-}
 
 static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
     NTSTATUS st;
 
     /* 1. Raise isp_sys first (DART lives inside isp_sys) */
-    st = T8142PmgrSet(s->Pmgr, T8142_PS_ISP_SYS, NTASI_ISP_PMGR_PS_ACTIVE);
+    st = AppleIspDirectPmgrSet("T8142", s->Pmgr, T8142_PS_ISP_SYS, NTASI_ISP_PMGR_PS_ACTIVE);
     if (!NT_SUCCESS(st))
         return st;
     s->PmgrSysUp = TRUE;
@@ -1537,7 +668,7 @@ static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* 3. Raise remaining 7 T8142 ISP PMGR domains in parent-first order */
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_T8142SubDomains); ++i) {
-        st = T8142PmgrSet(s->Pmgr, g_T8142SubDomains[i], NTASI_ISP_PMGR_PS_ACTIVE);
+        st = AppleIspDirectPmgrSet("T8142", s->Pmgr, g_T8142SubDomains[i], NTASI_ISP_PMGR_PS_ACTIVE);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -1548,10 +679,10 @@ static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
     T8142ProgramDapf(s);
 
     /* 4. ISP17a coprocessor reset (Linux isp_reset_coproc_t8140) */
-    T8142Wr32(s->Coproc, T8142_COPROC_EDPRCR, 2u);
+    AppleIspWr32(s->Coproc, T8142_COPROC_EDPRCR, 2u);
     BOOLEAN cleared = FALSE;
     for (ULONG i = 0; i < 100u; ++i) {
-        if ((T8142Rd32(s->Coproc, T8142_COPROC_EDPRCR) & 2u) == 0u) {
+        if ((AppleIspRd32(s->Coproc, T8142_COPROC_EDPRCR) & 2u) == 0u) {
             cleared = TRUE;
             break;
         }
@@ -1563,45 +694,45 @@ static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
     }
     AppleIspDelayMs(50);
 
-    T8142Wr32(s->Coproc, T8142_COPROC_FABRIC_0, 0xffffffffu);
-    T8142Wr32(s->Coproc, T8142_COPROC_FABRIC_1, 0xffffffffu);
-    T8142Wr32(s->Coproc, T8142_COPROC_FABRIC_2, 0xffffffffu);
-    T8142Wr32(s->Coproc, T8142_COPROC_FABRIC_3, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_FABRIC_0, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_FABRIC_1, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_FABRIC_2, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_FABRIC_3, 0xffffffffu);
 
-    T8142Wr32(s->Coproc, T8142_COPROC_IRQ_MASK_0, 0xffffffffu);
-    T8142Wr32(s->Coproc, T8142_COPROC_IRQ_MASK_1, 0xffffffffu);
-    T8142Wr32(s->Coproc, T8142_COPROC_IRQ_MASK_2, 0xffffffffu);
-    T8142Wr32(s->Coproc, T8142_COPROC_IRQ_MASK_3, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_IRQ_MASK_0, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_IRQ_MASK_1, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_IRQ_MASK_2, 0xffffffffu);
+    AppleIspWr32(s->Coproc, T8142_COPROC_IRQ_MASK_3, 0xffffffffu);
 
     for (ULONG i = 0; i < 8u; ++i) {
-        (VOID)T8142Rd32(s->Coproc, T8142_COPROC_RESET_ACK_0);
-        (VOID)T8142Rd32(s->Coproc, T8142_COPROC_RESET_ACK_1);
+        (VOID)AppleIspRd32(s->Coproc, T8142_COPROC_RESET_ACK_0);
+        (VOID)AppleIspRd32(s->Coproc, T8142_COPROC_RESET_ACK_1);
     }
     AppleIspDelayMs(50);
     AppleIspAdvancePhase(Device, NtasiIspPhaseCoprocReset);
 
     /* Preserve/restore RVBAR across cold restarts */
-    ULONGLONG rvbar = T8142Rd64(s->Coproc, T8142_COPROC_RVBAR);
+    ULONGLONG rvbar = AppleIspRd64(s->Coproc, T8142_COPROC_RVBAR);
     if (s->SavedRvbar == 0ULL) {
         s->SavedRvbar = rvbar & ~1ULL;
         if (s->SavedRvbar == 0ULL)
             s->SavedRvbar = s->Adt.IspText.Remap;
     }
     if ((rvbar & 1ULL) == 0ULL && s->SavedRvbar != 0ULL) {
-        T8142Wr64(s->Coproc, T8142_COPROC_RVBAR, s->SavedRvbar | 1ULL);
+        AppleIspWr64(s->Coproc, T8142_COPROC_RVBAR, s->SavedRvbar | 1ULL);
     }
 
     /* 5. Scratch handshake (boot_mode = 1 in GPIO[6], mbox[0x08] = 0, CONTROL = 0 -> 0x10) */
     for (ULONG i = 0; i < 8u; ++i)
-        T8142Wr32(s->Gpio, i * 4u, (i == 6u) ? 1u : 0u);
-    T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE, 0u);
+        AppleIspWr32(s->Gpio, i * 4u, (i == 6u) ? 1u : 0u);
+    AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE, 0u);
 
-    T8142Wr32(s->Coproc, T8142_COPROC_CONTROL, 0u);
+    AppleIspWr32(s->Coproc, T8142_COPROC_CONTROL, 0u);
     __dsb(_ARM64_BARRIER_SY);
-    T8142Wr32(s->Coproc, T8142_COPROC_CONTROL, T8142_COPROC_START);
+    AppleIspWr32(s->Coproc, T8142_COPROC_CONTROL, T8142_COPROC_START);
     s->CoprocStarted = TRUE;
 
-    st = T8142PollGpio(s->Gpio, 7u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+    st = AppleIspDirectPollGpio("T8142", s->Gpio, 7u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
     if (!NT_SUCCESS(st)) {
         T8142DartCaptureErrors(s);
         return st;
@@ -1614,13 +745,13 @@ static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
 
 static NTSTATUS T8142Stage2(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
     NTSTATUS st;
 
-    ULONG numChans   = T8142Rd32(s->Gpio, 0u * 4u);
-    ULONG argsOffset = T8142Rd32(s->Gpio, 1u * 4u);
-    ULONG descFlags  = T8142Rd32(s->Gpio, 2u * 4u);
-    ULONG extraSize  = T8142Rd32(s->Gpio, 3u * 4u);
+    ULONG numChans   = AppleIspRd32(s->Gpio, 0u * 4u);
+    ULONG argsOffset = AppleIspRd32(s->Gpio, 1u * 4u);
+    ULONG descFlags  = AppleIspRd32(s->Gpio, 2u * 4u);
+    ULONG extraSize  = AppleIspRd32(s->Gpio, 3u * 4u);
 
     Device->Telemetry.ChannelCount = numChans;
     Device->Telemetry.ChannelCountExpected = (numChans == 7u) ? 1u : 0u;
@@ -1633,13 +764,13 @@ static NTSTATUS T8142Stage2(_Inout_ PNTASI_ISP_DEVICE Device)
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
-    st = T8142SurfaceCreate(Device, NTASI_ISP_FIRMWARE_IPC_SIZE, &Device->IpcSurface);
+    st = AppleIspDirectSurfaceCreate(Device, NTASI_ISP_FIRMWARE_IPC_SIZE, &Device->IpcSurface);
     if (!NT_SUCCESS(st))
         return st;
-    st = T8142SurfaceCreate(Device, NTASI_ISP_FIRMWARE_DATA_SIZE, &Device->DataSurface);
+    st = AppleIspDirectSurfaceCreate(Device, NTASI_ISP_FIRMWARE_DATA_SIZE, &Device->DataSurface);
     if (!NT_SUCCESS(st))
         return st;
-    st = T8142SurfaceCreateChunked(Device, extraSize, &Device->ExtraSurface, &s->ExtraChunks);
+    st = AppleIspDirectSurfaceCreateChunked(Device, extraSize, &Device->ExtraSurface, &s->ExtraChunks);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -1665,23 +796,23 @@ static NTSTATUS T8142Stage2(_Inout_ PNTASI_ISP_DEVICE Device)
     /* Populate struct isp_firmware_bootargs_h16 (0x290 bytes, Linux isp-fw.c:663) */
     PUCHAR ba = (PUCHAR)Device->IpcSurface.Virtual + argsOffInSurf;
     RtlZeroMemory(ba, H17_BOOTARGS_SIZE);
-    T8142Put64(ba + 0x08u, Device->IpcSurface.Iova);
-    T8142Put64(ba + 0x10u, NTASI_ISP_T8142_HEAP_TOP & 0xffffffffULL);
-    T8142Put64(ba + 0x18u, NTASI_ISP_T8142_SHARED_SIZE);
-    T8142Put64(ba + 0x20u, Device->ExtraSurface.Iova);
-    T8142Put64(ba + 0x28u, Device->ExtraSurface.Size);
-    T8142Put32(ba + 0x30u, s->Adt.IspPlatformId);
-    T8142Put64(ba + 0x50u, (ULONGLONG)argsOffset + 1ULL); /* ipc_queue_size */
-    T8142Put32(ba + 0x68u, 0x40u);                        /* unk_68 */
+    AppleIspPut64(ba + 0x08u, Device->IpcSurface.Iova);
+    AppleIspPut64(ba + 0x10u, NTASI_ISP_T8142_HEAP_TOP & 0xffffffffULL);
+    AppleIspPut64(ba + 0x18u, NTASI_ISP_T8142_SHARED_SIZE);
+    AppleIspPut64(ba + 0x20u, Device->ExtraSurface.Iova);
+    AppleIspPut64(ba + 0x28u, Device->ExtraSurface.Size);
+    AppleIspPut32(ba + 0x30u, s->Adt.IspPlatformId);
+    AppleIspPut64(ba + 0x50u, (ULONGLONG)argsOffset + 1ULL); /* ipc_queue_size */
+    AppleIspPut32(ba + 0x68u, 0x40u);                        /* unk_68 */
     ba[0x70u + 0xb0u] = 1u;                               /* no_optical_card_id */
     __dsb(_ARM64_BARRIER_SY);
 
-    T8142Wr32(s->Gpio, 0u * 4u, (ULONG)(Device->Layout.args_iova & 0xffffffffULL));
-    T8142Wr32(s->Gpio, 1u * 4u, (ULONG)(Device->Layout.args_iova >> 32));
+    AppleIspWr32(s->Gpio, 0u * 4u, (ULONG)(Device->Layout.args_iova & 0xffffffffULL));
+    AppleIspWr32(s->Gpio, 1u * 4u, (ULONG)(Device->Layout.args_iova >> 32));
     __dsb(_ARM64_BARRIER_SY);
-    T8142Wr32(s->Gpio, 7u * 4u, NTASI_ISP_FW_MAGIC_REQUEST);
+    AppleIspWr32(s->Gpio, 7u * 4u, NTASI_ISP_FW_MAGIC_REQUEST);
 
-    st = T8142PollGpio(s->Gpio, 7u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+    st = AppleIspDirectPollGpio("T8142", s->Gpio, 7u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
     if (!NT_SUCCESS(st)) {
         T8142DartCaptureErrors(s);
         return st;
@@ -1693,10 +824,10 @@ static NTSTATUS T8142Stage2(_Inout_ PNTASI_ISP_DEVICE Device)
 
 static NTSTATUS T8142Stage3(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
-    ULONGLONG rawTable = (ULONGLONG)T8142Rd32(s->Gpio, 0u * 4u) |
-                         ((ULONGLONG)T8142Rd32(s->Gpio, 1u * 4u) << 32);
+    ULONGLONG rawTable = (ULONGLONG)AppleIspRd32(s->Gpio, 0u * 4u) |
+                         ((ULONGLONG)AppleIspRd32(s->Gpio, 1u * 4u) << 32);
     ULONGLONG tableIova = T8142FwIova(rawTable);
     ULONGLONG tableSize = (ULONGLONG)Device->Telemetry.ChannelCount * NTASI_ISP_CHAN_DESC_SIZE;
 
@@ -1719,7 +850,7 @@ static NTSTATUS T8142Stage3(_Inout_ PNTASI_ISP_DEVICE Device)
                           ((ULONGLONG)desc[0x52] << 16) | ((ULONGLONG)desc[0x53] << 24) |
                           ((ULONGLONG)desc[0x54] << 32) | ((ULONGLONG)desc[0x55] << 40) |
                           ((ULONGLONG)desc[0x56] << 48) | ((ULONGLONG)desc[0x57] << 56);
-        T8142Put64(desc + 0x50u, T8142FwIova(ciova));
+        AppleIspPut64(desc + 0x50u, T8142FwIova(ciova));
     }
 
     int parsed = ntasi_isp_channel_table_parse(
@@ -1735,12 +866,12 @@ static NTSTATUS T8142Stage3(_Inout_ PNTASI_ISP_DEVICE Device)
     /* Log resolved channels for diagnostics */
     for (ULONG i = 0; i < Device->Channels.count; ++i) {
         const struct ntasi_isp_channel *ch = &Device->Channels.channels[i];
-        T8142LogStr(s, "CH "); T8142LogStr(s, ch->name);
-        T8142LogStr(s, " t="); T8142LogHex(s, ch->type);
-        T8142LogStr(s, " s="); T8142LogHex(s, ch->src);
-        T8142LogStr(s, " n="); T8142LogHex(s, ch->num);
-        T8142LogStr(s, " iova=0x"); T8142LogHex(s, ch->iova);
-        T8142LogStr(s, "\n");
+        AppleIspDirectLogStr(s, "CH "); AppleIspDirectLogStr(s, ch->name);
+        AppleIspDirectLogStr(s, " t="); AppleIspDirectLogHex(s, ch->type);
+        AppleIspDirectLogStr(s, " s="); AppleIspDirectLogHex(s, ch->src);
+        AppleIspDirectLogStr(s, " n="); AppleIspDirectLogHex(s, ch->num);
+        AppleIspDirectLogStr(s, " iova=0x"); AppleIspDirectLogHex(s, ch->iova);
+        AppleIspDirectLogStr(s, "\n");
     }
 
     /* Pre-ACK every slot of every COMMAND ring */
@@ -1749,26 +880,26 @@ static NTSTATUS T8142Stage3(_Inout_ PNTASI_ISP_DEVICE Device)
         if (ch->type != NTASI_ISP_IPC_CHAN_TYPE_COMMAND)
             continue;
         for (ULONG j = 0; j < ch->num; ++j) {
-            PUCHAR slot = T8142RingSlot(Device, ch, j);
+            PUCHAR slot = AppleIspDirectRingSlot(Device, ch, j);
             RtlZeroMemory(slot, NTASI_ISP_IPC_MESSAGE_SIZE);
             ntasi_isp_message_encode_arg0(slot, NTASI_ISP_IPC_FLAG_ACK);
         }
     }
     __dsb(_ARM64_BARRIER_SY);
 
-    T8142Wr32(s->Gpio, 3u * 4u, NTASI_ISP_FW_MAGIC_ALIVE);
-    NTSTATUS st = T8142PollGpio(s->Gpio, 3u, 0u, 2000u);
+    AppleIspWr32(s->Gpio, 3u * 4u, NTASI_ISP_FW_MAGIC_ALIVE);
+    NTSTATUS st = AppleIspDirectPollGpio("T8142", s->Gpio, 3u, 0u, 2000u);
     if (!NT_SUCCESS(st)) {
         T8142DartCaptureErrors(s);
-        T8142AppendLog(s, "STAGE3_TIMEOUT\n", 15u);
+        AppleIspDirectLogAppend(s, "STAGE3_TIMEOUT\n", 15u);
         return st;
     }
 
     /* Enable T8142 mailbox IRQ routing */
-    T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE,  0xfu);
-    T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE1, T8142_MBOX_IRQ_ENABLE1_VAL);
-    T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE2, T8142_MBOX_IRQ_ENABLE2_VAL);
-    T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ROUTE,   T8142_MBOX_IRQ_ROUTE_VAL);
+    AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE,  0xfu);
+    AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE1, T8142_MBOX_IRQ_ENABLE1_VAL);
+    AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE2, T8142_MBOX_IRQ_ENABLE2_VAL);
+    AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ROUTE,   T8142_MBOX_IRQ_ROUTE_VAL);
 
     AppleIspAdvancePhase(Device, NtasiIspPhaseChannelsResolved);
     return STATUS_SUCCESS;
@@ -1785,17 +916,17 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* 1. PRINT_ENABLE(1) (INOUT 0xc) */
     len = ntasi_isp_cmd_print_enable(blk, spc, 1u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 2. SET_DSID_CLR_MULTI_BC (0x3206): count=1, range=0x2fc, base=0x220116000 */
     RtlZeroMemory(blk, 0x18u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_SET_DSID_MULTI_BC));
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_SET_DSID_MULTI_BC));
     blk[0x08u] = 1u;
-    T8142Put32(blk + 0x0cu, T8142_DSID_CLR_RANGE0);
-    T8142Put64(blk + 0x10u, T8142_DSID_CLR_BASE0);
-    st = AppleIspT8142CommandSend(Device, 0x18u, 0u);
+    AppleIspPut32(blk + 0x0cu, T8142_DSID_CLR_RANGE0);
+    AppleIspPut64(blk + 0x10u, T8142_DSID_CLR_BASE0);
+    st = AppleIspDirectCommandSend(Device, 0x18u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -1803,13 +934,13 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
     len = ntasi_isp_cmd_pmp_ctrl_set(blk, spc,
                                      T8142_CLOCK_SCRATCH, 0ULL, 0u, 8u,
                                      T8142_BANDWIDTH_SCRATCH, 0ULL, 0u, 8u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 4. START(0) */
     len = ntasi_isp_cmd_start(blk, spc, 0u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -1817,7 +948,7 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* 5. CONFIG_GET */
     len = ntasi_isp_cmd_config_get(blk, spc);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
     if (!NT_SUCCESS(st))
         return st;
     struct ntasi_isp_config_get_result cfg;
@@ -1827,9 +958,9 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* 6. CH_INFO_GET (H17 0x190-byte form) */
     RtlZeroMemory(blk, H17_CH_INFO_SIZE);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_INFO_GET));
-    T8142Put32(blk + 0x08u, 0u);
-    st = AppleIspT8142CommandSend(Device, H17_CH_INFO_SIZE, H17_CH_INFO_SIZE);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_INFO_GET));
+    AppleIspPut32(blk + 0x08u, 0u);
+    st = AppleIspDirectCommandSend(Device, H17_CH_INFO_SIZE, H17_CH_INFO_SIZE);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -1847,11 +978,11 @@ static NTSTATUS T8142StartAndIdentify(_Inout_ PNTASI_ISP_DEVICE Device)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AppleIspT8142Bring(_Inout_ PNTASI_ISP_DEVICE Device)
+static NTSTATUS AppleIspT8142Bring(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     NTSTATUS st;
 
-    st = T8142LoadAdtAndSnapshot(Device);
+    st = AppleIspDirectLoadAdtAndSnapshot(Device);
     if (!NT_SUCCESS(st))
         goto fail;
 
@@ -1886,7 +1017,7 @@ fail:
 
 /* ----------------------------------------------------- H17 IMX958 Capture Config */
 
-NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
+static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
                                        _In_ ULONG ModeIndex)
 {
     const struct ntasi_isp_mode *mode = &ntasi_isp_j414s_modes[ModeIndex];
@@ -1936,22 +1067,22 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
 
     /* 1. FLICKER_SENSOR_SET(0) (INOUT 0xc on H17 NV12) */
     len = ntasi_isp_cmd_flicker_sensor_set(blk, spc, 0u);
-    (VOID)AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
+    (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
 
     /* 2. Load optional user-extracted IMX958 setfile from disk (INOUT on H17) */
     if (Device->Telemetry.SensorVersion == NTASI_ISP_T8142_SENSOR_IMX958 &&
         Device->DataSurface.Virtual &&
         Device->DataSurface.Size >= NTASI_ISP_SETFILE_MIN_SIZE) {
         ULONG setfileSize = 0u;
-        st = AppleIspT8142ReadSetfileFromDisk(Device, &setfileSize);
+        st = AppleIspDirectReadSetfileFromDisk(Device, g_T8142Imx958SetfilePaths, RTL_NUMBER_OF(g_T8142Imx958SetfilePaths), T8142SetfileValidate, T8142SetfileFixup, &setfileSize);
         if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_SETFILE_MIN_SIZE) {
             __dsb(_ARM64_BARRIER_SY);
             RtlZeroMemory(blk, 0x18u);
-            T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));
-            T8142Put32(blk + 0x08u, 0u);
-            T8142Put64(blk + 0x0cu, Device->DataSurface.Iova);
-            T8142Put32(blk + 0x14u, setfileSize);
-            st = AppleIspT8142CommandSend(Device, 0x18u, 0x18u);
+            AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));
+            AppleIspPut32(blk + 0x08u, 0u);
+            AppleIspPut64(blk + 0x0cu, Device->DataSurface.Iova);
+            AppleIspPut32(blk + 0x14u, setfileSize);
+            st = AppleIspDirectCommandSend(Device, 0x18u, 0x18u);
             if (NT_SUCCESS(st))
                 Device->Telemetry.CalibrationLoaded = 1u;
             else
@@ -1963,31 +1094,31 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
 
     /* 3. LPDP HS receiver tuning (1, 15) */
     len = ntasi_isp_cmd_ch_lpdp_hs_receiver_tuning_set(blk, spc, 0u, 1u, 15u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 4. Power-line flicker frequency (60 Hz in 16.16 fixed point) */
     RtlZeroMemory(blk, 0x10u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_AE_FLICKER_FREQ));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, 60u << 16);
-    st = AppleIspT8142CommandSend(Device, 0x10u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_AE_FLICKER_FREQ));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, 60u << 16);
+    st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 5. SBS_ENABLE(1) */
     len = ntasi_isp_cmd_ch_sbs_enable(blk, spc, 0u, 1u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 6. CAMERA_CONFIG_SELECT(8) (IMX958 binned 1520x1440) */
     RtlZeroMemory(blk, 0x10u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_SELECT));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, NTASI_ISP_T8142_CONFIG_INDEX);
-    st = AppleIspT8142CommandSend(Device, 0x10u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_SELECT));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, NTASI_ISP_T8142_CONFIG_INDEX);
+    st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
     AppleIspAdvancePhase(Device, NtasiIspPhaseConfigSelected);
@@ -1995,18 +1126,18 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     /* 7. Buffer recycle mode + start */
     len = ntasi_isp_cmd_ch_buffer_recycle_mode_set(blk, spc, 0u,
                                                    NTASI_ISP_BUFFER_RECYCLE_MODE_EMPTY_ONLY);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_buffer_recycle_start(blk, spc, 0u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 8. CH_CROP_SCL1_SET (x, y, width, height — NOT x+w, y+h!) */
     len = ntasi_isp_cmd_ch_crop_set(blk, spc, true, 0u, cropX, cropY, cropW, cropH);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -2017,18 +1148,18 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
                                              strides,
                                              NTASI_ISP_COLORSPACE_REC709,
                                              NTASI_ISP_OUTPUT_FORMAT_YUV_2PLANE);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 10. H17 BEFORE PREVIEW_STREAM_SET: frame rates, 3 buffer pools, LOCAL_RAW_BUFFER_ENABLE */
     len = ntasi_isp_cmd_ch_ae_frame_rate_max_set(blk, spc, 0u, NTASI_ISP_FRAME_RATE_DEN_MAX);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_ae_frame_rate_min_set(blk, spc, 0u, NTASI_ISP_FRAME_RATE_DEN_MIN);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -2036,7 +1167,7 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     len = ntasi_isp_cmd_ch_buffer_pool_config_set(blk, spc, 0u, H17_POOL_META,
                                                   (USHORT)NTASI_ISP_META_BUFFERS,
                                                   NTASI_ISP_T8142_META_SIZE);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -2045,122 +1176,122 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     len = ntasi_isp_cmd_ch_buffer_pool_config_set(blk, spc, 0u, H17_POOL_META_CAPTURE,
                                                   (USHORT)NTASI_ISP_META_BUFFERS,
                                                   NTASI_ISP_T8142_CAPMETA_SIZE);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
     if (!NT_SUCCESS(st))
         return st;
 
     /* Pool 2: RENDERED_SCL1 (H17 plane geometry form, 0x9c INOUT) */
     RtlZeroMemory(blk, 0x9cu);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_BUFFER_POOL_CONFIG_SET));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put16(blk + 0x0cu, H17_POOL_RENDERED_SCL1);
-    T8142Put16(blk + 0x0eu, (USHORT)NTASI_ISP_FRAME_BUFFERS);
-    T8142Put32(blk + 0x10u, geo.plane_size[0]);
-    T8142Put32(blk + 0x14u, geo.stride[0]);
-    T8142Put32(blk + 0x30u, geo.plane_size[1]);
-    T8142Put32(blk + 0x34u, geo.stride[1]);
-    T8142Put32(blk + 0x94u, 2u); /* data_blocks = 2 */
-    T8142Put32(blk + 0x98u, 0u); /* compress = 0 */
-    st = AppleIspT8142CommandSend(Device, 0x9cu, 0x9cu);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_BUFFER_POOL_CONFIG_SET));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut16(blk + 0x0cu, H17_POOL_RENDERED_SCL1);
+    AppleIspPut16(blk + 0x0eu, (USHORT)NTASI_ISP_FRAME_BUFFERS);
+    AppleIspPut32(blk + 0x10u, geo.plane_size[0]);
+    AppleIspPut32(blk + 0x14u, geo.stride[0]);
+    AppleIspPut32(blk + 0x30u, geo.plane_size[1]);
+    AppleIspPut32(blk + 0x34u, geo.stride[1]);
+    AppleIspPut32(blk + 0x94u, 2u); /* data_blocks = 2 */
+    AppleIspPut32(blk + 0x98u, 0u); /* compress = 0 */
+    st = AppleIspDirectCommandSend(Device, 0x9cu, 0x9cu);
     if (!NT_SUCCESS(st))
         return st;
 
     /* LOCAL_RAW_BUFFER_ENABLE(1) */
     RtlZeroMemory(blk, 0x10u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_LOCAL_RAW_ENABLE));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put16(blk + 0x0cu, 1u);
-    st = AppleIspT8142CommandSend(Device, 0x10u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_LOCAL_RAW_ENABLE));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut16(blk + 0x0cu, 1u);
+    st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 11. PREVIEW_STREAM_SET(1), CNR, MBNR, AE (skip AE_FD_SCENE_METERING on H17!) */
     len = ntasi_isp_cmd_ch_preview_stream_set(blk, spc, 0u, 1u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_cnr_start(blk, spc, 0u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_mbnr_enable(blk, spc, 0u, 0u, NTASI_ISP_MBNR_MODE_ENABLE, 1u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_apple_ch_ae_metering_mode_set(blk, spc, 0u, NTASI_ISP_AE_METERING_MODE);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_ae_stability_set(blk, spc, 0u, NTASI_ISP_AE_STABILITY);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_ae_stability_to_stable_set(blk, spc, 0u,
                                                       NTASI_ISP_AE_STABILITY_TO_STABLE);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_sif_pixel_format_set(blk, spc, 0u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 12. H17 Band0 TNR (IMX958) */
     RtlZeroMemory(blk, 0x18u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_APPLE_CH_TEMPORAL_FILTER_START));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, 1u);
-    st = AppleIspT8142CommandSend(Device, 0x18u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_APPLE_CH_TEMPORAL_FILTER_START));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, 1u);
+    st = AppleIspDirectCommandSend(Device, 0x18u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     RtlZeroMemory(blk, 0x10u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_HIGH_STRENGTH));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, 0u);
-    st = AppleIspT8142CommandSend(Device, 0x10u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_HIGH_STRENGTH));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, 0u);
+    st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     RtlZeroMemory(blk, 0x10u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_BAND0_MOD));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, 0u);
-    st = AppleIspT8142CommandSend(Device, 0x10u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_BAND0_MOD));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, 0u);
+    st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     RtlZeroMemory(blk, 0x14u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_BAND0_THRESH));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, 120u << 8);
-    T8142Put32(blk + 0x10u, 100u << 8);
-    st = AppleIspT8142CommandSend(Device, 0x14u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_BAND0_THRESH));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, 120u << 8);
+    AppleIspPut32(blk + 0x10u, 100u << 8);
+    st = AppleIspDirectCommandSend(Device, 0x14u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_apple_ch_motion_history_start(blk, spc, 0u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_apple_ch_temporal_filter_enable(blk, spc, 0u);
-    st = AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
+    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     /* 13. MASTER_SLAVE_SYNC_MODE_SET(0) */
     RtlZeroMemory(blk, 0x10u);
-    T8142Put64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_MASTER_SLAVE_SYNC));
-    T8142Put32(blk + 0x08u, 0u);
-    T8142Put32(blk + 0x0cu, 0u);
-    st = AppleIspT8142CommandSend(Device, 0x10u, 0u);
+    AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_MASTER_SLAVE_SYNC));
+    AppleIspPut32(blk + 0x08u, 0u);
+    AppleIspPut32(blk + 0x0cu, 0u);
+    st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
@@ -2171,308 +1302,50 @@ NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
 
 /* ----------------------------------------------------- Stream Pools & Submit */
 
-NTSTATUS AppleIspT8142StreamAllocate(_Inout_ PNTASI_ISP_DEVICE Device,
-                                     _In_ const struct ntasi_isp_frame_geometry *Geometry)
+
+static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    NTSTATUS st;
-
-    if (Device->SurfacesAllocated)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    Device->Geometry = *Geometry;
-
-    st = T8142SurfaceCreate(Device,
-                            (ULONGLONG)NTASI_ISP_META_BUFFERS * NTASI_ISP_T8142_META_STRIDE,
-                            &Device->MetaSurface);
-    if (!NT_SUCCESS(st))
-        goto fail;
-
-    for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i) {
-        Device->MetaSlot[i].iova = Device->MetaSurface.Iova +
-                                   (ULONGLONG)i * NTASI_ISP_T8142_META_STRIDE;
-        Device->MetaSlot[i].submitted = false;
-        Device->MetaSlot[i].held = false;
-    }
-
-    st = T8142SurfaceCreate(Device,
-                            (ULONGLONG)NTASI_ISP_T8142_CAPMETA_BUFFERS *
-                                NTASI_ISP_T8142_CAPMETA_STRIDE,
-                            &Device->CapMetaSurface);
-    if (!NT_SUCCESS(st))
-        goto fail;
-
-    for (ULONG i = 0; i < NTASI_ISP_T8142_CAPMETA_BUFFERS; ++i) {
-        Device->CapMetaSlot[i].iova = Device->CapMetaSurface.Iova +
-                                      (ULONGLONG)i * NTASI_ISP_T8142_CAPMETA_STRIDE;
-        Device->CapMetaSlot[i].submitted = false;
-        Device->CapMetaSlot[i].held = false;
-    }
-
-    for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i) {
-        st = T8142SurfaceCreate(Device, Geometry->total_size, &Device->Frame[i]);
-        if (!NT_SUCCESS(st))
-            goto fail;
-        Device->FrameSlot[i].iova = Device->Frame[i].Iova;
-        Device->FrameSlot[i].submitted = false;
-        Device->FrameSlot[i].held = false;
-    }
-
-    Device->ReadyHead = 0;
-    Device->ReadyCount = 0;
-    Device->SurfacesAllocated = TRUE;
-    return STATUS_SUCCESS;
-
-fail:
-    AppleIspT8142StreamRelease(Device);
-    return st;
-}
-
-VOID AppleIspT8142StreamRelease(_Inout_ PNTASI_ISP_DEVICE Device)
-{
-    KIRQL irql;
-
-    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
-
-    KeAcquireSpinLock(&Device->StateLock, &irql);
-    RtlZeroMemory(Device->MetaSlot, sizeof(Device->MetaSlot));
-    RtlZeroMemory(Device->CapMetaSlot, sizeof(Device->CapMetaSlot));
-    RtlZeroMemory(Device->FrameSlot, sizeof(Device->FrameSlot));
-    Device->ReadyHead = 0;
-    Device->ReadyCount = 0;
-    Device->SurfacesAllocated = FALSE;
-    Device->CapturePin = NULL;
-    KeReleaseSpinLock(&Device->StateLock, irql);
-
-    for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)
-        T8142SurfaceDestroy(Device, &Device->Frame[i]);
-    T8142SurfaceDestroy(Device, &Device->CapMetaSurface);
-    T8142SurfaceDestroy(Device, &Device->MetaSurface);
-    RtlZeroMemory(&Device->Geometry, sizeof(Device->Geometry));
-
-    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
-}
-
-NTSTATUS AppleIspT8142StreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
-                                   _In_ BOOLEAN PreStart)
-{
-    if (!Device->SurfacesAllocated)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    const struct ntasi_isp_channel *chan =
-        ntasi_isp_channel_for_role(&Device->Channels, NTASI_ISP_CHAN_BUF_H2T);
-    if (!chan)
-        return STATUS_DEVICE_NOT_READY;
-
-    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
-
-    struct ntasi_isp_stream_slot meta[NTASI_ISP_META_BUFFERS];
-    struct ntasi_isp_stream_slot capmeta[NTASI_ISP_T8142_CAPMETA_BUFFERS];
-    struct ntasi_isp_stream_slot frames[NTASI_ISP_FRAME_BUFFERS];
-    KIRQL irql;
-
-    KeAcquireSpinLock(&Device->StateLock, &irql);
-    RtlCopyMemory(meta, Device->MetaSlot, sizeof(meta));
-    RtlCopyMemory(capmeta, Device->CapMetaSlot, sizeof(capmeta));
-    RtlCopyMemory(frames, Device->FrameSlot, sizeof(frames));
-    KeReleaseSpinLock(&Device->StateLock, irql);
-
-    PUCHAR raw = Device->CommandBlock;
-    size_t rawLen = (size_t)Device->Layout.cmd_space;
-    ULONG maxEntries = NTASI_ISP_META_BUFFERS + NTASI_ISP_T8142_CAPMETA_BUFFERS +
-                       NTASI_ISP_FRAME_BUFFERS;
-    size_t areaClear = NTASI_ISP_BUFLIST_HEADER_SIZE +
-                       (size_t)maxEntries * NTASI_ISP_BUFLIST_ENTRY_SIZE;
-    if (areaClear > rawLen)
-        areaClear = rawLen;
-    RtlZeroMemory(raw, areaClear);
-
-    ULONG metaIdx[NTASI_ISP_META_BUFFERS];
-    ULONG capIdx[NTASI_ISP_T8142_CAPMETA_BUFFERS];
-    ULONG frameIdx[NTASI_ISP_FRAME_BUFFERS];
-    ULONG nMeta = 0, nCap = 0, nFrame = 0, written = 0;
-
-    for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i) {
-        if (meta[i].submitted || meta[i].iova == 0ULL)
-            continue;
-        struct ntasi_isp_buflist_entry e;
-        RtlZeroMemory(&e, sizeof(e));
-        e.iova[0] = meta[i].iova;
-        e.flags[0] = NTASI_ISP_BUFLIST_PLANE_FLAG;
-        e.num_planes = 1u;
-        e.pool_type = H17_POOL_META;
-        ntasi_isp_buflist_write_entry(raw, rawLen, written++, &e);
-        metaIdx[nMeta++] = i;
-    }
-
-    if (!PreStart) {
-        for (ULONG i = 0; i < NTASI_ISP_T8142_CAPMETA_BUFFERS; ++i) {
-            if (capmeta[i].submitted || capmeta[i].iova == 0ULL)
-                continue;
-            struct ntasi_isp_buflist_entry e;
-            RtlZeroMemory(&e, sizeof(e));
-            e.iova[0] = capmeta[i].iova;
-            e.flags[0] = NTASI_ISP_BUFLIST_PLANE_FLAG;
-            e.num_planes = 1u;
-            e.pool_type = H17_BUFLIST_POOL_CAPMETA;
-            ntasi_isp_buflist_write_entry(raw, rawLen, written++, &e);
-            capIdx[nCap++] = i;
-        }
-
-        for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i) {
-            if (frames[i].submitted || frames[i].held || frames[i].iova == 0ULL)
-                continue;
-            struct ntasi_isp_buflist_entry e;
-            RtlZeroMemory(&e, sizeof(e));
-            for (ULONG p = 0; p < Device->Geometry.plane_count; ++p) {
-                e.iova[p] = frames[i].iova + Device->Geometry.plane_offset[p];
-                e.flags[p] = NTASI_ISP_BUFLIST_PLANE_FLAG;
-            }
-            e.num_planes = Device->Geometry.plane_count;
-            e.pool_type = H17_POOL_RENDERED_SCL1;
-            ntasi_isp_buflist_write_entry(raw, rawLen, written++, &e);
-            frameIdx[nFrame++] = i;
-        }
-    }
-
-    NTSTATUS status = STATUS_SUCCESS;
-    if (written == 0u)
-        goto done;
-
-    ntasi_isp_buflist_write_header(raw, rawLen, written);
-    uint64_t reqLen = ntasi_isp_buflist_request_length(written);
-
-    /* Commit before doorbell (firmware can return before ACKing submit) */
-    KeAcquireSpinLock(&Device->StateLock, &irql);
-    for (ULONG i = 0; i < nMeta; ++i)  Device->MetaSlot[metaIdx[i]].submitted = true;
-    for (ULONG i = 0; i < nCap; ++i)   Device->CapMetaSlot[capIdx[i]].submitted = true;
-    for (ULONG i = 0; i < nFrame; ++i) Device->FrameSlot[frameIdx[i]].submitted = true;
-    KeReleaseSpinLock(&Device->StateLock, irql);
-
-    struct ntasi_isp_channel *mut =
-        &Device->Channels.channels[Device->Channels.role_index[NTASI_ISP_CHAN_BUF_H2T]];
-    ULONG slot = mut->cursor;
-
-    struct ntasi_isp_message req, rsp;
-    ntasi_isp_stream_submit_request(&req, Device->CommandIova, reqLen);
-    T8142WriteMsg(Device, mut, slot, &req);
-    T8142RingDoorbell(Device, mut);
-
-    status = STATUS_IO_TIMEOUT;
-    ULONGLONG start100ns = KeQueryInterruptTime();
-    ULONGLONG deadline100ns = start100ns + (ULONGLONG)NTASI_ISP_BUFFER_TIMEOUT_MS * 10000ULL;
-    ULONG spins = 0;
-    for (;;) {
-        T8142ReadMsg(Device, mut, slot, &rsp);
-        if (T8142TxAcked(req.arg[0], rsp.arg[0])) {
-            status = STATUS_SUCCESS;
-            break;
-        }
-        AppleIspT8142ServiceChannels(Device);
-        if (!PreStart)
-            AppleIspT8142WdtKick(Device);
-        if (KeQueryInterruptTime() >= deadline100ns)
-            break;
-        if (spins < 10u) {
-            KeStallExecutionProcessor(200u);
-            spins++;
-        } else {
-            AppleIspDelayMs(1);
-        }
-    }
-
-    if (NT_SUCCESS(status)) {
-        mut->cursor = ntasi_isp_channel_next_cursor(mut->cursor, mut->num);
-        Device->Telemetry.BuffersSubmitted += written;
-    } else {
-        Device->Telemetry.SubmitFailures++;
-        T8142DartCaptureErrors(&Device->T8142);
-    }
-
-done:
-    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
-    return status;
-}
-
-VOID AppleIspT8142StreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
-{
-    AppleIspPollStop(Device);
-    if (!Device->Streaming)
-        return;
-    Device->Streaming = FALSE;
-
-    PUCHAR blk = Device->CommandBlock;
-    size_t spc = (size_t)Device->Layout.cmd_space;
-    size_t len = ntasi_isp_cmd_ch_stop(blk, spc, 0u);
-    if (len)
-        (VOID)AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
-
-    len = ntasi_isp_cmd_ch_buffer_return(blk, spc, 0u);
-    if (len)
-        (VOID)AppleIspT8142CommandSend(Device, (ULONG)len, 0u);
-
-    for (ULONG w = 0; w < 100u; ++w) {
-        ULONG out = 0;
-        KIRQL irql;
-        AppleIspT8142ServiceChannels(Device);
-        KeAcquireSpinLock(&Device->StateLock, &irql);
-        for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)
-            out += Device->FrameSlot[i].submitted ? 1u : 0u;
-        for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i)
-            out += Device->MetaSlot[i].submitted ? 1u : 0u;
-        for (ULONG i = 0; i < NTASI_ISP_T8142_CAPMETA_BUFFERS; ++i)
-            out += Device->CapMetaSlot[i].submitted ? 1u : 0u;
-        KeReleaseSpinLock(&Device->StateLock, irql);
-        if (out == 0u)
-            break;
-        AppleIspDelayMs(1);
-    }
-}
-
-/* ----------------------------------------------------- Cold Stop & Teardown */
-
-VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
-{
-    APPLE_ISP_T8142_STATE *s = &Device->T8142;
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
         Device->CommandBlock && s->Gpio) {
         size_t len = ntasi_isp_cmd_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
         if (len)
-            (VOID)AppleIspT8142CommandSend(Device, (ULONG)len, (ULONG)len);
+            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
 
         /* POWER_DOWN is posted (CISP_POST_INOUT) and answered in GPIO[0] == 0x8042006 */
-        T8142Wr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
+        AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
         len = ntasi_isp_cmd_power_down(Device->CommandBlock, (size_t)Device->Layout.cmd_space);
         if (len && ntasi_isp_channel_for_role(&Device->Channels, NTASI_ISP_CHAN_IO)) {
             struct ntasi_isp_channel *mut =
                 &Device->Channels.channels[Device->Channels.role_index[NTASI_ISP_CHAN_IO]];
             struct ntasi_isp_message req;
             ntasi_isp_cisp_request(&req, Device->CommandIova, (ULONG)len, (ULONG)len);
-            T8142WriteMsg(Device, mut, mut->cursor, &req);
-            T8142RingDoorbell(Device, mut);
+            AppleIspDirectWriteMsg(Device, mut, mut->cursor, &req);
+            AppleIspDirectRingDoorbell(Device, mut);
         }
-        (VOID)T8142PollGpio(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+        (VOID)AppleIspDirectPollGpio("T8142", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
     }
 
     if (s->Mbox) {
-        T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE,  0u);
-        T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE1, 0u);
-        T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ENABLE2, 0u);
-        T8142Wr32(s->Mbox, T8142_MBOX_IRQ_ROUTE,   0u);
+        AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE,  0u);
+        AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE1, 0u);
+        AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE2, 0u);
+        AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ROUTE,   0u);
     }
     if (s->Gpio)
-        T8142Wr32(s->Gpio, 4u, NTASI_ISP_FW_MARKER_IRQ_TEARDOWN);
+        AppleIspWr32(s->Gpio, 4u, NTASI_ISP_FW_MARKER_IRQ_TEARDOWN);
 
     if (s->CoprocStarted && s->Coproc) {
         for (ULONG i = 0; i < 200u; ++i) {
-            if ((T8142Rd32(s->Coproc, T8142_COPROC_STATUS) & T8142_COPROC_IN_WFI) != 0u)
+            if ((AppleIspRd32(s->Coproc, T8142_COPROC_STATUS) & T8142_COPROC_IN_WFI) != 0u)
                 break;
             AppleIspDelayMs(1);
         }
         /* Quiesce coprocessor before powering off domains (ISP17a requirement) */
-        T8142Wr32(s->Coproc, T8142_COPROC_QUIESCE, T8142_COPROC_QUIESCED);
+        AppleIspWr32(s->Coproc, T8142_COPROC_QUIESCE, T8142_COPROC_QUIESCED);
         for (ULONG i = 0; i < 50u; ++i) {
-            if ((T8142Rd32(s->Coproc, T8142_COPROC_QUIESCE) & T8142_COPROC_QUIESCED) != 0u)
+            if ((AppleIspRd32(s->Coproc, T8142_COPROC_QUIESCE) & T8142_COPROC_QUIESCED) != 0u)
                 break;
             AppleIspDelayMs(1);
         }
@@ -2481,28 +1354,28 @@ VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 
     if (s->PmgrSubUp && s->Pmgr) {
         for (ULONG i = RTL_NUMBER_OF(g_T8142SubDomains); i > 0u; --i)
-            (VOID)T8142PmgrSet(s->Pmgr, g_T8142SubDomains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
+            (VOID)AppleIspDirectPmgrSet("T8142", s->Pmgr, g_T8142SubDomains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
         s->PmgrSubUp = FALSE;
     }
 
     /* Release stream, shared, and boot surfaces while DART/isp_sys still valid */
-    AppleIspT8142StreamRelease(Device);
+    AppleIspDirectStreamRelease(Device);
     for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
-        T8142SurfaceDestroy(Device, &Device->SharedSurface[i]);
-        T8142FreeChunkList(&s->SharedChunks[i]);
+        AppleIspDirectSurfaceDestroy(Device, &Device->SharedSurface[i]);
+        AppleIspDirectFreeChunkList(&s->SharedChunks[i]);
     }
     Device->SharedSurfaceCount = 0;
-    T8142SurfaceDestroy(Device, &Device->ExtraSurface);
-    T8142FreeChunkList(&s->ExtraChunks);
-    T8142SurfaceDestroy(Device, &Device->DataSurface);
-    T8142SurfaceDestroy(Device, &Device->IpcSurface);
+    AppleIspDirectSurfaceDestroy(Device, &Device->ExtraSurface);
+    AppleIspDirectFreeChunkList(&s->ExtraChunks);
+    AppleIspDirectSurfaceDestroy(Device, &Device->DataSurface);
+    AppleIspDirectSurfaceDestroy(Device, &Device->IpcSurface);
     Device->CommandBlock = NULL;
     Device->CommandIova = 0;
 
     T8142DartDeactivateAndFree(s);
 
     if (s->PmgrSysUp && s->Pmgr) {
-        (VOID)T8142PmgrSet(s->Pmgr, T8142_PS_ISP_SYS, NTASI_ISP_PMGR_PS_PWRGATE);
+        (VOID)AppleIspDirectPmgrSet("T8142", s->Pmgr, T8142_PS_ISP_SYS, NTASI_ISP_PMGR_PS_PWRGATE);
         s->PmgrSysUp = FALSE;
     }
 
@@ -2512,3 +1385,38 @@ VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
         __dsb(_ARM64_BARRIER_SY);
     }
 }
+
+/* ----------------------------------------------------- Backend Descriptor */
+
+const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
+    .Name                    = "T8142",
+    .ChipId                  = 0x8142u,
+    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_DEFAULT,
+    .DefaultPlatformId       = NTASI_ISP_T8142_PLATFORM_ID,
+    .FwIovaMask              = NTASI_ISP_T8142_FW_IOVA_MASK,
+    .CoprocStatusOff         = T8142_COPROC_STATUS,
+    .MboxIrqIntOff           = T8142_MBOX_IRQ_INT,
+    .Mbox2DoorbellOff        = T8142_MBOX2_DOORBELL,
+    .Mbox2AckOff             = T8142_MBOX2_ACK,
+    .MetaPoolType            = H17_POOL_META,
+    .CapMetaPoolType         = H17_BUFLIST_POOL_CAPMETA,
+    .RenderedPoolType        = H17_POOL_RENDERED_SCL1,
+    .MetaStride              = NTASI_ISP_T8142_META_STRIDE,
+    .CapMetaBuffers          = NTASI_ISP_T8142_CAPMETA_BUFFERS,
+    .CapMetaStride           = NTASI_ISP_T8142_CAPMETA_STRIDE,
+    .HasCapMeta              = TRUE,
+    .DeferFramesUntilStart   = TRUE,
+    .RequirePmgrSubUpForMbox = FALSE,
+    .Detect                  = AppleIspT8142Detect,
+    .MapResources            = AppleIspT8142MapResources,
+    .UnmapResources          = AppleIspT8142UnmapResources,
+    .IsrAck                  = AppleIspT8142IsrAck,
+    .WdtKick                 = AppleIspT8142WdtKick,
+    .DartMapRange            = T8142DartMapRange,
+    .DartUnmapRange          = T8142DartUnmapRange,
+    .DartFlushSid0           = T8142DartFlushSid0,
+    .DartCaptureErrors       = T8142DartCaptureErrors,
+    .Bring                   = AppleIspT8142Bring,
+    .Teardown                = AppleIspT8142Teardown,
+    .ConfigureCapture        = AppleIspT8142ConfigureCapture,
+};

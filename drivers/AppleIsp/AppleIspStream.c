@@ -105,12 +105,8 @@ PVOID AppleIspIovaToVirtual(_In_ PNTASI_ISP_DEVICE Device, _In_ ULONGLONG Iova,
 
 VOID AppleIspStreamRelease(_Inout_ PNTASI_ISP_DEVICE Device)
 {
-    if (Device->IsT6031) {
-        AppleIspT6031StreamRelease(Device);
-        return;
-    }
-    if (Device->IsT8142) {
-        AppleIspT8142StreamRelease(Device);
+    if (Device->Backend != NULL) {
+        AppleIspDirectStreamRelease(Device);
         return;
     }
 
@@ -582,8 +578,8 @@ static VOID AppleIspPollDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context,
     UNREFERENCED_PARAMETER(Arg2);
 
     if (device != NULL) {
-        if (device->IsT8142 && device->Streaming)
-            AppleIspT8142WdtKick(device);
+        if (device->Backend != NULL && device->Backend->WdtKick != NULL && device->Streaming)
+            device->Backend->WdtKick(device);
         AppleIspServiceSignal(device);
     }
 }
@@ -634,10 +630,8 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
             break;
 
         device->Telemetry.ServiceTicks++;
-        if (device->IsT6031)
-            AppleIspT6031ServiceChannels(device);
-        else if (device->IsT8142)
-            AppleIspT8142ServiceChannels(device);
+        if (device->Backend != NULL)
+            AppleIspDirectServiceChannels(device);
         else
             AppleIspServiceChannels(device);
 
@@ -671,10 +665,8 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
          */
         if (InterlockedExchange(&device->ResubmitPending, 0) != 0 &&
             device->Streaming) {
-            if (device->IsT6031)
-                (VOID)AppleIspT6031StreamSubmit(device);
-            else if (device->IsT8142)
-                (VOID)AppleIspT8142StreamSubmit(device, FALSE);
+            if (device->Backend != NULL)
+                (VOID)AppleIspDirectStreamSubmit(device, FALSE);
             else
                 (VOID)AppleIspStreamSubmit(device);
         }
@@ -863,13 +855,13 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
         hasClock = TRUE;
     }
 
-    if (Device->Telemetry.FramesDelivered == 0u && Device->IsT8142) {
-        AppleIspT8142LogTagHex(Device, "\nDELIV0 hdrSz=0x", header->Size);
-        AppleIspT8142LogTagHex(Device, " ext=0x", header->FrameExtent);
-        AppleIspT8142LogTagHex(Device, " rem=0x", leading->OffsetOut.Remaining);
-        AppleIspT8142LogTagHex(Device, " clk=0x", hasClock ? 1ULL : 0ULL);
-        AppleIspT8142LogTagHex(Device, " pts=0x", (ULONGLONG)pts);
-        AppleIspT8142LogTagHex(Device, " fb=0x", frameBytes);
+    if (Device->Telemetry.FramesDelivered == 0u && Device->Backend != NULL) {
+        AppleIspDirectLogTagHex(Device, "\nDELIV0 hdrSz=0x", header->Size);
+        AppleIspDirectLogTagHex(Device, " ext=0x", header->FrameExtent);
+        AppleIspDirectLogTagHex(Device, " rem=0x", leading->OffsetOut.Remaining);
+        AppleIspDirectLogTagHex(Device, " clk=0x", hasClock ? 1ULL : 0ULL);
+        AppleIspDirectLogTagHex(Device, " pts=0x", (ULONGLONG)pts);
+        AppleIspDirectLogTagHex(Device, " fb=0x", frameBytes);
     }
 
     header->DataUsed = frameBytes;
