@@ -7,7 +7,7 @@ aurora-silicon/linux `e50ba38b24140fc0751b811ea093c8f843bcec76`
 `drivers/gpu/drm/asahi/m5/command.rs` (render half) and the render path of
 `m5/drm.rs` `M5Queue::submit` (GPL-2.0-only OR MIT; MIT option). It includes
 only `<stdint.h>`, `<stddef.h>`, `<string.h>` and the project headers
-`agxw_g17_render.h` / `agxw_g17_uapi.h` (the latter for static offset asserts),
+`agxw_agx3_render.h` / `agxw_agx3_uapi.h` (the latter for static offset asserts),
 allocates nothing, has no VLAs or recursion, and reads every field
 byte-by-byte little-endian. `FAILURE-MODEL.md` (written before the C) lists the
 35 ways the port could diverge and the check for each.
@@ -78,7 +78,7 @@ lists rather than a command buffer; drm.rs's constant `submit_application`
 count `1` is not an output.
 
 Observations from the port: `agxw_g17_uapi_render_load` ignores a payload's
-tail, so it must not be used in place of the parser. `agxw_g17_job.c`
+tail, so it must not be used in place of the parser. `agxw_agx3_job.c`
 `full_program` checks the window against `USER_START` (0x4000) where drm.rs
 uses `DRIVER_BASE`; it does not matter for its window.
 
@@ -89,7 +89,7 @@ python3 integration/agx-wddm-g17-translate/run.py   # -> build/g17-translate-e2e
 ```
 
 `--output DIR` overrides the receipt directory, `--linux` points at any clone
-containing the commit, `--job-rev REV` reads `agxw_g17_job.c` from git instead
+containing the commit, `--job-rev REV` reads `agxw_agx3_job.c` from git instead
 of the working tree, `--no-mutants` skips step 7. It prints `PASS` or `FAIL`.
 
 1. Extracts command.rs, render_desc.rs, render.rs, submission.rs (compiled
@@ -108,7 +108,7 @@ of the working tree, `--no-mutants` skips step 7. It prints `PASS` or `FAIL`.
    -Wconversion -Wsign-conversion -ffreestanding` (imports limited to
    memcpy/memmove/stack protector); clang-cl `/W4 /WX` for aarch64 and x86-64
    Windows; aarch64 Windows `-fstack-usage` (every frame < 4096).
-3. Compiles `agxw_g17_job.c`'s `triangle_command`, `translate()` and every
+3. Compiles `agxw_agx3_job.c`'s `triangle_command`, `translate()` and every
    static function it reaches (extracted by name, stub `fail()`/`covers()`)
    into a shim, runs it, and checks its `triangle_parameters()` equals the
    verbatim Rust `triangle_parameters()`.
@@ -138,7 +138,7 @@ of the working tree, `--no-mutants` skips step 7. It prints `PASS` or `FAIL`.
    12): op `job` runs the `submit` path, then what the retained job does with
    its output: `apply_owned_state` / graphics_job.rs `from_memory` at the job
    E2E's placements, the TA and fragment records and USC state (C:
-   `agxw_g17_render.c`; Rust: render.rs unchanged), and the graphics_job.rs
+   `agxw_agx3_render.c`; Rust: render.rs unchanged), and the graphics_job.rs
    overrides for the generation (the encoders harness's transcription,
    imported from its `cases.py`). Cases: the triangle and the cube shape
    (`sample_size_B` 8) at generations 1-5, whose bytes must hash to

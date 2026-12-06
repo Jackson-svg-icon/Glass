@@ -31,7 +31,7 @@
 #include "uapi_e50ba38.h"
 
 #ifdef G17TC_WITH_TRANSLATE
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_translate.h"
 #endif
 
 static const uint8_t k_bundle_sha256[32] = {
@@ -465,7 +465,7 @@ static void test_submit_bytes(uint8_t dma_sha[32])
     if (!g17tc_linux_uapi_available()) {
         check_skip("asahi_drm.h@e50ba38 not available (set LINUX_TREE)");
     } else {
-        /* The same field order, by name, in agxw_g17_uapi.h. */
+        /* The same field order, by name, in agxw_agx3_uapi.h. */
 #define AOFF(f) offsetof(struct ntasi_kmd_uapi_cmd_render, f)
 #define XOFF(f) offsetof(struct agxw_g17_uapi_cmd_render, f)
         static const struct {
@@ -518,7 +518,7 @@ static void test_submit_bytes(uint8_t dma_sha[32])
                 detail("%s:%zu/%zu ", lo[i].name, lo[i].offset, ours[i].off);
                 bad++;
             }
-        detail("fields=%zu mismatches=%zu (command.rs/agxw_g17_translate.c read prior_vdm at 0x100 and only "
+        detail("fields=%zu mismatches=%zu (command.rs/agxw_agx3_translate.c read prior_vdm at 0x100 and only "
                "272 bytes; zero tail keeps them equivalent here)",
                count, bad);
         check_end(count == sizeof(ours) / sizeof(ours[0]) && bad == 0);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Decode AgxwRefillOriginV1 (core/agxw_unified_refill_origin.h,
-struct agxw_j813_refill_origin_v1) as JSON: where the copied snapshot refills
+struct agxw_unified_refill_origin_v1) as JSON: where the copied snapshot refills
 came from (0.20.3.0 origin counter, design r2 A7/E) and the whole-frame map's
 counts (reviewer part 37 item 1). REG_BINARY on the device driver key, written
 by the flip worker right after AgxwSnapshotCopyV1, on the same open key and

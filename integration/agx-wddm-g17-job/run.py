@@ -211,7 +211,7 @@ def main():
     c_sources += [core / "agxw_kernel_uat.c", uat / "agx_uat.c"]
     hashed = [HERE / "replay.c", HERE / "bundle-check.c", HERE / "run.py", HERE / "README.md",
               HERE / "FAILURE-MODEL.md", HERE / "stage1.c", LINUX_DESCRIPTORS, boot_model,
-              core / "agxw_g17_refusal.c", core / "agxw_g17_refusal.h",
+              core / "agxw_agx3_refusal.c", core / "agxw_agx3_refusal.h",
               ROOT / "drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md",
               HERE / "decode-job-trace-v3.c"] + c_sources
     hashed += [core / f"agxw_g17_{n}.h" for n in ("job", "boot", "graph", "generated", "render",
@@ -257,7 +257,7 @@ def main():
         flags = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                  "-fno-omit-frame-pointer", "-I", core, "-I", uat, "-I", kmd]
-        assert run(flags + [HERE / "bundle-check.c", core / "agxw_g17_bundle.c", "-o",
+        assert run(flags + [HERE / "bundle-check.c", core / "agxw_agx3_bundle.c", "-o",
                             out / "bundle-check"], "build-bundle-check.log") == 0, "build bundle-check"
         assert run(flags + [HERE / "replay.c"] + c_sources + ["-o", out / "replay"],
                    "build-replay.log") == 0, "build replay"
@@ -364,7 +364,7 @@ def main():
         report["transcript"] = {"messages": len(transcript), "job_doorbells": 2}
 
         # Items 89, 90 mutation runs (MUTANTS): the named case itself must fail.
-        job_c = core / "agxw_g17_job.c"
+        job_c = core / "agxw_agx3_job.c"
         mutant_flags = [cc, "-std=c11", "-w", "-g", "-fsanitize=address,undefined",
                         "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
                         "-I", core, "-I", uat, "-I", kmd]
@@ -376,8 +376,8 @@ def main():
                 text = text.replace(old, new_text)
             work = out / "mutants" / name
             work.mkdir(parents=True)
-            (work / "agxw_g17_job.c").write_text(text)
-            sources = [work / "agxw_g17_job.c" if p == job_c else p for p in c_sources]
+            (work / "agxw_agx3_job.c").write_text(text)
+            sources = [work / "agxw_agx3_job.c" if p == job_c else p for p in c_sources]
             built = run(mutant_flags + [HERE / "replay.c"] + sources + ["-o", work / "replay"],
                         f"mutant-{name}-build.log") == 0
             rc = run([work / "replay", work] + ([bundle] if bundle else []) +
@@ -394,7 +394,7 @@ def main():
         for name, revision, good in REGRESSIONS:
             work = out / "regressions" / name
             work.mkdir(parents=True)
-            text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_g17_job.c"],
+            text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_agx3_job.c"],
                                   cwd=ROOT, capture_output=True, text=True, check=True).stdout
             appended_gate = "agxw_g17_job_scrub_enforced" not in text
             if appended_gate:
@@ -419,8 +419,8 @@ def main():
                 text += ("\nint agxw_g17_job_handoff(struct agxw_g17_job *j,\n"
                          "                         const struct agxw_g17_job_vm *vm)\n{\n"
                          "    return agxw_g17_job_rebind(j, vm);\n}\n")
-            (work / "agxw_g17_job.c").write_text(text)
-            sources = [work / "agxw_g17_job.c" if p == job_c else p for p in c_sources]
+            (work / "agxw_agx3_job.c").write_text(text)
+            sources = [work / "agxw_agx3_job.c" if p == job_c else p for p in c_sources]
             built = run(mutant_flags + [HERE / "replay.c"] + sources + ["-o", work / "replay"],
                         f"regression-{name}-build.log") == 0
             rc = run([work / "replay", work] + ([bundle] if bundle else []) +
@@ -448,7 +448,7 @@ def main():
         report["regressions"] = regressions
 
         # Stage 1 (0.19.19.0): tib_blocks per submit through the real job core.
-        stage1_sources = [HERE / "stage1.c"] + c_sources + [core / "agxw_g17_refusal.c"]
+        stage1_sources = [HERE / "stage1.c"] + c_sources + [core / "agxw_agx3_refusal.c"]
         stage1_flags = flags + ["-Wno-unused-function"]
         stage1_inputs = ([bundle] if bundle else []) + ([rgba] if bundle and rgba else [])
         assert run(stage1_flags + stage1_sources + ["-o", out / "stage1-e2e"], "build-stage1.log") == 0, \
@@ -481,8 +481,8 @@ def main():
                 text = text.replace(old, new_text)
             work = out / "stage1-mutants" / name
             work.mkdir(parents=True)
-            (work / "agxw_g17_job.c").write_text(text)
-            sources = [work / "agxw_g17_job.c" if p == job_c else p for p in stage1_sources]
+            (work / "agxw_agx3_job.c").write_text(text)
+            sources = [work / "agxw_agx3_job.c" if p == job_c else p for p in stage1_sources]
             built = run(mutant_flags + sources + ["-o", work / "stage1-e2e"], f"stage1-mutant-{name}-build.log") == 0
             rc = run([work / "stage1-e2e", work] + stage1_inputs, f"stage1-mutant-{name}.log") if built else None
             lines = (out / f"stage1-mutant-{name}.log").read_text().splitlines() if built else []
@@ -493,10 +493,10 @@ def main():
         name, revision, expected_line = STAGE1_REGRESSION
         work = out / "stage1-regression" / name
         work.mkdir(parents=True)
-        text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_g17_job.c"],
+        text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_agx3_job.c"],
                               cwd=ROOT, capture_output=True, text=True, check=True).stdout
-        (work / "agxw_g17_job.c").write_text(text)
-        sources = [work / "agxw_g17_job.c" if p == job_c else p for p in stage1_sources]
+        (work / "agxw_agx3_job.c").write_text(text)
+        sources = [work / "agxw_agx3_job.c" if p == job_c else p for p in stage1_sources]
         built = run(mutant_flags + sources + ["-o", work / "stage1-e2e"], "stage1-regression-build.log") == 0
         rc = run([work / "stage1-e2e", work] + stage1_inputs, "stage1-regression.log") if built else None
         lines = (out / "stage1-regression.log").read_text().splitlines() if built else []

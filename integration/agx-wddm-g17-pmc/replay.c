@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Replay of core/agxw_g17_pmc.c against an independent T8142 PMC model
+ * Replay of core/agxw_agx3_pmc.c against an independent T8142 PMC model
  * (Linux pmc.c layout). The model refuses any write outside the CLPC floor's
  * DCS/SOC bits and the CLPC enable bit, and can make writes not stick.
  * Items refer to FAILURE-MODEL.md.
  */
-#include "agxw_g17_pmc.h"
+#include "agxw_agx3_pmc.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>

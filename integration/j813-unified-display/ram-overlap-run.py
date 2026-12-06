@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""The unified preflight's RAM-overlap rule (actual AgxwJ813RamOverlap) on a
+"""The unified preflight's RAM-overlap rule (actual AgxwUnifiedRamOverlap) on a
 guest physical memory map, for the six G17 regions. Without --map: two
 constructed maps (one with holes at the six regions: admit; one whose RAM
 covers them: refuse). With --map FILE (boot 159's RESOURCEMAP Physical
@@ -40,7 +40,7 @@ def main():
     j813 = R / 'drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c'
     inputs = [j813, H / 'ram-overlap-e2e.c', H / 'ram-overlap-run.py']
     before = {str(p): pin(p) for p in inputs}
-    (o / 'ram-overlap.inc').write_text(function(j813.read_text(), 'AgxwJ813RamOverlap'))
+    (o / 'ram-overlap.inc').write_text(function(j813.read_text(), 'AgxwUnifiedRamOverlap'))
     cc = '/usr/bin/clang'
     cmd = [cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g', '-I' + str(o),
            '-o', str(o / 'ram-overlap'), str(H / 'ram-overlap-e2e.c')]

@@ -133,8 +133,8 @@ static VOID MmUnmapReservedMapping(PVOID Window, ULONG Tag, PMDL Mdl)
     oa_env.reserved_window_unmaps++;
 }
 
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !oa_env.g14; }
-BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !oa_env.g14; }
+BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !oa_env.g14; }
+BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !oa_env.g14; }
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter) { (void)Adapter; return oa_env.diag_enabled; }
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
 {

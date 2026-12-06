@@ -44,7 +44,7 @@ FUNCTIONS = [
     'AgxwQueueDisplayFlipWorker', 'AgxwDisplayRequestApertureRemoval',
 ]
 NEW_PREFIX = 'AgxwDisplayFlipDrop'
-HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'AgxwIsJ813UnifiedOwner',
+HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'AgxwIsUnifiedOwner',
                   'AgxwDiagnosticsLevel', 'AgxwKmdWaitBegin', 'AgxwKmdWaitExpired', 'AgxwKmdWaitStep',
                   'AgxwKmdWaitDone', 'AgxwDiagnosticsPersistenceEnabled'}
 CORE_INCLUDES = ['agx_time.h', 'agxw_unified_snapshot_copy.h', 'agxw_unified_snapshot_slot.h', 'agxw_contract.h',

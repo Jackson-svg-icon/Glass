@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Host unit test suite for Apple M5 (G17G / V26A428_M5) Concurrent Multi-Channel
- * Runtime (core/agxw_g17_mc.c).
+ * Runtime (core/agxw_agx3_mc.c).
  *
  * Build & run with:
  *   clang -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
- *     -I../core ../core/agxw_g17_mc.c test_agxw_g17_mc.c -o /tmp/test_agxw_g17_mc
+ *     -I../core ../core/agxw_agx3_mc.c test_agxw_agx3_mc.c -o /tmp/test_agxw_g17_mc
  */
 
 #include <assert.h>
@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "agxw_g17_mc.h"
+#include "agxw_agx3_mc.h"
 
 typedef struct test_env {
     agxw_g17_mc_qos_table_t     qos;

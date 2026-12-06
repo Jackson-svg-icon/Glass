@@ -20,11 +20,11 @@
  *   m5/vm_layout.rs                  compact/auxiliary ranges
  * The SHA-256 below is an original implementation of FIPS 180-4.
  */
-#include "agxw_g17_job.h"
+#include "agxw_agx3_job.h"
 #include "agxw_g15_job.h"
-#include "agxw_g17_sksm.h"
-#include "agxw_g17_uapi.h"
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_sksm.h"
+#include "agxw_agx3_uapi.h"
+#include "agxw_agx3_translate.h"
 #include "agxw_contract.h"
 #include <string.h>
 
@@ -785,7 +785,7 @@ struct program
 
 /* The UAPI render command the J813 Linux first job submitted
  * (tools/aurora/j813/m5-drm-render.c:280-311), as the M5 drm_asahi payload
- * (agxw_g17_uapi.h). */
+ * (agxw_agx3_uapi.h). */
 static const struct agxw_g17_uapi_cmd_render triangle_command = {
     .base = {
         .flags = AGXW_G17_RENDER_PROCESS_EMPTY_TILES | AGXW_G17_RENDER_RSRC_SPEC_HI,
@@ -899,7 +899,7 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
 }
 
 /* command.rs translate_render_command for the admitted subset, from an M5
- * drm_asahi render payload (agxw_g17_uapi.h). */
+ * drm_asahi render payload (agxw_agx3_uapi.h). */
 /* The translator's view of the job's VM (command.rs GpuAddressSpace): only
  * client memory. Item 85: the driver's own objects share the VM, so a
  * command may not name any byte of [KERNEL_START, KERNEL_END), whatever the
@@ -916,7 +916,7 @@ static int translate_covers(void *context, uint64_t address, uint64_t size,
     return covers((struct agxw_g17_job *)context, address, size, access != AGXW_G17_GPU_READ);
 }
 
-/* drm.rs M5Queue::submit's render path (core/agxw_g17_translate.c, checked
+/* drm.rs M5Queue::submit's render path (core/agxw_agx3_translate.c, checked
  * against the Rust): the raw M5 payload against the VM, from the reference
  * profile (graphics_job.rs triangle_parameters). Writes nothing on refusal.
  * `refusal` (optional, 0.19.18.0) gets the translator's status and detail
@@ -3266,7 +3266,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
 /* ---- Queue 12: compute (0.19.20.0, FAILURE-MODES-g17-compute.md N) ------------------------ */
 /* m5/drm.rs compute admission, m5/live_boot.rs:447-513 (install, then
  * dispatch), m5/resources.rs:496-588 (outer record, retired-graphics gate),
- * through the WDK-free port core/agxw_g17_compute.c. One compute generation
+ * through the WDK-free port core/agxw_agx3_compute.c. One compute generation
  * at a time, in the render's slot (inflight_generation): render and compute
  * never overlap and share the outer ring. */
 

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /* WDK-free C11 port of the M5 application compute path of public Linux
  * drivers/gpu/drm/asahi/m5 at e50ba38b24140fc0751b811ea093c8f843bcec76, MIT
- * option (see agxw_g17_compute.h for the file and line map). Every check keeps
+ * option (see agxw_agx3_compute.h for the file and line map). Every check keeps
  * the Rust order; FAILURE-MODES-g17-compute.md names each rule. */
-#include "agxw_g17_compute.h"
-#include "agxw_g17_uapi.h"
+#include "agxw_agx3_compute.h"
+#include "agxw_agx3_uapi.h"
 #include <string.h>
 
 #define SAMPLER_SIZE UINT64_C(8)

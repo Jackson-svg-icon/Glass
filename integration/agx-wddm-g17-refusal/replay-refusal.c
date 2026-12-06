@@ -28,8 +28,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "agxw_g17_job.h"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_refusal.h"
 
 struct oracle
 {

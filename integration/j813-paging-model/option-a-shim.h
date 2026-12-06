@@ -175,6 +175,6 @@ static inline PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority)
     return Mdl != NULL ? (PVOID)((UCHAR *)Mdl->StartVa + Mdl->ByteOffset) : NULL;
 }
 
-BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter);
+BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter);
 
 #endif

@@ -12,8 +12,8 @@
 #include <stdint.h>
 
 #include "agxw_contract.h"
-#include "agxw_g17_bundle.h"
-#include "agxw_g17_uapi.h"
+#include "agxw_agx3_bundle.h"
+#include "agxw_agx3_uapi.h"
 #include "kmd_uapi.h"
 
 #if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -22,7 +22,7 @@
 
 /* ---- fixed facts (cited) ---- */
 
-/* queue usc_exec_base: agxw_g17_job.c USC_EXEC_BASE, m5-drm-render.c USC_BASE */
+/* queue usc_exec_base: agxw_agx3_job.c USC_EXEC_BASE, m5-drm-render.c USC_BASE */
 #define G17TC_USC_BASE UINT64_C(0x10000000000)
 #define G17TC_USC_WINDOW (UINT64_C(1) << 32)
 /* Default DMA (command) buffer VA: the J813 profile's data_start
@@ -34,7 +34,7 @@
 #define G17TC_WDDM_4K UINT64_C(0x1000)
 #define G17TC_PAGE UINT64_C(0x4000)
 #define G17TC_ALLOC_ALIGN_LOG2 16u
-/* replay.c / agxw_g17_job.c: a run is at most 64 contiguous same-flag pages. */
+/* replay.c / agxw_agx3_job.c: a run is at most 64 contiguous same-flag pages. */
 #define G17TC_RUN_MAX_PAGES 64u
 #define G17TC_MAX_SEGMENTS AGXW_G17_BUNDLE_MAX_PAGES
 #define G17TC_OUTPUT_PAGES (AGXW_G17_TRIANGLE_BYTES / AGXW_G17_BUNDLE_PAGE)

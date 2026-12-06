@@ -25,7 +25,7 @@ bit 1 write); covers() is true when one region holds the whole range with
 the needed permission. The window is `win=base:user_start:user_end`.
 
 The triangle inputs (command bytes, `triangle_parameters()` profile and
-controls) come from core/agxw_g17_job.c through run.py's job shim; nothing
+controls) come from core/agxw_agx3_job.c through run.py's job shim; nothing
 here transcribes them.
 """
 import importlib.util
@@ -283,7 +283,7 @@ class CaseFile:
         return "\n".join(self.lines) + "\n"
 
     def job(self, cid, cls, cmd, enc, generation, expect=None):
-        """The "job" op: the submit fields, then what agxw_g17_job.c /
+        """The "job" op: the submit fields, then what agxw_agx3_job.c /
         graphics_job.rs do with the result at the job E2E's placements
         (integration/agx-wddm-g17-job X_*, the 2026-09-12 J813 log's) for
         `generation`. `enc` is the encoders harness's cases module: its

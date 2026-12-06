@@ -12,19 +12,19 @@ successful start.
 Compiled actual bodies (extracted from the tree, nothing edited):
 AppleAgxWddm.c AgxwAddDevice, AgxwLifecycleHasRetainedOwnership,
 AgxwLifecycleRecordStartFailure, AgxwFinalizePnpRetainedStop,
-AgxwJ813StartFailedAfterArm, AgxwG17BackendStart, AgxwCloseAndDrainSubmissions,
-AgxwStopGpuDevice, AgxwJ813StopUnified, AgxwStopDevice, AgxwRemoveDevice,
+AgxwUnifiedStartFailedAfterArm, AgxwG17BackendStart, AgxwCloseAndDrainSubmissions,
+AgxwStopGpuDevice, AgxwStopUnified, AgxwStopDevice, AgxwRemoveDevice,
 AgxwTdrTransientOwnerMask, AgxwQuiesceGpuDmaFailStop, AgxwSetPowerState;
-AppleAgxWddm.h AgxwIsJ813UnifiedOwner, AgxwNoteFirmwareDownAt, the KMD wait
+AppleAgxWddm.h AgxwIsUnifiedOwner, AgxwNoteFirmwareDownAt, the KMD wait
 helpers; AppleAgxWddmUnifiedGpu.c AgxwG17ConsumeUnifiedArm, AgxwG17SessionStopRetained
-and the arm statuses; agxw_g17_boot.c's retained stop; AppleDisplay.c (built
+and the arm statuses; agxw_agx3_boot.c's retained stop; AppleDisplay.c (built
 with APPLE_DISPLAY_DIRECT_SESSION=1 as build-macos.sh builds it) the J813
 embedded claim statics, AppleDisplayDirectEmbeddedRemoveBegin/Complete,
 AppleDisplayRemoveDeviceCommon, AppleDisplayLibraryRemoveEmbedded,
 AppleDisplayLibrarySetDirectResourceInventory, AppleDisplaySetPowerState;
 AppleDisplayDirectSessionPlatform.c AppleDisplayDirectOwnerActive and
 AppleDisplayDirectOwnerSetPanelPower; AppleDisplayDirectCore.c's window table and
-asi_direct_resources_validate; AppleAgxWddmUnified.c AgxwJ813UnifiedPreflight with
+asi_direct_resources_validate; AppleAgxWddmUnified.c AgxwUnifiedPreflight with
 its identity, parameter and RAM-overlap helpers; the cores agxw_lifecycle.c,
 agxw_tdr_policy.c, agxw_unified_resources.c, agxw_unified_admission.c and
 agxw_unified_noprod.c. AgxwStartDevice's FULL dispatch is mirrored; its lines
@@ -56,7 +56,7 @@ FILES = {"AppleAgxWddm.c": KM / "AppleAgxWddm.c", "AppleAgxWddm.h": KM / "AppleA
          "AppleDisplay.c": DISP / "AppleDisplay.c",
          "AppleDisplayDirectCore.c": DISP / "AppleDisplayDirectCore.c",
          "AppleDisplayDirectSessionPlatform.c": DISP / "AppleDisplayDirectSessionPlatform.c",
-         "agxw_g17_boot.c": CORE / "agxw_g17_boot.c"}
+         "agxw_agx3_boot.c": CORE / "agxw_agx3_boot.c"}
 
 FAILED_START = ["failed_start_remove_" + s for s in ("arm_stuck", "marker", "pool", "gpu_boot",
                                                      "queues", "dcp_start", "source_count",
@@ -78,13 +78,13 @@ MUTANTS = {
     # M1: keyed on the owner predicate (set before the arm, :1394).
     "m1_keyed_on_owner_predicate": (
         "AppleAgxWddm.c", GUARD,
-        "(AgxwIsJ813UnifiedOwner(Adapter) && !Adapter->J813UnifiedShown)",
+        "(AgxwIsUnifiedOwner(Adapter) && !Adapter->J813UnifiedShown)",
         ["before_arm_remove_arm_gone_at_consumption"]),
     # M1: Remove's keep guard gone: Remove after a failed post-arm start runs
     # Stop and, without a G17 session, the ordinary teardown.
     "m1_guard_removed": (
         "AppleAgxWddm.c",
-        "    if (AgxwJ813KeepContext(adapter)) {\n        AgxwJ813KeepAndCancelCallbacks(adapter, TRUE);\n"
+        "    if (AgxwUnifiedKeepContext(adapter)) {\n        AgxwUnifiedKeepAndCancelCallbacks(adapter, TRUE);\n"
         "        return STATUS_SUCCESS;\n    }\n    {\n        NTSTATUS status = AgxwStopDevice(adapter);",
         "    {\n        NTSTATUS status = AgxwStopDevice(adapter);",
         ["failed_start_remove_arm_stuck", "failed_start_remove_marker", "failed_start_remove_pool"]),
@@ -97,8 +97,8 @@ MUTANTS = {
     "m1_stop_guard_missing": (
         "AppleAgxWddm.c",
         "    /* M1 (ruling 4): a kept context is stopped by software only. */\n"
-        "    if (adapter != NULL && AgxwJ813KeepContext(adapter)) {\n"
-        "        AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);\n        return STATUS_SUCCESS;\n    }\n",
+        "    if (adapter != NULL && AgxwUnifiedKeepContext(adapter)) {\n"
+        "        AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);\n        return STATUS_SUCCESS;\n    }\n",
         "", A5),
     # Ruling 5: a timer left armed after a kept exit (the vsync ExTimer).
     "m1_timer_left_armed": (
@@ -107,17 +107,17 @@ MUTANTS = {
         "", A5),
     # Ruling 5: the condition ignores the commit.
     "m1_ignores_commit": (
-        "AppleAgxWddm.c", "    if (NT_SUCCESS(status))\n        AgxwJ813NoteShown(adapter);\n", "",
+        "AppleAgxWddm.c", "    if (NT_SUCCESS(status))\n        AgxwUnifiedNoteShown(adapter);\n", "",
         ["a5_after_commit_runs_unified_stop", "remove_after_success_unchanged"]),
     # Ruling 5: the condition ignores the present.
     "m1_ignores_present": (
-        "AppleAgxWddm.c", "        AgxwJ813NoteShown(context->Adapter);\n", "        (VOID)0;\n",
+        "AppleAgxWddm.c", "        AgxwUnifiedNoteShown(context->Adapter);\n", "        (VOID)0;\n",
         ["a5_after_present_runs_unified_stop"]),
     # Ruling 7: a kept exit (a unified stop failed at stage 1) returns its failing status.
     "m1_kept_exit_failing_status": (
         "AppleAgxWddm.c",
-        "            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);\n            return STATUS_SUCCESS;\n        }\n        return status;",
-        "            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);\n            return status;\n        }\n        return status;",
+        "            AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);\n            return STATUS_SUCCESS;\n        }\n        return status;",
+        "            AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);\n            return status;\n        }\n        return status;",
         ["stop_stage1_busy_keeps_pin"]),
     # Reviewer fix 1: the present-completion callback left registered on a kept exit.
     "m1_present_callback_left": (
@@ -149,7 +149,7 @@ MUTANTS = {
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
     # M1 (ruling 6): the arm's consumption does not pin the image.
     "m1_pin_missing": (
-        "AppleAgxWddmUnifiedGpu.c", "            AgxwJ813PinImageUntilReboot(Adapter);\n", "",
+        "AppleAgxWddmUnifiedGpu.c", "            AgxwUnifiedPinImageUntilReboot(Adapter);\n", "",
         FAILED_START + ["stop_stage1_busy_keeps_pin", "boot157_unarmed_then_armed"]),
     # M1: the PDO the service thread uses not referenced.
     "m1_pdo_pin_missing": (
@@ -158,7 +158,7 @@ MUTANTS = {
         "", FAILED_START + ["stop_stage1_busy_keeps_pin"]),
     # M1: Remove's record for the runner not written.
     "m1_record_missing": (
-        "AppleAgxWddm.c", "        AgxwJ813WriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
+        "AppleAgxWddm.c", "        AgxwUnifiedWriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused",
          "before_arm_remove_profile_failure", "before_arm_remove_arm_gone_at_consumption"]),
     # M2: a quiesce whose PMGR consistency test always fails is the deliberate
@@ -184,8 +184,8 @@ MUTANTS = {
 # context must pass too (its cases check whichever value is compiled in).
 VARIANTS = {
     "release_post_success_choice": (
-        "AppleAgxWddm.c", "#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED",
-        "#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_SUCCESS"),
+        "AppleAgxWddm.c", "#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED",
+        "#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS STATUS_SUCCESS"),
 }
 
 
@@ -213,7 +213,7 @@ def extract(src):
     k, h, g, d = src["AppleAgxWddm.c"], src["AppleAgxWddm.h"], src["AppleAgxWddmUnifiedGpu.c"], \
         src["AppleDisplay.c"]
     parts = ["/* AppleAgxWddm.h */"]
-    parts += [fn(h, n) for n in ("AgxwIsJ813UnifiedOwner", "AgxwUsesG17Backend",
+    parts += [fn(h, n) for n in ("AgxwIsUnifiedOwner", "AgxwUsesAgx3Backend",
                                  "AgxwNoteFirmwareDownAt")]
     nfd = mac(h, "AgxwNoteFirmwareDown")
     parts += [nfd + "\n" + h.split(nfd, 1)[1].split("\n", 2)[1]]
@@ -236,40 +236,40 @@ def extract(src):
                                  "AppleDisplayLibrarySetDirectResourceInventory",
                                  "AppleDisplaySetPowerState")]
     parts += ["/* AppleAgxWddmUnified.c */"]
-    parts += [fn(src["AppleAgxWddmUnified.c"], n) for n in ("AgxwJ813ReadParameter", "AgxwJ813RamOverlap",
-                                                        "AgxwJ813UnifiedIdentity",
-                                                        "AgxwJ813UnifiedPreflight")]
-    bt = src["agxw_g17_boot.c"]
-    parts += ["/* agxw_g17_boot.c */"] + [mac(bt, n) for n in ("BACKSTOP", "STOP_WAIT_US",
+    parts += [fn(src["AppleAgxWddmUnified.c"], n) for n in ("AgxwUnifiedReadParameter", "AgxwUnifiedRamOverlap",
+                                                        "AgxwUnifiedIdentity",
+                                                        "AgxwUnifiedPreflight")]
+    bt = src["agxw_agx3_boot.c"]
+    parts += ["/* agxw_agx3_boot.c */"] + [mac(bt, n) for n in ("BACKSTOP", "STOP_WAIT_US",
                                                                "STOP_STEP_US")]
     parts += [mac(bt, n) for n in ("CPU_CONTROL", "CPU_RUN", "CPU_STOP_SECOND_CLEAR")]
     parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_record", "wait_done",
                                   "wait_timeout", "cpu_stop_all", "agxw_g17_boot_stop_retained")]
     parts += ["/* AppleAgxWddmUnifiedGpu.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained")]
-    if "static volatile LONG AgxwJ813ImagePinned;" in g:
-        parts += ["static volatile LONG AgxwJ813ImagePinned;", fn(g, "AgxwJ813PinImageUntilReboot")]
+    if "static volatile LONG AgxwUnifiedImagePinned;" in g:
+        parts += ["static volatile LONG AgxwUnifiedImagePinned;", fn(g, "AgxwUnifiedPinImageUntilReboot")]
     else:  # trees before ruling 6
-        parts += ["static volatile LONG AgxwJ813ImagePinned;"]
+        parts += ["static volatile LONG AgxwUnifiedImagePinned;"]
     parts += [fn(g, "AgxwG17ConsumeUnifiedArm")]
     parts += ["/* AppleAgxWddm.c */"]
-    if re.search(r"(?m)^static VOID AgxwJ813WriteRemoveRecord\(", k):
-        i = k.index("#define AGXW_J813_REMOVE_KEY")
-        parts += [k[i:k.index("\n", k.index("\n", i) + 1) + 1], fn(k, "AgxwJ813WriteRemoveRecord")]
+    if re.search(r"(?m)^static VOID AgxwUnifiedWriteRemoveRecord\(", k):
+        i = k.index("#define AGXW_UNIFIED_REMOVE_KEY")
+        parts += [k[i:k.index("\n", k.index("\n", i) + 1) + 1], fn(k, "AgxwUnifiedWriteRemoveRecord")]
     else:  # the tree before M1
-        parts += ["static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
-    if "#define AGXW_J813_KEPT_RELEASE_POST_STATUS" in k:
-        parts += [mac(k, "AGXW_J813_KEPT_RELEASE_POST_STATUS")]
+        parts += ["static VOID AgxwUnifiedWriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
+    if "#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS" in k:
+        parts += [mac(k, "AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS")]
     else:  # trees before commit B
-        parts += ["#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED"]
-    for n in ("AgxwJ813KeepContext", "AgxwJ813KeepAndCancelCallbacks", "AgxwJ813NoteShown"):
+        parts += ["#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED"]
+    for n in ("AgxwUnifiedKeepContext", "AgxwUnifiedKeepAndCancelCallbacks", "AgxwUnifiedNoteShown"):
         if re.search(r"(?m)^static [A-Z]+ " + n + r"\(", k):
             parts += [fn(k, n)]
     parts += [fn(k, n) for n in ("AgxwAddDevice", "AgxwLifecycleHasRetainedOwnership",
                                  "AgxwLifecycleRecordStartFailure", "AgxwFinalizePnpRetainedStop",
-                                 "AgxwJ813StartFailedAfterArm", "AgxwG17BackendStart",
+                                 "AgxwUnifiedStartFailedAfterArm", "AgxwG17BackendStart",
                                  "AgxwCloseAndDrainSubmissions", "AgxwStopGpuDevice",
-                                 "AgxwJ813StopUnified", "AgxwStopDevice", "AgxwRemoveDevice",
+                                 "AgxwStopUnified", "AgxwStopDevice", "AgxwRemoveDevice",
                                  "AgxwTdrTransientOwnerMask", "AgxwQuiesceGpuDmaFailStop",
                                  "AgxwSetPowerState", "AgxwStopDeviceAndReleasePostDisplayOwnership",
                                  "AgxwUnload", "AgxwCommitVidPn")]
@@ -283,7 +283,7 @@ def extract(src):
 
 def source_checks(src):
     """The mirrored preflight lines, and where the M1 flag can live."""
-    pre = fn(src["AppleAgxWddmUnified.c"], "AgxwJ813UnifiedPreflight")
+    pre = fn(src["AppleAgxWddmUnified.c"], "AgxwUnifiedPreflight")
     start = fn(src["AppleAgxWddm.c"], "AgxwStartDevice")
     km = {p.name: p.read_text() for p in sorted(KM.glob("*.c"))}
     disp = {p.name: p.read_text() for p in sorted(DISP.glob("*.c"))}
@@ -374,7 +374,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     src = {n: p.read_text() for n, p in FILES.items()}
     inputs = list(FILES.values()) + [
-        CORE / "agxw_g17_boot.h", CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
+        CORE / "agxw_agx3_boot.h", CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
         CORE / "agxw_tdr_policy.c", CORE / "agxw_tdr_policy.h", CORE / "agxw_kmd_wait.h",
         CORE / "agxw_unified_resources.c", CORE / "agxw_unified_resources.h",
         CORE / "agxw_unified_admission.c", CORE / "agxw_unified_admission.h",
@@ -435,7 +435,7 @@ def main():
                    "G14 ASC/RTKit/PMGR/DCP-RTKit entry counts as a hardware touch.",
                    "AgxwStartDevice's three-line FULL dispatch is mirrored (pinned in "
                    "source_checks); the preflight itself is actual, fed a modelled 16-entry "
-                   "translated resource list built from the agxw_g17_boot.h and "
+                   "translated resource list built from the agxw_agx3_boot.h and "
                    "AppleDisplayDirectCore.h constants.",
                    "The owner's swaps (asi_direct_session_blank / present_scanout) are recorded "
                    "at asi_direct_owner_panel_power, not run.",

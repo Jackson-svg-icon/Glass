@@ -2,7 +2,7 @@
  *
  * The fourth program of the paging model: the GPU off, the coordinator's
  * forced path for a class A user past its bound (FAILURE-MODES C59-C66), as
- * the REAL code of core/agxw_g17_boot.c (compiled unchanged with its real
+ * the REAL code of core/agxw_agx3_boot.c (compiled unchanged with its real
  * dependencies) does it against a stand-in register file: the two firmware
  * roles' CPU_CONTROL and CPU_STATUS, the GPX and GFX power-state registers,
  * the mailbox, and the TLB invalidate. Once a case has seen the GPU off
@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 
 #ifndef AGXW_G17_GPU_OFF_STEP_FW_STOP
 /* A tree without the GPU off: its result's shape, and an answer that it

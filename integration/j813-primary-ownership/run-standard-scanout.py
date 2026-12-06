@@ -132,13 +132,13 @@ def main():
         mem, main_c = t, (D / 'km/AppleAgxWddm.c').read_text()
         assert 'AgxwG17RenderCpuAccessReadyLocked(Adapter)' in function(mem, 'AgxwMemoryPagingTransferLocked'), \
             'primary paging transfer gates on the readiness predicate'
-        assert 'AgxwG17RenderCpuAccessReadyLocked(Adapter)' in function(main_c, 'AgxwJ813StopUnified'), \
+        assert 'AgxwG17RenderCpuAccessReadyLocked(Adapter)' in function(main_c, 'AgxwStopUnified'), \
             'the unified stop stage 0 gates on the readiness predicate'
         assert 'AgxwG17RenderCpuAccessReadyLocked(' in function(mem, 'AgxwStandardCpuReadyLocked')
         for f in (D / 'km').glob('*.c'):
             if f.name != 'AppleAgxWddmUnifiedRender.c':
                 assert not re.search(r'->(?:Lost|TimeoutPending)\b', f.read_text()), f.name
-        fault = (D / 'core/agxw_g17_boot.c').read_text()
+        fault = (D / 'core/agxw_agx3_boot.c').read_text()
         assert 'cpu_stop_all(b);' in function(fault, 'agxw_g17_boot_fault'), 'boot_fault stops both CPUs'
         j['copy_record'] = d
         # Reviewer part 37 item 1: the origin record through its pinned decoder, once M writes it.
@@ -182,7 +182,7 @@ def main():
         for name, old, new in [
                 copy_skipped,
                 ('tdr-unified-pending',
-                 'if (AgxwIsJ813UnifiedOwner(Adapter))\n    {',
+                 'if (AgxwIsUnifiedOwner(Adapter))\n    {',
                  'if (0)\n    {'),
                 ('held-snapshot-reused',
                  'if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&',

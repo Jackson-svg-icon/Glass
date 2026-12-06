@@ -18,9 +18,9 @@
  * before the fix (aa53e1c), where it must be refused with detail 11.
  */
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
-#include "agxw_g17_job.h"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_boot.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_refusal.h"
 #include "agxw_paging.h"
 #include "agxw_direct_binding.h"
 #include "agx_uat.h"

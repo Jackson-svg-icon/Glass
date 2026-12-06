@@ -15,7 +15,7 @@
  */
 #include "agxw_unified_admission.h"
 
-int agxw_j813_cadence_matches(uint32_t period_100ns, uint32_t refresh_millihz)
+int agxw_unified_cadence_matches(uint32_t period_100ns, uint32_t refresh_millihz)
 {
     const uint64_t exact_scaled = UINT64_C(10000000000); /* 10^10 */
     uint64_t scaled;

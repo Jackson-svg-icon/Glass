@@ -396,7 +396,7 @@ static struct ntasi_agx_uat_prot g15_prot(uint32_t cls)
 /* Context-0 lower alias: 0x00c0000000000c8b (GPU RW NC, non-global). */
 static const struct ntasi_agx_uat_prot g15_prot_lower = {1, 2, 1, 0, 2, 0, 1};
 
-/* ---- Clock admission (matches agxw_g17_boot.c) ------------------------------------- */
+/* ---- Clock admission (matches agxw_agx3_boot.c) ------------------------------------- */
 
 static int admit_clock(struct agxw_g17_boot *b)
 {

@@ -3,7 +3,7 @@
  * Offline E2E for stage 1, tib_blocks per submit (driver 0.19.19.0,
  * drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md).
  *
- * The production job core (agxw_g17_job.c) runs on the production startup
+ * The production job core (agxw_agx3_job.c) runs on the production startup
  * core against this suite's firmware model (replay.c, reused through
  * AGXW_G17_JOB_MODEL_ONLY), through the WDDM calls (open on a device VM,
  * submit, service; split publication). At every draw doorbell the model
@@ -30,7 +30,7 @@
  */
 #define AGXW_G17_JOB_MODEL_ONLY 1
 #include "replay.c"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_refusal.h"
 
 #include <sys/stat.h>
 

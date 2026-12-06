@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Decode AgxwSnapshotCopyV1 (core/agxw_unified_snapshot_copy.h,
-struct agxw_j813_snapshot_copy_v1) as JSON: the per-present standard snapshot
+struct agxw_unified_snapshot_copy_v1) as JSON: the per-present standard snapshot
 refill's DeviceLock wait and copy time (SNAPSHOT-FLIP-FAILURES.md SF17).
 Written by the flip worker to the device driver key at most once a second
 while presents happen. Counts and microseconds only.

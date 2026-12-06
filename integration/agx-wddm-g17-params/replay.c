@@ -5,7 +5,7 @@
  *                                  or `<id> ERR:<errno> -`
  *   replay --checks checks.txt     layout, escape, identity and Mesa VA checks
  *
- * Builds against the production core (agxw_g17_params.c, agxw_profile.c,
+ * Builds against the production core (agxw_agx3_params.c, agxw_profile.c,
  * agxw_contract.c) and Mesa cd05d39's asahi_drm.h and agx_m5_va.h, which
  * run.py extracts from the pinned commit into the include path. */
 #include <stdarg.h>
@@ -16,7 +16,7 @@
 #include <string.h>
 
 #include "agxw_contract.h"
-#include "agxw_g17_params.h"
+#include "agxw_agx3_params.h"
 #include "agxw_profile.h"
 
 #include "asahi_drm.h" /* Mesa cd05d39 include/drm-uapi */

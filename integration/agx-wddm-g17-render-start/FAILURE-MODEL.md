@@ -556,7 +556,7 @@ returning success. dxgkrnl then abandoned the adapter.
       snapshot.
   - The TA ran; the fragment record was never published. So no fence
     retired, TDR fired at 2 s, and Windows then bugchecked.
-  - Cause: `split_ready` (core/agxw_g17_job.c) also required signals
+  - Cause: `split_ready` (core/agxw_agx3_job.c) also required signals
     STAMPS_A + 10 * 4 == generation * 0x100. Commit 1cfc4c3 added that
     after boot 72, which had proven the split 32/32 without it. The firmware
     writes both stamps only when the pair completes:
@@ -600,7 +600,7 @@ returning success. dxgkrnl then abandoned the adapter.
   37 pool hits, and the submit failed closed.
   - Cause: each device's first submit opens a new session
     (`AgxwG17rOpenJob`). The job places its graph at fixed kernel VAs.
-    `map_kernel` (core/agxw_g17_job.c, 0.19.11.0 lines 371-373, called
+    `map_kernel` (core/agxw_agx3_job.c, 0.19.11.0 lines 371-373, called
     from `build_job_graph` line 960) refuses a leaf that is already there,
     and the retained first session owns JOB_HIGH until reboot. The
     journal's 24 bits of detail for 0xfffffc20c1000000 read 0. Past the VAs

@@ -54,7 +54,7 @@ enum agxw_start_mode {
      * fails before touching hardware while that backend is incomplete. */
     AGXW_START_MODE_FULL = 2,
     /* J813 only. StartDevice runs the polled two-processor G17 firmware
-     * startup (core/agxw_g17_boot.c), persists its trace to the driver key,
+     * startup (core/agxw_agx3_boot.c), persists its trace to the driver key,
      * then fails the start on purpose: no adapter is published, so the
      * existing display driver keeps the screen. Firmware-visible memory is
      * retained until reboot whatever the outcome. */

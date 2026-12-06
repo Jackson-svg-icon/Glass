@@ -13,7 +13,7 @@
  * firmware_view.rs; m5/resources.rs; mmu/m5_context.rs; m5/live_boot.rs
  * submit_application and install_graphics_queues; m5/command.rs
  * translate_render_command; m5/drm.rs), dual-licensed, MIT option used.
- * Record encodings come from agxw_g17_render.h and agxw_g17_sksm.h.
+ * Record encodings come from agxw_agx3_render.h and agxw_agx3_sksm.h.
  * See integration/agx-wddm-g17-job/README.md and FAILURE-MODEL.md.
  *
  * Sequence (Linux generation 1): user VM (owned 42/42 root, private empty
@@ -30,12 +30,12 @@
  */
 #include <stddef.h>
 #include <stdint.h>
-#include "agxw_g17_boot.h"
-#include "agxw_g17_bundle.h"
-#include "agxw_g17_compute.h"
-#include "agxw_g17_render.h"
-#include "agxw_g17_translate.h"
-#include "agxw_g17_uapi.h"
+#include "agxw_agx3_boot.h"
+#include "agxw_agx3_bundle.h"
+#include "agxw_agx3_compute.h"
+#include "agxw_agx3_render.h"
+#include "agxw_agx3_translate.h"
+#include "agxw_agx3_uapi.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -614,7 +614,7 @@ struct agxw_g17_job {
     /* 0.19.20.0 (FAILURE-MODES-g17-compute.md N3): queue 12, built at the
      * first compute after a retired render and kept until reboot: descriptor
      * (with the DESC_LOW alias), entry ring (ENTRY_LOW alias), signals, graph
-     * and list at the agxw_g17_compute.h VAs. A compute in flight uses
+     * and list at the agxw_agx3_compute.h VAs. A compute in flight uses
      * inflight_generation (its compute generation), inflight_tag and the
      * COMPUTE phases, so nothing else publishes or hands the job off. */
     struct agxw_g17_job_memory compute_descriptor, compute_entry, compute_signals, compute_graph,
@@ -891,7 +891,7 @@ int agxw_g17_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_jo
  * slot 1 are rewritten with both rings at their start (item 92: 0.19.13.0
  * reset the lists but kept these counters, and boot 101's second device drew
  * a wrong image at its sixth generation). The scheduler, signals, queues,
- * job list and rings are left as they are (classification in agxw_g17_job.c).
+ * job list and rings are left as they are (classification in agxw_agx3_job.c).
  * Ends with the platform barrier. Needs a handoff-ready job whose VM is no
  * longer published: ERR_STATE otherwise, nothing written, job->scrub_detail =
  * inflight << 32 | generation, AGXW_G17_JOB_SCRUB_PUBLISHED | context, or the

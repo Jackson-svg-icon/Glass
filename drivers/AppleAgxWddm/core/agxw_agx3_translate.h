@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "agxw_g17_render.h"
+#include "agxw_agx3_render.h"
 
 #if defined(__cplusplus)
 extern "C" {

@@ -64,7 +64,7 @@ inside the armed probe after the startup reached RUNNING.
 
 ## Added while porting the runtime (2026-11-09)
 
-Written before `core/agxw_g17_job.c`, from a second reading of the same
+Written before `core/agxw_agx3_job.c`, from a second reading of the same
 Linux sources. None of these relaxes an item above.
 
 Input and translation
@@ -556,7 +556,7 @@ since all of it is mapped RW in its VM too.
     the reset break the firmware. `agxw_g17_job_scrub` returns the session
     to what a fresh `agxw_g17_job_open` builds before any other VM can map
     it, and the rebind refuses a session that is not scrubbed. The table in
-    `agxw_g17_job.c` classifies every object. Ways it could fail, and the
+    `agxw_agx3_job.c` classifies every object. Ways it could fail, and the
     guard for each:
     - An object a client VM maps is missed. The scrub walks the same
       `user_objects` list the rebind maps (35 objects, 46,088,192 bytes for
@@ -697,7 +697,7 @@ firmware model and injects one fault per case. Item -> case:
 | 38 | recovery report during draw: the type-4 record is logged and indexed |
 | 39, 41, 42 | every fault: post-mortem taken once after the stop, objects equal retained memory; every refusal: none taken |
 | 40 | every fault: never success; recovery during draw: 0xa5 image counted only in the post-mortem |
-| 43 | boot core refuses any trace bit but 0x200 (agxw_g17_boot.c argument check) |
+| 43 | boot core refuses any trace bit but 0x200 (agxw_agx3_boot.c argument check) |
 | 46 | recovery report during draw: every firmware view resolves and equals the model's memory at its VA (an unresolved view is reported by page index; not modelled) |
 | 47 | recovery report during draw: doorbell and failure counters recorded, failure after doorbell |
 | 44, 45 | Windows glue only (hardware run); not modelled |

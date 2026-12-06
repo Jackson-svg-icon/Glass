@@ -51,7 +51,7 @@ try:
   original=km.JOB_C.read_text()
   for name,needle,replacement,witness in mutations:
    assert original.count(needle)==1, 'mutant needle '+name
-   md=out/'mutants'/name;md.mkdir(parents=True);src=md/'agxw_g17_job.c';src.write_text(original.replace(needle,replacement,1))
+   md=out/'mutants'/name;md.mkdir(parents=True);src=md/'agxw_agx3_job.c';src.write_text(original.replace(needle,replacement,1))
    sources=[src if x==km.JOB_C else x for x in km.CORE_SOURCES]
    built=run(flags+[HERE/'e2e.c']+sources+['-o',md/'e2e'],'mutants/'+name+'/build.log')
    assert built==0,'mutant build '+name

@@ -19,7 +19,7 @@
  *   AgxwSubmitCommandVirtualAdmitted: AgxwSubmitCommandVirtualInner condensed
  *   to its G17 path, over the real AgxwSubmitArgumentsValidate, the real
  *   adapter gate (AgxwSubmitAdapterAdmitsLocked), the real AgxwSubmitG17Locked
- *   and, inside the G17 render submit, the real AgxwJ813NoProducerRefuse
+ *   and, inside the G17 render submit, the real AgxwUnifiedNoProducerRefuse
  *   (J813.c). G17Render.c's own checks are stood in for: fm.exit makes one of
  *   them refuse with that function's journal reason and status.
  * - The legacy FIFO. DxgkDdiSubmitCommand's paging fence is queued there and
@@ -206,7 +206,7 @@ static VOID fm_notify(HANDLE DeviceHandle, DXGKARGCB_NOTIFY_INTERRUPT_DATA *Data
 }
 
 /* ---- the rest of the driver ---- */
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter) { (void)Adapter; return FALSE; }
 BOOLEAN AgxwTdrSubmitAdmissionOpen(PAGXW_ADAPTER Adapter) { (void)Adapter; return !fm.tdr_closed; }
 BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
@@ -338,7 +338,7 @@ BOOLEAN AgxwCompletionKickFenceDependencies(PAGXW_ADAPTER Adapter) { (void)Adapt
 static struct agxw_hardware_profile fm_profile = { .id = AGXW_PROFILE_J813 };
 static AGXW_CONTEXT fm_context = { .ContextId = 7u };
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter) { (void)Adapter; return &fm_profile; }
-BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter) { (void)Adapter; return fm.first_draw_passes++ == 0u; }
 VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version)
 {
@@ -418,7 +418,7 @@ static int AgxwSubmitReadPhysical(void *Context, uint64_t PhysicalAddress, void 
     return -1;
 }
 /* Copied from J813.c by run.py. */
-NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);
 /* G17Render.c:2063-2098: the no-producer refusal first (2086), then the lost
@@ -432,7 +432,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
 
     (void)Context;
     *ArmPoll = FALSE;
-    status = AgxwJ813NoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes, SubmissionFenceId);
+    status = AgxwUnifiedNoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes, SubmissionFenceId);
     if (!NT_SUCCESS(status))
         return status;
     if (fm.exit == FX_LOST) {

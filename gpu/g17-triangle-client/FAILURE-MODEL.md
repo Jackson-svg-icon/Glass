@@ -59,7 +59,7 @@ Four separate ABIs, each checked independently:
    `m5-drm-render.c` initializer and (b) the real Linux
    `asahi_drm.h` at `e50ba38` when that tree is present.
    **Known divergence:** at `e50ba38` `asahi_drm.h` puts `prior_vdm` at 320,
-   while `m5/command.rs` (and the WDK-free port `agxw_g17_translate.c`) read it
+   while `m5/command.rs` (and the WDK-free port `agxw_agx3_translate.c`) read it
    at 0x100 and read only 272 bytes. The triangle has every byte from 256 to
    447 zero, so both readings agree; the host test asserts that tail is zero
    so this cannot silently start to matter.
@@ -85,7 +85,7 @@ The bundle uses two 4 MiB windows, `0x10_0000_0000` and `0x100_0000_0000`
 (the USC window base). Several shared validators the KMD uses today assume the
 J414s 39-bit layout (`AGXW_VM_USER_END = 0x7f_ffff_8000`), and the J813 profile
 classifies `[0x10_0000_0000, 0x18_0000_0000)` as driver-private while Linux
-(`m5-drm-render.c --native-va`) and `agxw_g17_job.c` put the kernel range at
+(`m5-drm-render.c --native-va`) and `agxw_agx3_job.c` put the kernel range at
 `[0x10_0040_0000, 0x18_0000_0000)`.
 
 - *Confusing failure*: a submit or context refusal that looks like a client
@@ -196,13 +196,13 @@ classifies `[0x10_0000_0000, 0x18_0000_0000)` as driver-private while Linux
 
 ## 16. Broken SHA-256 or oracle
 
-- The client carries its own SHA-256 (pulling `agxw_g17_job.c` in would drag
+- The client carries its own SHA-256 (pulling `agxw_agx3_job.c` in would drag
   the whole job core). It self-tests three FIPS 180-4 vectors at start-up on
   the target (exit 11 on failure). The host test checks the vectors, the
   million-`a` vector, split-update equivalence and, on macOS, CommonCrypto on
   random buffers; it also hashes the Linux RGBA and bundle to their known
   answers.
-- The oracle is `agxw_g17_triangle_check` from `core/agxw_g17_bundle.c`,
+- The oracle is `agxw_g17_triangle_check` from `core/agxw_agx3_bundle.c`,
   compiled unchanged; the host test runs it on the Linux RGBA (18432/47104/0/0).
 
 ## 17. Packaging

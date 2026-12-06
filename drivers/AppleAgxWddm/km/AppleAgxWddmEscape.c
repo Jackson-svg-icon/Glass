@@ -27,7 +27,7 @@
  * Pure device-property reads with no WDDM equivalent: GET_PARAMS, GET_TIME
  * and GET_POOL, plus device-scoped QUERY_ALLOCATION metadata (CONTRACT.md
  * SS8). On the G17 render adapter GET_PARAMS is the
- * 616-byte record of core/agxw_g17_params.c and GET_POOL is refused (no
+ * 616-byte record of core/agxw_agx3_params.c and GET_POOL is refused (no
  * backing pool on the aperture-only path; the D3DKMT winsys never asks).
  *
  * The rule this file exists to enforce is that nothing which allocates, binds,
@@ -160,7 +160,7 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
             return STATUS_INVALID_PARAMETER;
         }
-        if (AgxwUsesG17Backend(Adapter)) {
+        if (AgxwUsesAgx3Backend(Adapter)) {
             if (!Adapter->G17ParamsValid ||
                 required != (uint32_t)sizeof(Adapter->G17Params)) {
                 AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Original C. Format and oracle follow the private j813-linux tools
  * (gpu/build-m5-graphics-bundle.py, linux/tools/aurora/j813/m5-drm-render.c). */
-#include "agxw_g17_bundle.h"
+#include "agxw_agx3_bundle.h"
 #include <string.h>
 
 static const uint64_t window_start[2] = {UINT64_C(0x1000000000), UINT64_C(0x10000000000)};

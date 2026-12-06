@@ -3,7 +3,7 @@
 """Stage E section C (FULL-NO-PRODUCER-FAILURES.md FP15-FP17, FP19): the
 cases the main full-start workflow lacks.
 
-1. np-gate-e2e: the actual AgxwJ813NoProducerRefuse + agxw_j813_np_classify:
+1. np-gate-e2e: the actual AgxwUnifiedNoProducerRefuse + agxw_unified_np_classify:
    every bound NULL, empty and one byte short (exact-size heap buffers under
    ASan), each kind's counter and journal fields, the state clear, the gate
    version; and, against np-stub-classify.c, an out-of-range kind clamped.
@@ -95,13 +95,13 @@ def source_checks(texts):
     render = texts['AppleAgxWddmUnifiedRender.c']
     name, a, b = defs['AgxwG17RenderSubmitLocked']
     submit = render[a:b]
-    gate = submit.find('AgxwJ813NoProducerRefuse(')
+    gate = submit.find('AgxwUnifiedNoProducerRefuse(')
     later = ['AgxwG17rOpenJob(', 'AgxwG17rRebindJob(', 'agxw_g17_job_check_compute(',
              'AgxwPrimaryWritesAcquireLocked(', 'vm->PendingCount++', 'AgxwG17rPublish(',
              'agxw_vm_g17_fence_push(']
     sites = [(n, line_of(t, m.start())) for n, t in texts.items()
              for m in re.finditer(r'\bAgxwJ813NoProducerRefuse\(', t)
-             if not re.match(r'NTSTATUS AgxwJ813NoProducerRefuse\(', t[t.rfind('\n', 0, m.start()) + 1:m.end()])]
+             if not re.match(r'NTSTATUS AgxwUnifiedNoProducerRefuse\(', t[t.rfind('\n', 0, m.start()) + 1:m.end()])]
     job = {}
     for n, t in texts.items():
         for m in re.finditer(r'\bagxw_g17_job_(open|submit|submit_compute|run_[a-z_]+)\(', t):
@@ -110,7 +110,7 @@ def source_checks(texts):
     pending_enqueue = [(n, line_of(t, m.start())) for n, t in texts.items()
                        for m in re.finditer(r'vm->PendingCount\+\+', t)]
     probe = {f for f, (n, _, _) in defs.items() if n == 'AppleAgxWddmUnifiedGpu.c'}
-    work = ['AgxwG17RenderSubmitLocked', 'AgxwJ813NoProducerRefuse', 'AgxwG17rOpenJob',
+    work = ['AgxwG17RenderSubmitLocked', 'AgxwUnifiedNoProducerRefuse', 'AgxwG17rOpenJob',
             'AgxwG17rRebindJob', 'AgxwG17rPublish', 'AgxwSubmitG17Locked']
     roots = {'present': ['AgxwPresent'], 'paging': ['AgxwBuildPagingBuffer', 'AgxwSubmitCommand'],
              'render (legacy DDI)': ['AgxwRender']}
@@ -134,7 +134,7 @@ def source_checks(texts):
     job_creators = {rhs.strip() for _, _, rhs in job_sets} - {'NULL'}
     checks = {
         'the gate has exactly one call site, in AgxwG17RenderSubmitLocked':
-            len(sites) == 1 and sites[0][0] == 'AppleAgxWddmUnifiedRender.c' and a <= render.index('AgxwJ813NoProducerRefuse(', a) < b,
+            len(sites) == 1 and sites[0][0] == 'AppleAgxWddmUnifiedRender.c' and a <= render.index('AgxwUnifiedNoProducerRefuse(', a) < b,
         'the gate runs before job open, rebind, compute check, write set, pending enqueue, publish and fence push':
             gate >= 0 and all(n not in submit or gate < submit.index(n) for n in later) and
             sum(1 for n in later if n in submit) >= 6,
@@ -157,12 +157,12 @@ def source_checks(texts):
         'present, paging and the legacy render DDI cannot reach the gate or the job core':
             all(not v for v in reach.values()),
         'the call graph is live: the submit DDI does reach the gate':
-            'AgxwJ813NoProducerRefuse' in reaches(graph, ['AgxwSubmitCommandVirtual'], work),
+            'AgxwUnifiedNoProducerRefuse' in reaches(graph, ['AgxwSubmitCommandVirtual'], work),
     }
     evidence = {
         'gate_call_sites': ['%s:%d' % s for s in sites],
-        'gate_definition': '%s:%d' % (defs['AgxwJ813NoProducerRefuse'][0],
-                                       line_of(texts[defs['AgxwJ813NoProducerRefuse'][0]], defs['AgxwJ813NoProducerRefuse'][1])),
+        'gate_definition': '%s:%d' % (defs['AgxwUnifiedNoProducerRefuse'][0],
+                                       line_of(texts[defs['AgxwUnifiedNoProducerRefuse'][0]], defs['AgxwUnifiedNoProducerRefuse'][1])),
         'render_submit_locked': '%s:%d' % (name, line_of(render, a)),
         'later_steps': {n: 'AppleAgxWddmUnifiedRender.c:%d' % line_of(render, a + submit.index(n)) for n in later if n in submit},
         'callers': {f: callers(graph, f) for f in ('AgxwG17RenderSubmitLocked', 'AgxwSubmitG17Locked',
@@ -188,8 +188,8 @@ def run(cmd, label, where, check=True, env=None):
 
 def stage(where, j813, core, render_text):
     where.mkdir(parents=True, exist_ok=True)
-    (where / 'gate.inc').write_text(fn(j813, 'AgxwJ813NoProducerRefuse'))
-    (where / 'owner.inc').write_text(fn((K / 'AppleAgxWddm.h').read_text(), 'AgxwIsJ813UnifiedOwner'))
+    (where / 'gate.inc').write_text(fn(j813, 'AgxwUnifiedNoProducerRefuse'))
+    (where / 'owner.inc').write_text(fn((K / 'AppleAgxWddm.h').read_text(), 'AgxwIsUnifiedOwner'))
     (where / 'agxw_unified_noprod.c').write_text(core)
     (where / 'AppleAgxWddmUnifiedRender.c.txt').write_text(render_text)
 
@@ -228,8 +228,8 @@ def present_build(where):
             '\ntypedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;\n' + write +
             '\n#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3\n' + '\n'.join(function(t, n) for n in funcs))
     (where / 'actual.h').write_text(code)
-    (where / 'gate.inc').write_text(fn((K / 'AppleAgxWddmUnified.c').read_text(), 'AgxwJ813NoProducerRefuse'))
-    boot = (C / 'agxw_g17_boot.h').read_text()
+    (where / 'gate.inc').write_text(fn((K / 'AppleAgxWddmUnified.c').read_text(), 'AgxwUnifiedNoProducerRefuse'))
+    boot = (C / 'agxw_agx3_boot.h').read_text()
     ddi = re.search(r'AGXW_G17_DDI_SUBMIT = (\d+)', boot).group(1)
     reason = re.search(r'AGXW_G17_REASON_NO_PRODUCER = (\d+)', boot).group(1)
     shim = (P / 'standard-shim.h').read_text()
@@ -260,7 +260,7 @@ def main():
     inputs += [K / n for n in ('AppleAgxWddmUnified.c', 'AppleAgxWddmUnifiedRender.c', 'AppleAgxWddmSubmit.c',
                                'AppleAgxWddmMemory.c', 'AppleAgxWddm.h')]
     inputs += [C / n for n in ('agxw_unified_noprod.c', 'agxw_unified_noprod.h', 'agxw_unified_admission.h',
-                               'agxw_g17_boot.h')]
+                               'agxw_agx3_boot.h')]
     inputs += [P / 'standard-shim.h', P / 'run.py', R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md',
                pathlib.Path(CC).resolve()]
     before = {str(p): pin(p) for p in inputs}
@@ -288,23 +288,23 @@ def main():
     ok = (all(v['returncode'] == 0 for k, v in results.items() if k != 'source') and all(checks.values()))
 
     # Mutants: (name, file, needle, replacement, what kills it)
-    G = ('    status = AgxwJ813NoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes,\n'
+    G = ('    status = AgxwUnifiedNoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes,\n'
          '                                      SubmissionFenceId);\n'
          '    if (!NT_SUCCESS(status))\n        return status;\n')
     after_open = ('        status = AgxwG17rRebindJob(st, vm, VmId, Context);\n'
                   '        if (!NT_SUCCESS(status))\n            return status;\n    }\n')
     mutants = [
-        ('kind-unclassified', 'core', 'else if (type == AGXW_J813_NP_CMD_COMPUTE)\n            kind = AGXW_J813_NP_COMPUTE;',
+        ('kind-unclassified', 'core', 'else if (type == AGXW_UNIFIED_NP_CMD_COMPUTE)\n            kind = AGXW_UNIFIED_NP_COMPUTE;',
          '', 'gate'),
         ('gate-after-job-open', 'render', None, None, 'source'),
-        ('header-bound-weakened', 'core', 'cmd_bytes >= AGXW_J813_NP_HEADER_BYTES', 'cmd_bytes >= 2u', 'gate'),
-        ('private-bound-weakened', 'core', 'priv_bytes >= AGXW_J813_NP_V6_BYTES', 'priv_bytes >= 28u', 'gate'),
+        ('header-bound-weakened', 'core', 'cmd_bytes >= AGXW_UNIFIED_NP_HEADER_BYTES', 'cmd_bytes >= 2u', 'gate'),
+        ('private-bound-weakened', 'core', 'priv_bytes >= AGXW_UNIFIED_NP_V6_BYTES', 'priv_bytes >= 28u', 'gate'),
         ('clamp-removed', 'j813', 'if (kind >= sizeof(Adapter->J813NoProducerRefused) / sizeof(Adapter->J813NoProducerRefused[0]))',
          'if (0)', 'clamp'),
-        ('owner-test-removed', 'j813', 'if (!AgxwIsJ813UnifiedOwner(Adapter))', 'if (1)', 'gate'),
-        ('flag-decides', 'j813', 'if (!AgxwIsJ813UnifiedOwner(Adapter))', 'if (!Adapter->J813NoGpuProducer)', 'gate'),
-        ('owner-and-flag', 'j813', 'if (!AgxwIsJ813UnifiedOwner(Adapter))',
-         'if (!AgxwIsJ813UnifiedOwner(Adapter) || !Adapter->J813NoGpuProducer)', 'gate'),
+        ('owner-test-removed', 'j813', 'if (!AgxwIsUnifiedOwner(Adapter))', 'if (1)', 'gate'),
+        ('flag-decides', 'j813', 'if (!AgxwIsUnifiedOwner(Adapter))', 'if (!Adapter->J813NoGpuProducer)', 'gate'),
+        ('owner-and-flag', 'j813', 'if (!AgxwIsUnifiedOwner(Adapter))',
+         'if (!AgxwIsUnifiedOwner(Adapter) || !Adapter->J813NoGpuProducer)', 'gate'),
     ]
     killed = []
     for name, which, needle, repl, kind in mutants:

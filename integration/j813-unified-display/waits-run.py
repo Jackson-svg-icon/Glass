@@ -57,7 +57,7 @@ def main():
     # Call sites the model does not run: every converted loop uses the wait
     # core with its class; no counted limit is left; the 40 ms flip wait and
     # the display core's counted polls are unchanged (failure 15).
-    stop = fn(main_c, 'AgxwJ813StopUnified')
+    stop = fn(main_c, 'AgxwStopUnified')
     sources = {
         '3a stop retirement uses the wait core': 'AGXW_KMD_WAIT_STOP_RETIRE' in stop and
             'AgxwKmdWaitStep(Adapter, &wait' in stop and 'AGXW_SUBMIT_DRAIN_POLLS' not in stop,

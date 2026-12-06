@@ -12,7 +12,7 @@
  */
 
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 
 #include "agxw_dma_copy.h"
 
@@ -347,7 +347,7 @@ static BOOLEAN AgxwMemoryAdapterReady(const PAGXW_ADAPTER Adapter)
            Adapter->FirmwareBooted && Adapter->Uat != NULL &&
            (InterlockedCompareExchange(
                 &Adapter->BackingPoolReady, 0, 0) != 0 ||
-            AgxwUsesG17Backend(Adapter) ||
+            AgxwUsesAgx3Backend(Adapter) ||
             (Adapter->G17PrimaryWriteContract && Adapter->G17PrimaryPool != NULL));
 }
 
@@ -1821,7 +1821,7 @@ static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG *V
 }
 
 static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
-    const struct agxw_j813_snapshot_slot_v1 *Record, BOOLEAN Flush)
+    const struct agxw_unified_snapshot_slot_v1 *Record, BOOLEAN Flush)
 {
     HANDLE key;
     UNICODE_STRING name;
@@ -1911,11 +1911,11 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
     /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */
-    struct agxw_j813_snapshot_copy_v1 CopyRecord;
+    struct agxw_unified_snapshot_copy_v1 CopyRecord;
     uint64_t CopyFlushedAt100ns;
     /* 0.20.3.0 origin counter (AgxwRefillOriginV1), beside the copy
      * record and flushed with it, under DeviceLock. */
-    struct agxw_j813_refill_origin_v1 OriginRecord;
+    struct agxw_unified_refill_origin_v1 OriginRecord;
     /* U1b (0.20.3.0): the whole-frame source MDL (one piece at a time), used
      * only by AgxwStandardSnapshotCopyLocked under DeviceLock (both its
      * callers hold it); the pieces copied by spans instead (a refused map),
@@ -1929,7 +1929,7 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
      * write is done. Under AgxwMemoryLock after publication. */
     BOOLEAN SlotOwnReady;
     BOOLEAN SlotRecorded;
-    struct agxw_j813_snapshot_slot_v1 SlotRecord;
+    struct agxw_unified_snapshot_slot_v1 SlotRecord;
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
     /* Parallel snapshot copy helpers (7 helpers + caller = 8 threads on
      * high-core-count Apple Silicon, e.g. M3 Max 16c @ 3456x2234 120 Hz). */
@@ -2199,7 +2199,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     AGXW_G17_PRIMARY_POOL *pool;
     PHYSICAL_ADDRESS low, high, boundary;
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
-    struct agxw_j813_snapshot_slot_v1 *record;
+    struct agxw_unified_snapshot_slot_v1 *record;
     ULONG requested = 0;
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)) ||
@@ -2240,23 +2240,23 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
      * released pool slots (mode 0), recorded, and pool init still succeeds.
      * Absent, 0 or anything else is mode 0. */
     record = &pool->SlotRecord;
-    record->magic = AGXW_J813_SNAPSHOT_SLOT_MAGIC;
-    record->version = AGXW_J813_SNAPSHOT_SLOT_VERSION;
+    record->magic = AGXW_UNIFIED_SNAPSHOT_SLOT_MAGIC;
+    record->version = AGXW_UNIFIED_SNAPSHOT_SLOT_VERSION;
     record->bytes = (uint32_t)sizeof(*record);
-    record->requested = AGXW_J813_SNAPSHOT_SLOT_ABSENT;
-    record->applied = AGXW_J813_SNAPSHOT_SLOT_RELEASED;
-    record->copy_loop_requested = AGXW_J813_SNAPSHOT_SLOT_ABSENT;
+    record->requested = AGXW_UNIFIED_SNAPSHOT_SLOT_ABSENT;
+    record->applied = AGXW_UNIFIED_SNAPSHOT_SLOT_RELEASED;
+    record->copy_loop_requested = AGXW_UNIFIED_SNAPSHOT_SLOT_ABSENT;
     if (AgxwG17PoolParameter(Adapter, L"AgxwSnapshotSlotCache", &requested))
         record->requested = requested;
-    if (record->requested == AGXW_J813_SNAPSHOT_SLOT_OWN_WC) {
+    if (record->requested == AGXW_UNIFIED_SNAPSHOT_SLOT_OWN_WC) {
         NTSTATUS own = AgxwG17OwnSlotChunksAllocate(pool, low, high, boundary);
         record->status = (int32_t)own;
         if (NT_SUCCESS(own)) {
             pool->SlotOwnReady = TRUE;
             record->own_capacity_pages = AGXW_G17_OWN_PAGES_PER_SLOT;
         }
-    } else if (record->requested != AGXW_J813_SNAPSHOT_SLOT_ABSENT &&
-               record->requested != AGXW_J813_SNAPSHOT_SLOT_RELEASED) {
+    } else if (record->requested != AGXW_UNIFIED_SNAPSHOT_SLOT_ABSENT &&
+               record->requested != AGXW_UNIFIED_SNAPSHOT_SLOT_RELEASED) {
         record->status = (int32_t)STATUS_NOT_SUPPORTED; /* unknown: mode 0 */
     }
     RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
@@ -2334,7 +2334,7 @@ static NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     NTSTATUS status = STATUS_SUCCESS;
-    struct agxw_j813_snapshot_slot_v1 record;
+    struct agxw_unified_snapshot_slot_v1 record;
     BOOLEAN recorded = FALSE;
     if (Pages == 0 || Pages > AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES)
         return STATUS_NOT_SUPPORTED;
@@ -2352,7 +2352,7 @@ static NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages)
             pool->Snapshots[slot].First = 0;
             pool->Snapshots[slot].Pages = Pages;
         }
-        pool->SlotRecord.applied = AGXW_J813_SNAPSHOT_SLOT_OWN_WC;
+        pool->SlotRecord.applied = AGXW_UNIFIED_SNAPSHOT_SLOT_OWN_WC;
     } else {
         /* Mode 0, the released path. Mode 1's chunks too small for this
          * reservation (another mode size): recorded, and they stay unused. */
@@ -3196,7 +3196,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
              &Adapter->BackingPoolReady, 0, 0) == 0 &&
          /* G17 render: metadata-only records need no pool; their pages are
           * leased lazily (AgxwG17RenderLeaseShadowPage). */
-         !(AgxwUsesG17Backend(Adapter) && !EagerBacking) &&
+         !(AgxwUsesAgx3Backend(Adapter) && !EagerBacking) &&
          !(Adapter->G17PrimaryWriteContract && Adapter->G17PrimaryPool != NULL &&
            (!EagerBacking || g17_primary))) ||
         TransactionReserve == (Owner != NULL) ||
@@ -3468,7 +3468,7 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
     if (*physical_slot != 0u)
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(mdl, block->AliasMdlStride);
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         /* 0.49.0.0: reclaimable, refcounted 16 KiB dynamic UMA slab backed by
          * Windows RAM; shared allocations alias the same slab across openers
          * keyed by their 4x4K source PFNs. */
@@ -3649,7 +3649,7 @@ static VOID AgxwMemoryFallbackReleaseSparseBackingLocked(
     if (pool_backed) {
         AgxwBackingPoolReleaseLocked(
             Adapter, first_page, 1u, Record->Backing.CacheType);
-    } else if (AgxwUsesG17Backend(Adapter)) {
+    } else if (AgxwUsesAgx3Backend(Adapter)) {
         /* 0.49.0.0: decrement slab refcount; abort frees immediately, committed
          * unmap/destroy retires to UmaRetireHead and frees after hardware TLBI. */
         AgxwG17RenderShadowReleasedEx(
@@ -4357,7 +4357,7 @@ static NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
     }
 
     if (Allocation->Plan.require_direct_aperture != 0u &&
-        !AgxwUsesG17Backend(Adapter)) {
+        !AgxwUsesAgx3Backend(Adapter)) {
         /* Legacy non-G17 sharing is direct VidMm backing only. On G17,
          * fragmented shareable aperture leaves alias a refcounted 16 KiB UMA
          * slab keyed by their exact 4x4K source PFNs across openers. */
@@ -5395,7 +5395,7 @@ NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter)
 {
     ULONG scratch_index;
 
-    if (!(AgxwUsesG17Backend(Adapter) ||
+    if (!(AgxwUsesAgx3Backend(Adapter) ||
           (Adapter->G17PrimaryWriteContract && Adapter->G17PrimaryPool != NULL)) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) != 0)
@@ -5486,7 +5486,7 @@ NTSTATUS AgxwInitializeAllocationFallbackPool(PAGXW_ADAPTER Adapter)
      * so the mapping of a chunk cannot fail after an op's first byte. An
      * adapter that cannot reserve them does not start. */
     for (ULONG window = 0u;
-         NT_SUCCESS(status) && AgxwUsesG17Backend(Adapter) &&
+         NT_SUCCESS(status) && AgxwUsesAgx3Backend(Adapter) &&
          window < RTL_NUMBER_OF(Adapter->PagingFrameWindow);
          window++) {
         if (Adapter->PagingFrameWindow[window] != NULL)
@@ -5648,7 +5648,7 @@ static BOOLEAN AgxwMemoryShadowLookupCanPublishLocked(
     PAGXW_SHADOW_LOOKUP_ENTRY entry;
     ULONG bucket;
     BOOLEAN allowSharedAlias =
-        AgxwUsesG17Backend(Adapter) && Allocation != NULL &&
+        AgxwUsesAgx3Backend(Adapter) && Allocation != NULL &&
         Allocation->Plan.shareable != 0u;
 
     if (Adapter == NULL || PhysicalAddress == 0u ||
@@ -10100,7 +10100,7 @@ NTSTATUS AgxwG17InitializeLocalPool(PAGXW_ADAPTER Adapter)
 {
     const SIZE_T kChunkPages = 1024u; /* 4 MiB chunks -> 256 iterations for 1 GiB */
     const SIZE_T kChunkBytes = kChunkPages * PAGE_SIZE;
-    struct agxw_j813_resource pool;
+    struct agxw_unified_resource pool;
     PMDL mdl;
     uint64_t offset;
     NTSTATUS status = STATUS_SUCCESS;
@@ -10111,13 +10111,13 @@ NTSTATUS AgxwG17InitializeLocalPool(PAGXW_ADAPTER Adapter)
         Adapter->J813HasLocalPool == 0u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     pool = Adapter->J813LocalPool;
-    if (pool.flags != AGXW_J813_MEMORY_COMBINEDWRITE ||
+    if (pool.flags != AGXW_UNIFIED_MEMORY_COMBINEDWRITE ||
         pool.start < UINT64_C(0x10000000000) ||
         pool.start >= (UINT64_C(1) << 42) ||
         pool.length > (UINT64_C(1) << 42) - pool.start ||
-        ((pool.start | pool.length) & (AGXW_J813_LOCAL_POOL_ALIGN - 1u)) != 0u ||
-        pool.length < AGXW_J813_LOCAL_POOL_MIN_SIZE ||
-        pool.length > AGXW_J813_LOCAL_POOL_MAX_SIZE ||
+        ((pool.start | pool.length) & (AGXW_UNIFIED_LOCAL_POOL_ALIGN - 1u)) != 0u ||
+        pool.length < AGXW_UNIFIED_LOCAL_POOL_MIN_SIZE ||
+        pool.length > AGXW_UNIFIED_LOCAL_POOL_MAX_SIZE ||
         pool.start > (uint64_t)MAXLONGLONG ||
         pool.length > (uint64_t)MAXSIZE_T)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -10213,7 +10213,7 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
         return STATUS_INVALID_PARAMETER;
     /* Option A (S8): G17 local pool pages are strictly write-combined; never
      * create a WB mapping alias on G17 reserved local pages. */
-    if (AgxwUsesG17Backend(Adapter) && Allocation->Plan.cached != 0u)
+    if (AgxwUsesAgx3Backend(Adapter) && Allocation->Plan.cached != 0u)
         return STATUS_INVALID_PARAMETER;
     if (PhysicalAddress <
             Adapter->BackingPoolPartition.vidmm_local_base ||
@@ -11333,7 +11333,7 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
         VmId >= AGXW_VM_CONTEXT_COUNT || VirtualAddress == 0u ||
         PhysicalAddress == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (AgxwUsesG17Backend(Adapter) || Adapter->G17PrimaryWriteContract) {
+    if (AgxwUsesAgx3Backend(Adapter) || Adapter->G17PrimaryWriteContract) {
         /* G17 TTBAT lives in the boot session's region, indexed by the G17
          * context, not in the G14 _CRS aperture: walk the VM's published
          * root directly (the same tables, the same reader). */
@@ -12430,7 +12430,7 @@ static BOOLEAN AgxwMemoryPagingVirtualRangeIsUser(
         ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
     if (page_end <= first_page)
         return FALSE;
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         const struct agxw_hardware_profile *profile =
             AgxwHardwareProfile(Adapter);
         uint64_t limit = UINT64_C(1) << profile->uat.l0_bit;
@@ -12634,7 +12634,7 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
         if (NT_SUCCESS(status)) {
             binding_found = TRUE;
         } else if (status == STATUS_NOT_FOUND && walked &&
-                   AgxwUsesG17Backend(Adapter) &&
+                   AgxwUsesAgx3Backend(Adapter) &&
                    AgxwG17LocalPoolReady(Adapter)) {
             /* Option A: the root walk already authenticated this leaf through
              * driver-owned hardware page-table twins under DeviceLock, and the
@@ -12990,7 +12990,7 @@ NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
         (allocation->Plan.supported_segment_set &
          AGXW_LOCAL_SEGMENT_SET) == 0u)
         return STATUS_INVALID_ADDRESS;
-    if (!AgxwUsesG17Backend(Adapter) &&
+    if (!AgxwUsesAgx3Backend(Adapter) &&
         InterlockedCompareExchange(
             &allocation->DestroyPending, 0, 0) != 0)
         return STATUS_DELETE_PENDING;
@@ -13264,7 +13264,7 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
         (allocation->Plan.supported_segment_set &
          AGXW_LOCAL_SEGMENT_SET) == 0u)
         return STATUS_INVALID_DEVICE_STATE;
-    if (!AgxwUsesG17Backend(Adapter) &&
+    if (!AgxwUsesAgx3Backend(Adapter) &&
         InterlockedCompareExchange(
             &allocation->DestroyPending, 0, 0) != 0)
         return STATUS_DELETE_PENDING;
@@ -13326,7 +13326,7 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
         if (NT_SUCCESS(status)) {
             binding_found = TRUE;
         } else if (status == STATUS_NOT_FOUND && walked &&
-                   AgxwUsesG17Backend(Adapter) &&
+                   AgxwUsesAgx3Backend(Adapter) &&
                    AgxwG17LocalPoolReady(Adapter)) {
             registered_physical = physical;
             cache_class = expected_class;
@@ -13433,7 +13433,7 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
 static PVOID AgxwMemoryPagingFrameWindow(const AGXW_ADAPTER *Adapter, ULONG Side)
 {
     if (Adapter == NULL || Side >= RTL_NUMBER_OF(Adapter->PagingFrameWindow) ||
-        !AgxwUsesG17Backend(Adapter))
+        !AgxwUsesAgx3Backend(Adapter))
         return NULL;
     return Adapter->PagingFrameWindow[Side];
 }
@@ -15286,7 +15286,7 @@ NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation
  * is filled exactly when Record is: the caller writes it right after V1. */
 BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN Copied,
     BOOLEAN FromSetAddress, uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
-    struct agxw_j813_snapshot_copy_v1 *Record, struct agxw_j813_refill_origin_v1 *Origin)
+    struct agxw_unified_snapshot_copy_v1 *Record, struct agxw_unified_refill_origin_v1 *Origin)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     uint64_t now = KeQueryInterruptTime();
@@ -15297,7 +15297,7 @@ BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
     if (pool != NULL) {
-        agxw_j813_snapshot_copy_add(&pool->CopyRecord, Held, Copied, LockWaitUs, CopyUs, Bytes);
+        agxw_unified_snapshot_copy_add(&pool->CopyRecord, Held, Copied, LockWaitUs, CopyUs, Bytes);
         if (!Held && Copied) {
             if (FromSetAddress)
                 pool->OriginRecord.set_address_copies++;
@@ -15305,12 +15305,12 @@ BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN
                 pool->OriginRecord.blt_represent_copies++;
         }
         if (pool->CopyFlushedAt100ns == 0 ||
-            now - pool->CopyFlushedAt100ns >= AGXW_J813_SNAPSHOT_COPY_FLUSH_100NS) {
+            now - pool->CopyFlushedAt100ns >= AGXW_UNIFIED_SNAPSHOT_COPY_FLUSH_100NS) {
             pool->CopyFlushedAt100ns = now != 0 ? now : 1;
             pool->CopyRecord.flushes++;
             *Record = pool->CopyRecord;
-            pool->OriginRecord.magic = AGXW_J813_REFILL_ORIGIN_MAGIC;
-            pool->OriginRecord.version = AGXW_J813_REFILL_ORIGIN_VERSION;
+            pool->OriginRecord.magic = AGXW_UNIFIED_REFILL_ORIGIN_MAGIC;
+            pool->OriginRecord.version = AGXW_UNIFIED_REFILL_ORIGIN_VERSION;
             pool->OriginRecord.bytes = (uint32_t)sizeof(pool->OriginRecord);
             pool->OriginRecord.reserved = 0u;
             pool->OriginRecord.flushes++;
@@ -17814,7 +17814,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
     if (result != AGXW_MEMORY_OK) {
         return STATUS_INVALID_PARAMETER;
     }
-    if ((AgxwUsesG17Backend(adapter) || adapter->G17PrimaryWriteContract) &&
+    if ((AgxwUsesAgx3Backend(adapter) || adapter->G17PrimaryWriteContract) &&
         !(adapter->G17PrimaryWriteContract && adapter->G17PrimaryPool != NULL &&
           (AgxwG17PrimaryPlanValid(&plan) || AgxwG17StandardPrimaryPlanValid(&plan)))) {
         /* Boots 189/192: kernel standard CDD allocations (SHADOWSURFACE /
@@ -18448,7 +18448,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
     }
     if (!NT_SUCCESS(status)) {
         AgxwRecordCreateAllocationFailure(adapter, &diagnostic, status);
-        if (AgxwUsesG17Backend(adapter)) {
+        if (AgxwUsesAgx3Backend(adapter)) {
             AgxwG17RenderJournal(
                 adapter, AGXW_G17_DDI_CREATE_ALLOCATION,
                 AGXW_G17_REASON_ARGUMENT, status,
@@ -18674,7 +18674,7 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
             }
             AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
         }
-        if (AgxwUsesG17Backend(adapter))
+        if (AgxwUsesAgx3Backend(adapter))
             AgxwG17RenderDrainRetiredUmaSlabsLocked(adapter, TRUE);
     }
     AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);

@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /* C engine of the differential translator harness. Reads the case file written
- * by run.py, runs the production C translator (core/agxw_g17_translate.c) and
+ * by run.py, runs the production C translator (core/agxw_agx3_translate.c) and
  * prints `<id> <status> <hex>` per case in the same format as reference.rs. It
  * also checks a C-only property: on refusal every output still holds its
  * pre-call contents (CVIOLATION otherwise).
  *
  * Built with -DAGXW_TRANSLATE_JOB it is instead the job-shim: it includes the
  * triangle_command, full_program(), triangle_parameters() and translate()
- * that run.py extracted from core/agxw_g17_job.c (stub fail()/covers()) and
+ * that run.py extracted from core/agxw_agx3_job.c (stub fail()/covers()) and
  * prints their inputs and outputs. */
-#include "agxw_g17_render.h"
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_render.h"
+#include "agxw_agx3_translate.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -576,7 +576,7 @@ static int parse_list(const struct raw_list *r, struct agxw_g17_attachment_list 
 }
 
 /* Stage 1 (drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md, failure mode
- * 12): what agxw_g17_job.c does with a command, from the translator's output
+ * 12): what agxw_agx3_job.c does with a command, from the translator's output
  * to the graph: apply_owned_state's placements (`own`), the C encoders'
  * TA and fragment records and USC state, and encode_descriptors' /
  * rebuild_frame's overrides for the generation (`ov`), as reference.rs's
@@ -874,10 +874,10 @@ int main(int argc, char **argv)
     return 0;
 }
 
-#else /* AGXW_TRANSLATE_JOB: the agxw_g17_job.c translate() shim */
+#else /* AGXW_TRANSLATE_JOB: the agxw_agx3_job.c translate() shim */
 
-#include "agxw_g17_job.h"
-#include "agxw_g17_uapi.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_uapi.h"
 
 static int fail(struct agxw_g17_job *j, int status_code, uint64_t detail)
 {

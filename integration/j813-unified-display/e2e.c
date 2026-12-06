@@ -41,8 +41,8 @@ NTSTATUS IoOpenDeviceRegistryKey(void*p,int t,int a,HANDLE*k){(void)p;(void)t;(v
 /* Stage E: V1 and V2 are separate values; the arms are read-only here. */
 static unsigned char record2[256];static size_t record2_size;static unsigned reg_writes2,reg_deletes;
 /* RESOURCE-WALK-FAILURES.md DG1: the walk's own record. */
-static struct {ULONG magic,version,bytes;struct agxw_j813_walk_report report;} walk_record;static unsigned walk_writes;
-static uint32_t arm_unified,arm_dcp;static bool parameters_key;static struct agxw_j813_admission_v2 v2_out;
+static struct {ULONG magic,version,bytes;struct agxw_unified_walk_report report;} walk_record;static unsigned walk_writes;
+static uint32_t arm_unified,arm_dcp;static bool parameters_key;static struct agxw_unified_admission_v2 v2_out;
 static bool named(const UNICODE_STRING*u,const WCHAR*s){UNICODE_STRING x;RtlInitUnicodeString(&x,s);return RtlEqualUnicodeString(u,&x,0);}
 NTSTATUS ZwSetValueKey(HANDLE k,UNICODE_STRING*n,int t,int type,void*v,ULONG bytes){(void)k;(void)t;assert(type==REG_BINARY);
  if(named(n,L"AgxwUnifiedAdmissionV2")){assert(bytes<=sizeof(record2));memcpy(record2,v,bytes);record2_size=bytes;reg_writes2++;return 0;}
@@ -94,7 +94,7 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
  if(!strcmp(c,"data-size"))size[4]+=0x4000;
  /* Stage E arms (read, never consumed, by the preflight). */
  const bool armed=!strncmp(c,"armed",5);
- if(armed){arm_unified=!strcmp(c,"armed-unknown")?1u:AGXW_J813_UNIFIED_ARM;parameters_key=strcmp(c,"armed-no-parameters")!=0;
+ if(armed){arm_unified=!strcmp(c,"armed-unknown")?1u:AGXW_UNIFIED_ARM;parameters_key=strcmp(c,"armed-no-parameters")!=0;
   arm_dcp=!strcmp(c,"armed-no-dcp")?0u:!strcmp(c,"armed-bad-dcp")?0x44313341u:0x44313342u;}
  bool a[3];for(int i=0;i<3;i++)a[i]=admitted(t[i],n[i]);
  bool malformed=!strcmp(c,"missing-dcp")||!strcmp(c,"wrong-chip")||!strcmp(c,"reserved-ram")||!strcmp(c,"reserved-overlap")||!strcmp(c,"reserved-wrap")||!strcmp(c,"data-size");
@@ -127,47 +127,47 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
  if(!strcmp(c,"driver-ram"))ram_overlap=true;
  if(!strcmp(c,"driver-overlap"))d[4].u.Memory.Start=d[3].u.Memory.Start;
  AGXW_ADAPTER adapter={.PhysicalDeviceObject=(void*)1};DXGKRNL_INTERFACE dx={sizeof(dx),NULL,info};BOOLEAN handled=false;
- int r=AgxwJ813UnifiedPreflight(&adapter,&dx,&handled);assert(handled&&get_info==1&&reg_writes==1&&record_size>24);
+ int r=AgxwUnifiedPreflight(&adapter,&dx,&handled);assert(handled&&get_info==1&&reg_writes==1&&record_size>24);
  /* V2 beside V1: one write each; the preflight never deletes an arm (FP24). */
- struct agxw_j813_admission_v2 v2;assert(reg_writes2==1&&record2_size==sizeof(v2)&&reg_deletes==0);memcpy(&v2,record2,sizeof(v2));v2_out=v2;
- assert(v2.magic==AGXW_J813_ADMISSION_V2_MAGIC&&v2.version==2u&&v2.bytes==sizeof(v2)&&v2.blocked_before==7u&&v2.status==((LONG*)record)[4]);
+ struct agxw_unified_admission_v2 v2;assert(reg_writes2==1&&record2_size==sizeof(v2)&&reg_deletes==0);memcpy(&v2,record2,sizeof(v2));v2_out=v2;
+ assert(v2.magic==AGXW_UNIFIED_ADMISSION_V2_MAGIC&&v2.version==2u&&v2.bytes==sizeof(v2)&&v2.blocked_before==7u&&v2.status==((LONG*)record)[4]);
  assert(v2.unified_arm_seen==(bad?0u:arm_unified)&&v2.dcp_session_arm_seen==(bad||!parameters_key?0u:arm_dcp));
  /* With the no-producer gate linked, the two arms admit the full start with
     no GPU producer: success, J813NoGpuProducer set, every blocker admitted
     with its reason and the gate's version. Any other arm state refuses with
     all three blocked and leaves J813NoGpuProducer clear. */
- const bool full_arms=armed&&arm_unified==AGXW_J813_UNIFIED_ARM&&parameters_key&&arm_dcp==0x44313342u;
- assert(adapter.J813NoGpuProducer==full_arms&&v2.mode==(full_arms?AGXW_J813_MODE_FULL_NO_PRODUCER:AGXW_J813_MODE_NONE));
- if(bad)assert(v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.blocked_after==7u&&((ULONG*)record)[3]==7);
- else if(full_arms)assert(v2.refusal==0u&&v2.blocked_after==0u&&((ULONG*)record)[3]==0u&&v2.gpu_gate_version==AGXW_J813_NP_GATE_VERSION&&
-  v2.reason[0]==AGXW_J813_REASON_PRIMARY_STANDARD_CPU&&v2.reason[1]==AGXW_J813_REASON_GPU_NO_PRODUCER&&v2.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT);
- else assert(v2.blocked_after==7u&&((ULONG*)record)[3]==7&&v2.reason[0]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[1]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[2]==AGXW_J813_REASON_NOT_IN_MODE&&
-  v2.gpu_gate_version==0u&&v2.refusal==(!armed?AGXW_J813_REFUSE_NOT_ARMED:arm_unified!=AGXW_J813_UNIFIED_ARM?AGXW_J813_REFUSE_UNKNOWN_MODE:AGXW_J813_REFUSE_DCP_ARM));
+ const bool full_arms=armed&&arm_unified==AGXW_UNIFIED_ARM&&parameters_key&&arm_dcp==0x44313342u;
+ assert(adapter.J813NoGpuProducer==full_arms&&v2.mode==(full_arms?AGXW_UNIFIED_MODE_FULL_NO_PRODUCER:AGXW_UNIFIED_MODE_NONE));
+ if(bad)assert(v2.refusal==AGXW_UNIFIED_REFUSE_RESOURCES&&v2.blocked_after==7u&&((ULONG*)record)[3]==7);
+ else if(full_arms)assert(v2.refusal==0u&&v2.blocked_after==0u&&((ULONG*)record)[3]==0u&&v2.gpu_gate_version==AGXW_UNIFIED_NP_GATE_VERSION&&
+  v2.reason[0]==AGXW_UNIFIED_REASON_PRIMARY_STANDARD_CPU&&v2.reason[1]==AGXW_UNIFIED_REASON_GPU_NO_PRODUCER&&v2.reason[2]==AGXW_UNIFIED_REASON_CADENCE_NOMINAL_LIMIT);
+ else assert(v2.blocked_after==7u&&((ULONG*)record)[3]==7&&v2.reason[0]==AGXW_UNIFIED_REASON_NOT_IN_MODE&&v2.reason[1]==AGXW_UNIFIED_REASON_NOT_IN_MODE&&v2.reason[2]==AGXW_UNIFIED_REASON_NOT_IN_MODE&&
+  v2.gpu_gate_version==0u&&v2.refusal==(!armed?AGXW_UNIFIED_REFUSE_NOT_ARMED:arm_unified!=AGXW_UNIFIED_ARM?AGXW_UNIFIED_REFUSE_UNKNOWN_MODE:AGXW_UNIFIED_REFUSE_DCP_ARM));
  /* RW1, RW2, RW10: the real list admits the 16 ranges in declared order, and the unarmed
     start reaches NOT_ARMED with the no-arm V1 and V2 images. */
  if(fixture_good){
   for(unsigned i=0;i<9;i++)assert(adapter.J813UnifiedResources.gpu[i].start==real_start[i]&&adapter.J813UnifiedResources.gpu[i].length==real_length[i]&&
    adapter.J813UnifiedResources.gpu[i].flags==(i>=3&&i<9?0x20u:0u));
   for(unsigned i=0;i<7;i++)assert(adapter.J813UnifiedResources.display[i].start==real_start[9+i]&&adapter.J813UnifiedResources.display[i].length==real_length[9+i]);
-  assert(r==STATUS_NOT_SUPPORTED&&v2.bytes==60u&&v2.status==0&&v2.mode==AGXW_J813_MODE_NONE&&v2.blocked_before==7u&&v2.blocked_after==7u&&
-   v2.refusal==AGXW_J813_REFUSE_NOT_ARMED&&v2.reason[0]==1u&&v2.reason[1]==1u&&v2.reason[2]==1u&&v2.resource_count==16u&&v2.gpu_gate_version==0u&&
+  assert(r==STATUS_NOT_SUPPORTED&&v2.bytes==60u&&v2.status==0&&v2.mode==AGXW_UNIFIED_MODE_NONE&&v2.blocked_before==7u&&v2.blocked_after==7u&&
+   v2.refusal==AGXW_UNIFIED_REFUSE_NOT_ARMED&&v2.reason[0]==1u&&v2.reason[1]==1u&&v2.reason[2]==1u&&v2.resource_count==16u&&v2.gpu_gate_version==0u&&
    v2.unified_arm_seen==0u&&v2.dcp_session_arm_seen==0u);
   assert(((ULONG*)record)[3]==7u&&((LONG*)record)[4]==0&&((ULONG*)record)[5]==16u);
   /* End to end: the actual setter took the seven display ranges (its normalized copy). */
   assert(adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display);
   for(unsigned i=0;i<7;i++)assert(AppleDisplayDirectEmbeddedMemory[i].start==real_start[9+i]&&AppleDisplayDirectEmbeddedMemory[i].length==real_length[9+i]);}
- if(fixture_bad)assert(bad&&v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.resource_count<=16u);
+ if(fixture_bad)assert(bad&&v2.refusal==AGXW_UNIFIED_REFUSE_RESOURCES&&v2.resource_count<=16u);
  /* DG1, DG2: the walk record carries the code and the raw figures. */
- if(fixture_good||fixture_bad){const struct agxw_j813_walk_report*w=&walk_record.report;
+ if(fixture_good||fixture_bad){const struct agxw_unified_walk_report*w=&walk_record.report;
   assert(walk_writes==1&&walk_record.magic==0x5733314au&&walk_record.version==1u&&walk_record.bytes==44u&&w->full_lists==1u);
-  if(fixture_good)assert(w->code==AGXW_J813_WALK_OK&&w->memory==16u&&w->other==0u&&w->first_bad_index==UINT32_MAX&&
+  if(fixture_good)assert(w->code==AGXW_UNIFIED_WALK_OK&&w->memory==16u&&w->other==0u&&w->first_bad_index==UINT32_MAX&&
    w->partials==resources.List[0].PartialResourceList.Count&&w->private_entries==w->partials-16u);
   if(!strcmp(c,"real-translated"))assert(w->partials==32u&&w->private_entries==16u);
-  if(!strcmp(c,"memory-15"))assert(w->code==AGXW_J813_WALK_TOO_FEW&&w->memory==15u&&w->partials==30u);
-  if(!strcmp(c,"memory-17"))assert(w->code==AGXW_J813_WALK_TOO_MANY&&w->memory==17u&&w->first_bad_index==32u);
-  if(!strcmp(c,"non-memory"))assert(w->code==AGXW_J813_WALK_OTHER_TYPE&&w->first_bad_index==1u&&w->first_bad_type==2u);
-  if(!strcmp(c,"memory-large"))assert(w->code==AGXW_J813_WALK_OTHER_TYPE&&w->first_bad_index==2u&&w->first_bad_type==7u);
-  if(!strcmp(c,"partial-65"))assert(w->code==AGXW_J813_WALK_CAP&&w->partials==65u&&w->memory==0u);}
+  if(!strcmp(c,"memory-15"))assert(w->code==AGXW_UNIFIED_WALK_TOO_FEW&&w->memory==15u&&w->partials==30u);
+  if(!strcmp(c,"memory-17"))assert(w->code==AGXW_UNIFIED_WALK_TOO_MANY&&w->memory==17u&&w->first_bad_index==32u);
+  if(!strcmp(c,"non-memory"))assert(w->code==AGXW_UNIFIED_WALK_OTHER_TYPE&&w->first_bad_index==1u&&w->first_bad_type==2u);
+  if(!strcmp(c,"memory-large"))assert(w->code==AGXW_UNIFIED_WALK_OTHER_TYPE&&w->first_bad_index==2u&&w->first_bad_type==7u);
+  if(!strcmp(c,"partial-65"))assert(w->code==AGXW_UNIFIED_WALK_CAP&&w->partials==65u&&w->memory==0u);}
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==NULL);}
  else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
  assert(adapter.J813UnifiedResourcesReady);
@@ -175,7 +175,7 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   static const struct agxw_hardware_profile j813={.id=AGXW_PROFILE_J813},g14={.id=AGXW_PROFILE_G14};
   struct agxw_g17_platform cached={0};unsigned queries=get_info;
   adapter.StartMode=AGXW_START_MODE_FULL;adapter.HardwareProfile=&j813;
-  assert(AgxwIsJ813UnifiedOwner(&adapter)&&!AgxwUsesG17Backend(&adapter));
+  assert(AgxwIsUnifiedOwner(&adapter)&&!AgxwUsesAgx3Backend(&adapter));
   /* Corrupt the live callback result after admission: startup must use the
      immutable snapshot and must not invoke that callback again. */
   uint64_t live=d[0].u.Memory.Start.QuadPart;d[0].u.Memory.Start.QuadPart=1;
@@ -187,18 +187,18 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   assert(AgxwG17AdmitResources(&legacy,&dx,sizeof(dx))==0);
   assert(!memcmp(cached.resources.base,legacy.resources.base,sizeof(cached.resources.base)));
   resources.List[0].PartialResourceList.Count=16;
-  adapter.G17Session=(void*)1;assert(AgxwUsesG17Backend(&adapter)&&!AgxwIsG17Render(&adapter));
+  adapter.G17Session=(void*)1;assert(AgxwUsesAgx3Backend(&adapter)&&!AgxwIsG17Render(&adapter));
   assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);
   adapter.G17Session=NULL;adapter.Started=true;assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);adapter.Started=false;
-  adapter.HardwareProfile=&g14;assert(!AgxwIsJ813UnifiedOwner(&adapter)&&AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);adapter.HardwareProfile=&j813;
-  adapter.J813UnifiedResourcesReady=false;adapter.G17Session=(void*)1;assert(!AgxwUsesG17Backend(&adapter));
-  adapter.StartMode=AGXW_START_MODE_G17_RENDER;assert(AgxwUsesG17Backend(&adapter)&&AgxwIsG17Render(&adapter));
+  adapter.HardwareProfile=&g14;assert(!AgxwIsUnifiedOwner(&adapter)&&AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);adapter.HardwareProfile=&j813;
+  adapter.J813UnifiedResourcesReady=false;adapter.G17Session=(void*)1;assert(!AgxwUsesAgx3Backend(&adapter));
+  adapter.StartMode=AGXW_START_MODE_G17_RENDER;assert(AgxwUsesAgx3Backend(&adapter)&&AgxwIsG17Render(&adapter));
   adapter.StartMode=AGXW_START_MODE_FULL;adapter.G17Session=NULL;adapter.J813UnifiedResourcesReady=true;
   adapter.J813UnifiedResources.gpu[0].start=1;assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_DEVICE_CONFIGURATION_ERROR);adapter.J813UnifiedResources.gpu[0].start=live;
-  queries=get_info;assert(AgxwJ813UnifiedPreflight(&adapter,&dx,&handled)==STATUS_INVALID_DEVICE_STATE&&get_info==queries);
+  queries=get_info;assert(AgxwUnifiedPreflight(&adapter,&dx,&handled)==STATUS_INVALID_DEVICE_STATE&&get_info==queries);
  }
 
- if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display);}}
+ if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwUnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display);}}
  }
  if(walk_writes){printf("{\"walk_hex\":\"");for(size_t i=0;i<sizeof(walk_record);i++)printf("%02x",((const unsigned char*)&walk_record)[i]);printf("\"}\n");}
  printf("{\"case\":\"%s\",\"result\":\"PASS\",\"v2\":{\"refusal\":%u,\"blocked_after\":%u,\"reasons\":[%u,%u,%u]},\"marker\":%d,\"marker_warnings\":%u,\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,v2_out.refusal,v2_out.blocked_after,v2_out.reason[0],v2_out.reason[1],v2_out.reason[2],marker_mode,marker_warnings,a[0],a[1],a[2],get_info);

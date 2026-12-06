@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Decode AgxwSnapshotSlotV1 (core/agxw_unified_snapshot_slot.h,
-struct agxw_j813_snapshot_slot_v1) as JSON: which memory the two standard
+struct agxw_unified_snapshot_slot_v1) as JSON: which memory the two standard
 snapshot slots took (0.20.3.0 U1a, design r2 B4). requested is the
 AgxwSnapshotSlotCache DWORD read at pool init (None when absent); applied
 0 = the released pool slots (MmNonCached), 1 = own write-combined chunks.

@@ -3,7 +3,7 @@
  * J813 GET_PARAMS through the D3DKMT winsys, end to end on the host.
  *
  * The 616 parameter bytes come from the KMD's own builder
- * (drivers/AppleAgxWddm/core/agxw_g17_params.c) for the measured J813 identity
+ * (drivers/AppleAgxWddm/core/agxw_agx3_params.c) for the measured J813 identity
  * the agx-wddm-g17-params suite publishes as its artifact (ID_VERSION
  * 0x0B022000, revision 0x20 = C0; one die, one cluster of 10 cores, mask
  * 0x3ff). They are read back at the offsets of Mesa cd05d39's
@@ -23,7 +23,7 @@
 #include "agx_abi.h"
 #include "agx_d3dkmt_core.h"
 #include "agx_m5_va.h"
-#include "agxw_g17_params.h"
+#include "agxw_agx3_params.h"
 #include "agxw_profile.h"
 
 #include <inttypes.h>

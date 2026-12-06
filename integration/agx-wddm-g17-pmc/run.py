@@ -21,7 +21,7 @@ def main():
     cc = os.environ.get("CC", "clang")
     build = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                            "-I", str(core), str(HERE / "replay.c"), str(core / "agxw_g17_pmc.c"),
+                            "-I", str(core), str(HERE / "replay.c"), str(core / "agxw_agx3_pmc.c"),
                             "-o", str(out / "replay")], capture_output=True, text=True)
     (out / "build.log").write_text(build.stdout + build.stderr)
     assert build.returncode == 0, "build failed"

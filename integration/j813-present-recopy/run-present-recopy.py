@@ -87,12 +87,12 @@ MUTANTS = [
     ('latch-on-flag-test', [(latch_on_flag_test, None)]),
     ('blt-keeps-stale-flags', [(blt_keeps_stale_flags, None)]),
     # The SetAddress marker accepted for any owner, not only the unified one.
-    ('marker-any-owner', [(swap("                (AgxwIsJ813UnifiedOwner(Adapter) &&\n"
+    ('marker-any-owner', [(swap("                (AgxwIsUnifiedOwner(Adapter) &&\n"
                                 "                 ((ULONG)InterlockedCompareExchange(\n",
                                 "                (TRUE &&\n"
                                 "                 ((ULONG)InterlockedCompareExchange(\n"), None)]),
     # The blt's store-0 applied to every owner (the reviewer's adjustment (a)).
-    ('blt-clears-any-owner', [(swap("    if (AgxwIsJ813UnifiedOwner(Adapter))\n"
+    ('blt-clears-any-owner', [(swap("    if (AgxwIsUnifiedOwner(Adapter))\n"
                                     "        Adapter->DisplayFlipSlotSetAddressFlags[\n"
                                     "            (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;\n"
                                     "    {\n",

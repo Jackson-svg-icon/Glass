@@ -9,13 +9,13 @@ generation g's record is slot `(g - 1) % 64`, and generations run to
 
 The pieces under test are production C:
 
-- `core/agxw_g17_job.c`: the ring itself (`begin_generation`, `inflight`,
+- `core/agxw_agx3_job.c`: the ring itself (`begin_generation`, `inflight`,
   `agxw_g17_job_generation_record`), the submit and hand-off gates without
   the record cap, and the firmware-side rings it already ported from Linux
   (SKSM slot `g & 255`, pointer items modulo 0x500, the outer ring of 256);
-- `core/agxw_g17_compute.c`: queue 12's same rings;
-- `core/agxw_g17_sksm.c`: `agxw_g17_graphics_pointer_head`;
-- `core/agxw_g17_refusal.c` and the DDI journal.
+- `core/agxw_agx3_compute.c`: queue 12's same rings;
+- `core/agxw_agx3_sksm.c`: `agxw_g17_graphics_pointer_head`;
+- `core/agxw_agx3_refusal.c` and the DDI journal.
 
 The miniport (`km/AppleAgxWddmG17Render.c`) is mirrored by the compute-km
 E2E's `km_*`. That file is included whole, so routing, refusal evidence, TIB

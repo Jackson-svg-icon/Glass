@@ -47,8 +47,8 @@ def main():
                HERE / "decode-g17-counter-check-v1.py", HERE / "decode-g17-waits-v1.py",
                HERE / "decode-trace-v2.c", HERE / "decode-trace-v3.c",
                core / "agxw_kmd_wait.h",
-               core / "agxw_g17_boot.c", core / "agxw_g17_boot.h", core / "agxw_g17_graph.c",
-               core / "agxw_g17_graph.h", core / "agxw_g17_generated.h", core / "agxw_kernel_uat.c",
+               core / "agxw_agx3_boot.c", core / "agxw_agx3_boot.h", core / "agxw_agx3_graph.c",
+               core / "agxw_agx3_graph.h", core / "agxw_agx3_generated.h", core / "agxw_kernel_uat.c",
                core / "agxw_kernel_uat.h", uat / "agx_uat.c", uat / "agx_uat.h"]
     report = {"result": "incomplete",
               "scope": "offline production C startup core against a modelled J813; "
@@ -69,7 +69,7 @@ def main():
         build = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                  "-fno-omit-frame-pointer", "-I", core, "-I", uat, HERE / "replay.c",
-                 core / "agxw_g17_boot.c", core / "agxw_g17_graph.c", core / "agxw_kernel_uat.c",
+                 core / "agxw_agx3_boot.c", core / "agxw_agx3_graph.c", core / "agxw_kernel_uat.c",
                  uat / "agx_uat.c", "-o", out / "replay"]
         assert run(build, "build.log") == 0, "build failed"
         rc = run([out / "replay", out], "replay.log")
@@ -150,7 +150,7 @@ def main():
         assert w["initdata"]["last_end"] == "condition", w
         report["records"] = dec
         # Mutants (COUNTER-RATE-FAILURES.md): each must fail the replay.
-        boot_c = (core / "agxw_g17_boot.c").read_text()
+        boot_c = (core / "agxw_agx3_boot.c").read_text()
         mutants = []
         for name, old, new, witness in [
             ("old-equality-check", "    if (hz == 0u || hz % 1000000u != 0u",
@@ -161,8 +161,8 @@ def main():
             assert boot_c.count(old) == 1, name
             d = out / ("mutant-" + name)
             d.mkdir()
-            (d / "agxw_g17_boot.c").write_text(boot_c.replace(old, new, 1))
-            mb = [str(x) if x != core / "agxw_g17_boot.c" else str(d / "agxw_g17_boot.c") for x in build]
+            (d / "agxw_agx3_boot.c").write_text(boot_c.replace(old, new, 1))
+            mb = [str(x) if x != core / "agxw_agx3_boot.c" else str(d / "agxw_agx3_boot.c") for x in build]
             mb[mb.index("-o") + 1] = str(d / "replay")
             assert run(mb, "mutant-" + name + "-build.log") == 0, "mutant build " + name
             mrc = run([d / "replay", d], "mutant-" + name + ".log", timeout=900)

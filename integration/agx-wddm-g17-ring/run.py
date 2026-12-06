@@ -5,8 +5,8 @@
 drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md section O. All production C
 built on the host (clang, ASan/UBSan):
 
-1. e2e.c: the production job core (agxw_g17_job.c, agxw_g17_compute.c,
-   agxw_g17_sksm.c) on the production startup core against the job suite's
+1. e2e.c: the production job core (agxw_agx3_job.c, agxw_agx3_compute.c,
+   agxw_agx3_sksm.c) on the production startup core against the job suite's
    firmware model (integration/agx-wddm-g17-job/replay.c), with the miniport
    mirrored as in integration/agx-wddm-g17-compute-km (that e2e.c is
    included). Five boots, each past generation 64: 700 renders with 467
@@ -16,8 +16,8 @@ built on the host (clang, ASan/UBSan):
    AgxwJobGenerations window (ordered by generation, the slot rule, the
    unfinished and failed records), the TIB lines against it, the refusals,
    the TDR lines.
-3. Mutants: ring mistakes in agxw_g17_job.c, agxw_g17_sksm.c and
-   agxw_g17_compute.c, each failing its case; and the 0.19.20.0 job core
+3. Mutants: ring mistakes in agxw_agx3_job.c, agxw_agx3_sksm.c and
+   agxw_agx3_compute.c, each failing its case; and the 0.19.20.0 job core
    (865ba7d), whose 64-generation cap must fail the long case.
 
 Writes --output/result.json (the sha256 of every source, binary and
@@ -46,7 +46,7 @@ FAILURE_MODES = ROOT / "drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md"
 PRIVATE = Path("/path/to/aurora-silicon/j813/j813-linux/artifacts/gpu")
 DEFAULT_BUNDLE = PRIVATE / "m5-25g76-graphics.bin"
 DEFAULT_RGBA = PRIVATE / "m5-drm-application-triangle-20260912.rgba"
-JOB_C, SKSM_C, COMPUTE_C = CORE / "agxw_g17_job.c", CORE / "agxw_g17_sksm.c", CORE / "agxw_g17_compute.c"
+JOB_C, SKSM_C, COMPUTE_C = CORE / "agxw_agx3_job.c", CORE / "agxw_agx3_sksm.c", CORE / "agxw_agx3_compute.c"
 CORE_SOURCES = [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle",
                                                     "translate", "compute", "refusal")] + \
     [CORE / "agxw_kernel_uat.c", UAT / "agx_uat.c"]
@@ -293,13 +293,13 @@ def main():
             assert all(m["killed"] for m in report["mutants"]), \
                 "mutants survived: " + ", ".join(m["name"] for m in report["mutants"] if not m["killed"])
             label, revision, case = REGRESSION
-            text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_g17_job.c"],
+            text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_agx3_job.c"],
                                   cwd=ROOT, capture_output=True, text=True, check=True).stdout
             text += REGRESSION_SHIM
             work = out / "regression" / label
             work.mkdir(parents=True)
-            (work / "agxw_g17_job.c").write_text(text)
-            sources = [work / "agxw_g17_job.c" if p == JOB_C else p for p in CORE_SOURCES]
+            (work / "agxw_agx3_job.c").write_text(text)
+            sources = [work / "agxw_agx3_job.c" if p == JOB_C else p for p in CORE_SOURCES]
             built = run(mutant_flags + ["-DAGXW_G17_LEGACY_RENDER_FIRST=1", HERE / "e2e.c"] + sources + ["-o", work / "e2e"],
                         "regression-build.log") == 0
             rrc = run([work / "e2e", work] + inputs, "regression.log", timeout=900) if built else None

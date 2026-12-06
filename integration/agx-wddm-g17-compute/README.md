@@ -126,7 +126,7 @@ answer:
 
 Wired in driver 0.19.20.0: `agxw_g17_job_check_compute`,
 `agxw_g17_job_submit_compute` and the compute phases of
-`agxw_g17_job_service` in `core/agxw_g17_job.c`, the routing in
+`agxw_g17_job_service` in `core/agxw_agx3_job.c`, the routing in
 `km/AppleAgxWddmG17Render.c`. Its failure modes are section N of
 `FAILURE-MODES-g17-compute.md`; its E2E is `integration/agx-wddm-g17-compute-km`.
 The hooks as planned (line numbers from before the wiring), in the order a
@@ -139,10 +139,10 @@ compute submit needs them:
    - Store the command type with the pending payload (`AGXW_G17R_PENDING_SUBMIT`), so the queue keeps one generation in flight across render and compute, in fence order.
    - Map PRIOR/PROFILE/STREAM to STATUS_NOT_SUPPORTED and translate statuses to STATUS_INVALID_PARAMETER, and record them in the journal (new reasons beside `AGXW_G17_REASON_CMD_TYPE`).
    - The refused fence follows the render refusal path.
-2. **`core/agxw_g17_job.c`: a new `agxw_g17_job_submit_compute(job, payload, bytes, tag)`**, next to `agxw_g17_job_submit` (1922):
+2. **`core/agxw_agx3_job.c`: a new `agxw_g17_job_submit_compute(job, payload, bytes, tag)`**, next to `agxw_g17_job_submit` (1922):
    1. Run `agxw_g17_translate_compute` with job.c's `translate_covers` (676, static today) and the window (USC_EXEC_BASE, DRIVER_BASE, USER_END).
    2. Call `agxw_g17_compute_session_admit` with the job's state, then check that graphics retired (the same test `agxw_g17_job_submit` applies before a render).
-   3. On first use, allocate and map the five queue-12 kernel objects through `map_kernel` (371): DESC with a DESC_LOW alias, ENTRY with an ENTRY_LOW alias, SIGNALS, GRAPH and LIST, at the protections in `agxw_g17_compute.h`. Then read queue 12's registration as `read_registration` (1314) does for 10/11 (REGISTRATION + 12 * 0x28 and SCHEDULER_POINTERS + 12 * 8), and call `agxw_g17_compute_install_check` and `agxw_g17_compute_install_encode` with owner = {`j->compute.va`, `j->context`, JOB_HIGH + 0x1c000}.
+   3. On first use, allocate and map the five queue-12 kernel objects through `map_kernel` (371): DESC with a DESC_LOW alias, ENTRY with an ENTRY_LOW alias, SIGNALS, GRAPH and LIST, at the protections in `agxw_agx3_compute.h`. Then read queue 12's registration as `read_registration` (1314) does for 10/11 (REGISTRATION + 12 * 0x28 and SCHEDULER_POINTERS + 12 * 8), and call `agxw_g17_compute_install_check` and `agxw_g17_compute_install_encode` with owner = {`j->compute.va`, `j->context`, JOB_HIGH + 0x1c000}.
    4. For later generations, call `agxw_g17_compute_stage_next`.
    5. Publish: `agxw_g17_compute_install_record_ready` plus `agxw_g17_compute_outer_record(0, ..)` for the install, and `agxw_g17_compute_publish_dispatch` plus `_outer_record(1, g)` for each dispatch. Both go through a variant of `publish_record_range` (1377) that writes the compute record and advances `j->outer_head`; the outer ring is shared with render. Clear graphics stamp bit 12 before the dispatch publish, then ring the same doorbell.
 3. **`agxw_g17_job_service` (2059):**
@@ -150,7 +150,7 @@ compute submit needs them:
    - Then publish the dispatch. It is retired when the outer heads equal `outer_head` and `agxw_g17_compute_complete(g)` holds (within 10 s). That needs the compute stamp bit 12 from `drain_reports`, which boot.h already separates.
    - Any fault, report or timeout faults the job (device lost), as Linux quarantines.
 4. **Handoff and scrub.** `agxw_g17_job_rebind`/`_scrub` already alias and zero `j->compute` (it is in `user_objects`). The queue-12 objects are boot-lifetime and name the same context. The KM must not create a second owner (Linux refuses with ENOTSUPP).
-5. **Caps.** Keep advertising neither COMPUTE_RESOURCES, NO_QUERY_ACCESS, COMPUTE_MATRIX, BOUNDED_AS_BUILD nor EXACT_PRIOR_BARRIERS (`agxw_g17_params.c` advertises SOFT_FAULTS only today). Any of them makes Mesa send what this admission refuses.
+5. **Caps.** Keep advertising neither COMPUTE_RESOURCES, NO_QUERY_ACCESS, COMPUTE_MATRIX, BOUNDED_AS_BUILD nor EXACT_PRIOR_BARRIERS (`agxw_agx3_params.c` advertises SOFT_FAULTS only today). Any of them makes Mesa send what this admission refuses.
 
 ## Last run
 

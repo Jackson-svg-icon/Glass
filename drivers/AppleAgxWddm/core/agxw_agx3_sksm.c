@@ -4,7 +4,7 @@
  * e50ba38b24140fc0751b811ea093c8f843bcec76, using the MIT option of their
  * GPL-2.0-only OR MIT license. Record layouts and refusal order are the
  * public Linux ones. */
-#include "agxw_g17_sksm.h"
+#include "agxw_agx3_sksm.h"
 #include <string.h>
 
 #define FIRMWARE_BASE UINT64_C(0xfffffc0000000000)

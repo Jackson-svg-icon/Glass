@@ -206,7 +206,7 @@ Then:
 
 Written before the code (repo AGENTS.md), for the rows above marked **KM**:
 `km/AppleAgxWddmG17Render.c` (`AgxwG17RenderSubmitLocked`, `AgxwG17rPublish`,
-the pending queue, the refusal evidence) and `core/agxw_g17_job.c`
+the pending queue, the refusal evidence) and `core/agxw_agx3_job.c`
 (`agxw_g17_job_check_compute`, `agxw_g17_job_submit_compute`, the compute
 phases of `agxw_g17_job_service`). "E2E" names the case in
 `integration/agx-wddm-g17-compute-km` that proves the row through the
@@ -242,7 +242,7 @@ outer head and whether queue 12 has an owner.
 | F76 | ENOTSUPP and EINVAL collapsed (F62). | Mesa cannot tell "drop the batch" from "bug". | PRIOR, PROFILE, STREAM, stream words, session, no-render: `STATUS_NOT_SUPPORTED`. Parse, translate, unreadable stream, framing: `STATUS_INVALID_PARAMETER`. | every refusal case checks the status |
 | F77 | A compute refusal leaves no evidence, or only a render-shaped one. | Hardware refusals cannot be diagnosed. | Every compute refusal journals `COMPUTE_REFUSED` (or `COMPUTE_NO_RENDER`, `CMD_HEADER`) then a REFUSAL line, and the boot's first refusal is the persisted record (0.19.18.0 path, ledger shared with render). | `every_refusal_journaled` |
 | F78 | Compute evidence read with render labels (`retained[]` as width/height). | Misleading receipts. | `job_check` 6 marks compute; the decoder (`decode-ddi-journal.py`) labels the compute steps, statuses and words. | decoder check |
-| F79 | Caps: COMPUTE_RESOURCES, NO_QUERY_ACCESS, COMPUTE_MATRIX, BOUNDED_AS_BUILD or EXACT_PRIOR_BARRIERS advertised. | Mesa sets flags or prepends type 6, and every compute is refused (F11). | `agxw_g17_params.c` unchanged: SOFT_FAULTS only. | params suite |
+| F79 | Caps: COMPUTE_RESOURCES, NO_QUERY_ACCESS, COMPUTE_MATRIX, BOUNDED_AS_BUILD or EXACT_PRIOR_BARRIERS advertised. | Mesa sets flags or prepends type 6, and every compute is refused (F11). | `agxw_agx3_params.c` unchanged: SOFT_FAULTS only. | params suite |
 
 ### N2. Stream words (a deliberate tightening over Linux)
 
@@ -272,7 +272,7 @@ reads the words through the job's VM and admits exactly two shapes:
 | F84 | The words read through a mismatched cache alias, so stale. | A false refusal (or, with stale bytes that happen to form a valid record, a false admission). | Miniport: a bounded cached MDL alias of the VM-translated PFNs, `KeFlushIoBuffers` first, as the DMA-buffer fetch (`AgxwSubmitReadPhysical`) does. | Hardware |
 | F85 | TOCTOU: the client rewrites the stream after the check. | The check is bypassed. | Not closable without copying the stream into KMD memory (the descriptor would then name a KMD page in the client VM). The check stops Mesa bugs, not a hostile client; the 10 s budget and device lost stay the backstop, as on Linux. | none (documented) |
 
-### N3. Job core (`agxw_g17_job.c`)
+### N3. Job core (`agxw_agx3_job.c`)
 
 | # | Failure | Consequence | Check | E2E |
 |---|---|---|---|---|

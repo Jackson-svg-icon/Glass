@@ -7,7 +7,7 @@
  * The bytes Linux e50ba38 returns from DRM_IOCTL_ASAHI_GET_PARAMS on M5
  * (file.rs get_params + m5/drm.rs M5DrmGpu::get_params + gpu.rs feature_flags,
  * identity from regs.rs get_g17_id), except where this KMD differs from the
- * Linux kernel; each difference is named at its field in agxw_g17_params.c and
+ * Linux kernel; each difference is named at its field in agxw_agx3_params.c and
  * checked against the Rust in integration/agx-wddm-g17-params. Pure C11: no
  * allocation, no I/O; the identity words are the ones the G17 boot read
  * (agxw_g17_boot_trace).

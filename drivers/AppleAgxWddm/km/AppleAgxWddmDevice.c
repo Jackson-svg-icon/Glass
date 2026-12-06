@@ -19,7 +19,7 @@ static BOOLEAN AgxwDeviceAdapterReady(const PAGXW_ADAPTER Adapter)
            Adapter->HardwarePrepared &&
            Adapter->FirmwareBooted &&
            (Adapter->HardwareState.started != 0u ||
-            AgxwUsesG17Backend(Adapter)) &&
+            AgxwUsesAgx3Backend(Adapter)) &&
            Adapter->StartPolicy.create_devices != 0u && Adapter->Uat != NULL;
 }
 
@@ -217,7 +217,7 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
     }
     AgxwDeviceUnlock(adapter);
     /* G17 render: the VM backend journals under DeviceLock; persist now. */
-    if (AgxwUsesG17Backend(adapter))
+    if (AgxwUsesAgx3Backend(adapter))
         AgxwG17RenderFlushJournal(adapter);
     if (result != AGXW_VM_OK) {
         AGXW_UNUSED(backend_status);
@@ -263,7 +263,7 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
     /* 0.48.0.0: pre-drain any inflight or queued G17 work for this VM with
      * DeviceLock RELEASED so device teardown (e.g. closing/minimizing windows)
      * never sleeps inside DeviceLock and stalls DWM submissions/completions. */
-    if (!device->SystemDevice && AgxwUsesG17Backend(adapter) &&
+    if (!device->SystemDevice && AgxwUsesAgx3Backend(adapter) &&
         KeGetCurrentIrql() == PASSIVE_LEVEL) {
         ULONGLONG waitStart = KeQueryInterruptTime();
         for (;;) {

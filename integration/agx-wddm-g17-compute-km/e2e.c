@@ -3,7 +3,7 @@
  * Offline E2E for the G17 compute wiring (driver 0.19.20.0,
  * drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md section N).
  *
- * The production job core (agxw_g17_job.c, with agxw_g17_compute.c) runs on
+ * The production job core (agxw_agx3_job.c, with agxw_agx3_compute.c) runs on
  * the production startup core against the job suite's firmware model
  * (integration/agx-wddm-g17-job/replay.c through AGXW_G17_JOB_MODEL_ONLY),
  * which now models queue 12: at every compute doorbell it reads the five
@@ -24,7 +24,7 @@
  */
 #define AGXW_G17_JOB_MODEL_ONLY 1
 #include "../agx-wddm-g17-job/replay.c"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_refusal.h"
 
 #include <sys/stat.h>
 

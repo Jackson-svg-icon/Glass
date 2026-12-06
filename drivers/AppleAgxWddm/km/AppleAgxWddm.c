@@ -796,7 +796,7 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
 
     if (AgxwG17LocalPoolReady(Adapter)) {
         reportedBytes = Adapter->BackingPoolPartition.vidmm_local_size;
-    } else if (!AgxwUsesG17Backend(Adapter) &&
+    } else if (!AgxwUsesAgx3Backend(Adapter) &&
                Adapter->BackingPoolPartition.vidmm_local_size != 0u) {
         reportedBytes = Adapter->BackingPoolPartition.vidmm_local_size;
     } else if (Adapter->UmaDedicatedVramSize != 0u) {
@@ -1530,16 +1530,16 @@ _Use_decl_annotations_
  * firmware-visible memory is retained until reboot. */
 /* Stage E (FP23): once the unified arm has been consumed, a failed start
  * leaves no DCP arm set either (Parameters\DcpSessionArm/ProbeArm). */
-static VOID AgxwJ813StartFailedAfterArm(PAGXW_ADAPTER adapter, BOOLEAN Unified)
+static VOID AgxwUnifiedStartFailedAfterArm(PAGXW_ADAPTER adapter, BOOLEAN Unified)
 {
     if (Unified)
-        AgxwJ813DeleteDcpArms(adapter);
+        AgxwUnifiedDeleteDcpArms(adapter);
 }
 
 /* First-draw experiment (FAILURE-MODES-first-draw-lift.md A4/A5): what the
  * unified start saw, as the driver-key DWORD AgxwFirstDrawState (0 off,
  * 1 on). A failed write is ignored; the start goes on. PASSIVE. */
-static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
+static VOID AgxwUnifiedRecordFirstDrawState(PAGXW_ADAPTER adapter)
 {
     HANDLE key = NULL;
     UNICODE_STRING value;
@@ -1573,7 +1573,7 @@ static ULONG AgxwDcpSyncMsg(const AGXW_ADAPTER *Adapter)
     return Adapter->J813InterruptCount >= 3u ? 2u : 0u;
 }
 
-static NTSTATUS AgxwJ813DcpSyncExec(
+static NTSTATUS AgxwUnifiedDcpSyncExec(
     _In_opt_ PVOID Context,
     _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
     _In_opt_ PVOID RoutineContext,
@@ -1638,12 +1638,12 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         adapter->J813FirstDrawLift =
             (AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
                                     L"AgxwFirstDrawLift", &lift) &&
-             lift == AGXW_J813_FIRST_DRAW_LIFT) ? TRUE : FALSE;
-        AgxwJ813RecordFirstDrawState(adapter);
+             lift == AGXW_UNIFIED_FIRST_DRAW_LIFT) ? TRUE : FALSE;
+        AgxwUnifiedRecordFirstDrawState(adapter);
     }
     if (AgxwClaimStartDeviceMarker()) {
         (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
-        AgxwJ813StartFailedAfterArm(adapter, Unified);
+        AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return STATUS_PNP_REBOOT_REQUIRED;
     }
     AgxwLoadTunables(adapter);
@@ -1664,7 +1664,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
     if (lifecycleResult != AGXW_LIFECYCLE_OK) {
-        AgxwJ813StartFailedAfterArm(adapter, Unified);
+        AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return STATUS_INVALID_DEVICE_STATE;
     }
 
@@ -1674,7 +1674,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         if (!NT_SUCCESS(status)) {
             adapter->G17PrimaryWriteContract = FALSE;
             AgxwLifecycleRecordStartFailure(adapter, status);
-            AgxwJ813StartFailedAfterArm(adapter, Unified);
+            AgxwUnifiedStartFailedAfterArm(adapter, Unified);
             return status;
         }
 #if APPLE_DISPLAY_DIRECT_SESSION
@@ -1687,11 +1687,11 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                     ? &asi_dcp_board_j516c
                     : &asi_dcp_board_j813;
             status = AppleDisplayDirectIrqPrepareEx(
-                dcpBoard, AgxwJ813DcpSyncExec, adapter);
+                dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {
                 adapter->G17PrimaryWriteContract = FALSE;
                 AgxwLifecycleRecordStartFailure(adapter, status);
-                AgxwJ813StartFailedAfterArm(adapter, Unified);
+                AgxwUnifiedStartFailedAfterArm(adapter, Unified);
                 return status;
             }
         }
@@ -1700,7 +1700,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     status = AgxwG17BootSession(adapter, DxgkInterface);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
-        AgxwJ813StartFailedAfterArm(adapter, Unified);
+        AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return status;
     }
     /* GET_PARAMS and the identity's device fields, from the identity the boot
@@ -1717,7 +1717,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     status = AgxwG17RenderInitialize(adapter);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
-        AgxwJ813StartFailedAfterArm(adapter, Unified);
+        AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return status;
     }
     /* Option A: if Mu published the 17th AURA8171 resource (reserved contiguous
@@ -1736,7 +1736,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             status = AgxwG17InitializeLocalPool(adapter);
             if (!NT_SUCCESS(status)) {
                 AgxwLifecycleRecordStartFailure(adapter, status);
-                AgxwJ813StartFailedAfterArm(adapter, Unified);
+                AgxwUnifiedStartFailedAfterArm(adapter, Unified);
                 return status;
             }
         }
@@ -1774,7 +1774,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             AgxwG17IrqSilence(adapter);
             (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
             AgxwLifecycleRecordStartFailure(adapter, status);
-            AgxwJ813StartFailedAfterArm(adapter, Unified);
+            AgxwUnifiedStartFailedAfterArm(adapter, Unified);
             return status;
         }
     }
@@ -1793,7 +1793,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     if (lifecycleResult != AGXW_LIFECYCLE_OK) {
         adapter->Started = FALSE;
         AgxwG17IrqSilence(adapter);
-        AgxwJ813StartFailedAfterArm(adapter, Unified);
+        AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
     /* Pillar 1: transition G17 & J813 DCP IRQ handling from boot-polling
@@ -1864,7 +1864,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      */
     if (AgxwReadStartMode(adapter->PhysicalDeviceObject) == AGXW_START_MODE_FULL) {
         BOOLEAN unified = FALSE;
-        NTSTATUS unifiedStatus = AgxwJ813UnifiedPreflight(adapter, DxgkInterface, &unified);
+        NTSTATUS unifiedStatus = AgxwUnifiedPreflight(adapter, DxgkInterface, &unified);
         if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;
         if (unified) return AgxwG17BackendStart(adapter, DxgkStartInfo, DxgkInterface,
             NumberOfVideoPresentSources, NumberOfChildren, TRUE);
@@ -2895,13 +2895,13 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
 
 /* Unified J813 owns a one-boot retained firmware epoch. This transaction has
  * no G14 sleep/finalize path and never frees firmware-visible memory. */
-static NTSTATUS AgxwJ813StopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
+static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, PDXGK_DISPLAY_INFORMATION DisplayInfo)
 {
     NTSTATUS status = STATUS_DEVICE_BUSY;
     int lifecycleResult;
     struct agxw_kmd_wait wait;
-    if (!AgxwIsJ813UnifiedOwner(Adapter) || Adapter->G17Session == NULL ||
+    if (!AgxwIsUnifiedOwner(Adapter) || Adapter->G17Session == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (ReleasePost && (DisplayInfo == NULL || TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID)))
         return STATUS_INVALID_DEVICE_STATE;
@@ -3022,7 +3022,7 @@ Done:
  * the adapter has shown nothing yet (no commit, no accepted present): a
  * failed start (epoch 0) or dxgkrnl failing the adapter after our successful
  * start (FAILURE-MODEL A5). Once kept, always kept (ruling 7). */
-static BOOLEAN AgxwJ813KeepContext(const AGXW_ADAPTER *Adapter)
+static BOOLEAN AgxwUnifiedKeepContext(const AGXW_ADAPTER *Adapter)
 {
     return Adapter->J813UnifiedKept ||
            (Adapter->J813UnifiedArmConsumed && !Adapter->J813UnifiedShown);
@@ -3054,7 +3054,7 @@ static BOOLEAN AgxwJ813KeepContext(const AGXW_ADAPTER *Adapter)
  * Left running: the DCP owner's service thread (no DxgkCb; the image and the
  * PDO are pinned at the arm's consumption) and a queued G17 journal work item
  * (registry only). PASSIVE. Idempotent. */
-static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVsyncWorker)
+static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVsyncWorker)
 {
     PEX_TIMER vsyncTimer;
 
@@ -3120,16 +3120,16 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     NTSTATUS status;
 
     /* M1 (ruling 4): a kept context is stopped by software only. */
-    if (adapter != NULL && AgxwJ813KeepContext(adapter)) {
-        AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);
+    if (adapter != NULL && AgxwUnifiedKeepContext(adapter)) {
+        AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);
         return STATUS_SUCCESS;
     }
-    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL) {
-        status = AgxwJ813StopUnified(adapter, FALSE, 0, NULL);
+    if (AgxwIsUnifiedOwner(adapter) && adapter->G17Session != NULL) {
+        status = AgxwStopUnified(adapter, FALSE, 0, NULL);
         if (!NT_SUCCESS(status)) {
             /* M1 (ruling 7): a unified stop that failed at any stage keeps
              * the context; no failing status from Stop. */
-            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);
+            AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);
             return STATUS_SUCCESS;
         }
         return status;
@@ -3172,9 +3172,9 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
  * a VOLATILE key under Control (as the once-per-boot start markers): it cannot
  * survive a reboot, so its presence alone means this boot. The times are
  * information only. No pointer. */
-#define AGXW_J813_REMOVE_KEY \
+#define AGXW_UNIFIED_REMOVE_KEY \
     L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmUnifiedRemove"
-static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
+static VOID AgxwUnifiedWriteRemoveRecord(PAGXW_ADAPTER Adapter)
 {
     struct {
         ULONG magic, version, bytes, claim_released;
@@ -3197,7 +3197,7 @@ static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
     KeQuerySystemTime(&now);
     record.system_time = (ULONGLONG)now.QuadPart;
     record.interrupt_time = KeQueryInterruptTime();
-    RtlInitUnicodeString(&path, AGXW_J813_REMOVE_KEY);
+    RtlInitUnicodeString(&path, AGXW_UNIFIED_REMOVE_KEY);
     InitializeObjectAttributes(&attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
                                NULL, NULL);
     if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL,
@@ -3227,8 +3227,8 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * failing status from Remove on this path (what dxgkrnl does with one is
      * not established). A preflight refusal never sets the flag and is
      * removed as before. */
-    if (AgxwJ813KeepContext(adapter)) {
-        AgxwJ813KeepAndCancelCallbacks(adapter, TRUE);
+    if (AgxwUnifiedKeepContext(adapter)) {
+        AgxwUnifiedKeepAndCancelCallbacks(adapter, TRUE);
         return STATUS_SUCCESS;
     }
     {
@@ -3242,8 +3242,8 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * this one-boot G17/DCP epoch. Preserve all storage through reboot.
      * STATUS_SUCCESS (M1 rulings 2, 7): no failing status from Remove; the
      * kept context gets the same software-only cancel. */
-    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL) {
-        AgxwJ813KeepAndCancelCallbacks(adapter, TRUE);
+    if (AgxwIsUnifiedOwner(adapter) && adapter->G17Session != NULL) {
+        AgxwUnifiedKeepAndCancelCallbacks(adapter, TRUE);
         return STATUS_SUCCESS;
     }
     {
@@ -3338,7 +3338,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     /* M1: a J813 context that claimed the inventory and never consumed the
      * arm is gone, claim released: the next start runs on a fresh context. */
     if (adapter->J813UnifiedResourcesReady && !adapter->J813UnifiedArmConsumed)
-        AgxwJ813WriteRemoveRecord(adapter);
+        AgxwUnifiedWriteRemoveRecord(adapter);
     ExFreePoolWithTag(adapter->ApplicationRing, AGXW_APPLICATION_RING_TAG);
     ExFreePoolWithTag(adapter->MailboxRing, AGXW_MAILBOX_RING_TAG);
     ExFreePoolWithTag(adapter, AGXW_POOL_TAG);
@@ -3387,7 +3387,7 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     /* 0.45.0.0 Pillar 1: J813 G17 hardware GPU completion IRQ (AIC 1126 GFX /
      * AIC 1130 GFX1 -> GSIV 998/999). Never falls through to G14 MailboxRing
      * or G14 DCP IRQ forwarding (J813 DCP is polled). */
-    if (adapter->J813UnifiedResourcesReady || AgxwUsesG17Backend(adapter)) {
+    if (adapter->J813UnifiedResourcesReady || AgxwUsesAgx3Backend(adapter)) {
         claimed = AgxwG17InterruptRoutine(adapter, MessageNumber);
         if (claimed) {
             (VOID)InterlockedIncrement(&adapter->IsrClaims);
@@ -3590,7 +3590,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
         }
         /* 0.45.0.0 Pillar 1: hardware G17 completion IRQ pushed I2A messages
          * into the per-role SPSC ring; wake the PASSIVE completion worker. */
-        if (AgxwUsesG17Backend(adapter) && AgxwG17IrqRingHasPending(adapter)) {
+        if (AgxwUsesAgx3Backend(adapter) && AgxwG17IrqRingHasPending(adapter)) {
             (void)AgxwCompletionWakeFromG17Irq(adapter);
         }
 #if APPLE_DISPLAY_DIRECT_SESSION
@@ -3842,7 +3842,7 @@ static NTSTATUS AgxwSetVidPnSourceVisibility(
 
 /* M1 (ruling 5): the adapter has shown something; from here a Stop runs the
  * full unified stop. */
-static VOID AgxwJ813NoteShown(PAGXW_ADAPTER Adapter)
+static VOID AgxwUnifiedNoteShown(PAGXW_ADAPTER Adapter)
 {
     if (Adapter != NULL && !Adapter->J813UnifiedShown) {
         Adapter->J813UnifiedShown = TRUE;
@@ -3861,7 +3861,7 @@ static NTSTATUS AgxwCommitVidPn(
     }
     status = AppleDisplayLibraryCommitVidPn(&adapter->Display, Args);
     if (NT_SUCCESS(status))
-        AgxwJ813NoteShown(adapter);
+        AgxwUnifiedNoteShown(adapter);
     return status;
 }
 
@@ -3872,7 +3872,7 @@ static NTSTATUS AgxwPresentDdi(HANDLE hContext, DXGKARG_PRESENT *pPresent)
     NTSTATUS status = AgxwPresent(hContext, pPresent);
 
     if (NT_SUCCESS(status) && context != NULL && context->Magic == AGXW_CONTEXT_MAGIC)
-        AgxwJ813NoteShown(context->Adapter);
+        AgxwUnifiedNoteShown(context->Adapter);
     return status;
 }
 
@@ -3882,7 +3882,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressDdi(
     NTSTATUS status = AgxwSetVidPnSourceAddress(hAdapter, Args);
 
     if (NT_SUCCESS(status))
-        AgxwJ813NoteShown((PAGXW_ADAPTER)hAdapter);
+        AgxwUnifiedNoteShown((PAGXW_ADAPTER)hAdapter);
     return status;
 }
 
@@ -3892,7 +3892,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlayDdi(
     NTSTATUS status = AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(hAdapter, Args);
 
     if (NT_SUCCESS(status))
-        AgxwJ813NoteShown((PAGXW_ADAPTER)hAdapter);
+        AgxwUnifiedNoteShown((PAGXW_ADAPTER)hAdapter);
     return status;
 }
 
@@ -3902,7 +3902,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3Ddi(
     NTSTATUS status = AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(hAdapter, Args);
 
     if (NT_SUCCESS(status))
-        AgxwJ813NoteShown((PAGXW_ADAPTER)hAdapter);
+        AgxwUnifiedNoteShown((PAGXW_ADAPTER)hAdapter);
     return status;
 }
 
@@ -5281,10 +5281,10 @@ static NTSTATUS AgxwResetEngine(const PVOID hAdapter,
  * nothing else). Any one of the three unified-device facts is enough. */
 static BOOLEAN AgxwTdrUsesG17Handler(const AGXW_ADAPTER *Adapter)
 {
-    if (AgxwUsesG17Backend(Adapter))
+    if (AgxwUsesAgx3Backend(Adapter))
         return TRUE;
     return Adapter != NULL &&
-           (AgxwIsJ813UnifiedOwner(Adapter) || Adapter->J813UnifiedArmConsumed ||
+           (AgxwIsUnifiedOwner(Adapter) || Adapter->J813UnifiedArmConsumed ||
             Adapter->J813UnifiedResourcesReady);
 }
 
@@ -5572,7 +5572,7 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
  * survived. That status is inferred from the code; it was not logged. A
  * success status here would run the software-only cancel and still fill no
  * DisplayInfo. */
-#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED
+#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED
 
 _Use_decl_annotations_
 static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
@@ -5588,10 +5588,10 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     }
     /* M1 (ruling 11): a kept context touches nothing here and fills no
      * DisplayInfo; the plain StopDevice that follows keeps it (ruling 4). */
-    if (AgxwJ813KeepContext(adapter)) {
-        if (NT_SUCCESS(AGXW_J813_KEPT_RELEASE_POST_STATUS))
-            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);
-        return AGXW_J813_KEPT_RELEASE_POST_STATUS;
+    if (AgxwUnifiedKeepContext(adapter)) {
+        if (NT_SUCCESS(AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS))
+            AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);
+        return AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS;
     }
     /* Validate before the first destructive action.  A successful return
      * must describe a real visible target; zeroing DisplayInfo and claiming
@@ -5602,9 +5602,9 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
         return STATUS_NOT_SUPPORTED;
     /* A retained session is not a display release. Never return SUCCESS with
      * unfilled DisplayInfo or route this firmware through G14 rollback. */
-    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
-        return AgxwJ813StopUnified(adapter, TRUE, TargetId, DisplayInfo);
-    if (AgxwUsesG17Backend(adapter))
+    if (AgxwIsUnifiedOwner(adapter) && adapter->G17Session != NULL)
+        return AgxwStopUnified(adapter, TRUE, TargetId, DisplayInfo);
+    if (AgxwUsesAgx3Backend(adapter))
         return STATUS_NOT_SUPPORTED;
     status = AgxwCloseAndDrainSubmissions(adapter);
     if (!NT_SUCCESS(status))

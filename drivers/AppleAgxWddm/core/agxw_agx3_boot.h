@@ -24,7 +24,7 @@
  */
 #include <stddef.h>
 #include <stdint.h>
-#include "agxw_g17_graph.h"
+#include "agxw_agx3_graph.h"
 #include "agxw_kernel_uat.h"
 #include "agxw_kmd_wait.h"
 
@@ -837,7 +837,7 @@ enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_TIB = 44,
     /* Stage E: refused because the adapter admits no GPU producer for this
      * boot (J813 FULL start, no-producer state); status = kind, where = kind |
-     * AGXW_J813_NP_WHERE_DECLARES_WRITES when a v6 write declaration rode along. */
+     * AGXW_UNIFIED_NP_WHERE_DECLARES_WRITES when a v6 write declaration rode along. */
     AGXW_G17_REASON_NO_PRODUCER = 45,
     /* FAILURE-MODES-user-present-path.md C2, SUBMIT: a present packet taken
      * by the user-present handler (the first 16, and every one whose fence

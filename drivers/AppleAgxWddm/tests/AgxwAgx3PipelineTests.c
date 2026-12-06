@@ -4,14 +4,14 @@
  *   - Fix 2: Separate TA (+0x00/+0x08) vs Fragment (+0x10/+0x18) HW timestamps
  *   - Fix 3: Same-VM Depth-8 Back-to-Back On-Chip Hardware Pipelining (Option 2A)
  *
- * Exercises production core/agxw_g17_job.c directly over an in-memory UAT +
+ * Exercises production core/agxw_agx3_job.c directly over an in-memory UAT +
  * minimal firmware stub (zero WDK headers, strict C11, ASan/UBSan clean).
  */
-#include "agxw_g17_compute.h"
-#include "agxw_g17_job.h"
-#include "agxw_g17_sksm.h"
-#include "agxw_g17_translate.h"
-#include "agxw_g17_uapi.h"
+#include "agxw_agx3_compute.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_sksm.h"
+#include "agxw_agx3_translate.h"
+#include "agxw_agx3_uapi.h"
 #include "agxw_kernel_uat.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -218,7 +218,7 @@ static int job_allocate(void *ctx, uint32_t purpose, uint64_t bytes,
     return 0;
 }
 
-/* ---- Minimal stubs for the 7 agxw_g17_boot_* symbols called by agxw_g17_job.c ---- */
+/* ---- Minimal stubs for the 7 agxw_g17_boot_* symbols called by agxw_agx3_job.c ---- */
 
 static struct test_env *g_active_env = NULL;
 

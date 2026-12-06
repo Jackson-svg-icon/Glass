@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AGXW_J813_SNAPSHOT_COPY_H
-#define AGXW_J813_SNAPSHOT_COPY_H
+#ifndef AGXW_UNIFIED_SNAPSHOT_COPY_H
+#define AGXW_UNIFIED_SNAPSHOT_COPY_H
 /*
  * Fix (b) visibility (SNAPSHOT-FLIP-FAILURES.md SF17): the per-present
  * snapshot refill's cost, so a slow present rate can be split into "waiting
@@ -16,11 +16,11 @@
 extern "C" {
 #endif
 
-#define AGXW_J813_SNAPSHOT_COPY_MAGIC UINT32_C(0x5333314a) /* 'J13S' */
-#define AGXW_J813_SNAPSHOT_COPY_VERSION 1u
-#define AGXW_J813_SNAPSHOT_COPY_FLUSH_100NS UINT64_C(10000000) /* 1 s */
+#define AGXW_UNIFIED_SNAPSHOT_COPY_MAGIC UINT32_C(0x5333314a) /* 'J13S' */
+#define AGXW_UNIFIED_SNAPSHOT_COPY_VERSION 1u
+#define AGXW_UNIFIED_SNAPSHOT_COPY_FLUSH_100NS UINT64_C(10000000) /* 1 s */
 
-struct agxw_j813_snapshot_copy_v1 {
+struct agxw_unified_snapshot_copy_v1 {
     uint32_t magic;
     uint32_t version;
     uint32_t bytes;
@@ -38,19 +38,19 @@ struct agxw_j813_snapshot_copy_v1 {
     uint32_t reserved[2];
 };
 
-static inline uint32_t agxw_j813_snapshot_copy_clamp(uint64_t v)
+static inline uint32_t agxw_unified_snapshot_copy_clamp(uint64_t v)
 {
     return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
 }
 
 /* One refill attempt. held: both slots busy (nothing else counted). */
-static inline void agxw_j813_snapshot_copy_add(struct agxw_j813_snapshot_copy_v1 *r, int held,
+static inline void agxw_unified_snapshot_copy_add(struct agxw_unified_snapshot_copy_v1 *r, int held,
                                                int copied, uint64_t lock_wait_us,
                                                uint64_t copy_us, uint64_t bytes)
 {
     if (r->magic == 0u) {
-        r->magic = AGXW_J813_SNAPSHOT_COPY_MAGIC;
-        r->version = AGXW_J813_SNAPSHOT_COPY_VERSION;
+        r->magic = AGXW_UNIFIED_SNAPSHOT_COPY_MAGIC;
+        r->version = AGXW_UNIFIED_SNAPSHOT_COPY_VERSION;
         r->bytes = (uint32_t)sizeof(*r);
     }
     if (held) {
@@ -59,18 +59,18 @@ static inline void agxw_j813_snapshot_copy_add(struct agxw_j813_snapshot_copy_v1
     }
     r->lock_waits++;
     r->lock_wait_total_us += lock_wait_us;
-    if (agxw_j813_snapshot_copy_clamp(lock_wait_us) > r->lock_wait_max_us)
-        r->lock_wait_max_us = agxw_j813_snapshot_copy_clamp(lock_wait_us);
+    if (agxw_unified_snapshot_copy_clamp(lock_wait_us) > r->lock_wait_max_us)
+        r->lock_wait_max_us = agxw_unified_snapshot_copy_clamp(lock_wait_us);
     if (!copied) {
         r->failures++;
         return;
     }
     r->copies++;
     r->copy_total_us += copy_us;
-    r->copy_last_us = agxw_j813_snapshot_copy_clamp(copy_us);
+    r->copy_last_us = agxw_unified_snapshot_copy_clamp(copy_us);
     if (r->copy_last_us > r->copy_max_us)
         r->copy_max_us = r->copy_last_us;
-    r->copy_bytes = agxw_j813_snapshot_copy_clamp(bytes);
+    r->copy_bytes = agxw_unified_snapshot_copy_clamp(bytes);
 }
 
 /*
@@ -79,15 +79,15 @@ static inline void agxw_j813_snapshot_copy_add(struct agxw_j813_snapshot_copy_v1
  * completion-with-retained-content counters. Written with V1 and on a park or completion event, at most once a
  * second after the first write. Counts only. WDK-free.
  */
-#define AGXW_J813_SNAPSHOT_COPY_V2_MAGIC UINT32_C(0x5433314a) /* 'J13T' */
-#define AGXW_J813_SNAPSHOT_COPY_V2_VERSION 2u
+#define AGXW_UNIFIED_SNAPSHOT_COPY_V2_MAGIC UINT32_C(0x5433314a) /* 'J13T' */
+#define AGXW_UNIFIED_SNAPSHOT_COPY_V2_VERSION 2u
 
-struct agxw_j813_snapshot_copy_v2 {
+struct agxw_unified_snapshot_copy_v2 {
     uint32_t magic;
     uint32_t version;
     uint32_t bytes;
     uint32_t flushes;                     /* V2 registry writes, this one included */
-    struct agxw_j813_snapshot_copy_v1 v1; /* the V1 record as last written */
+    struct agxw_unified_snapshot_copy_v1 v1; /* the V1 record as last written */
     uint64_t parked_gpu_write;            /* parks begun: a live write set names the primary */
     uint64_t parked_slots_busy;           /* parks begun: both snapshot slots unretired */
     uint64_t park_woken_by_sink;          /* GPU_WRITE parks ended by a copy (the set finished) */

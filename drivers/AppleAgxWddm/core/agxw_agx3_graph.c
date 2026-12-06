@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Original ownership/serialization adapter. Initialization constants come from
  * public Linux's dual-licensed m5/initdata.rs, using the MIT option. */
-#include "agxw_g17_graph.h"
-#include "agxw_g17_generated.h"
+#include "agxw_agx3_graph.h"
+#include "agxw_agx3_generated.h"
 #include <string.h>
 #define PAGE UINT64_C(0x4000)
 #define PHYSICAL_END (UINT64_C(1) << 42)

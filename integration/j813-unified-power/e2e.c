@@ -8,7 +8,7 @@
  * Remove, SetPowerState with the DMA fail-stop quiesce, AppleDisplay's
  * SetPowerState (J813 session build), its embedded remove and the J813
  * inventory claim (file-static), the J813 owner's active/panel-power entries,
- * and the unified preflight (AgxwJ813UnifiedPreflight with its identity,
+ * and the unified preflight (AgxwUnifiedPreflight with its identity,
  * parameter read and RAM-overlap helpers, the resource core, the display
  * range validator, the admission core and the no-producer gate's version).
  * Modelled here: dxgkrnl (GetDeviceInformation hands the 16-entry J813 list),
@@ -27,7 +27,7 @@
 #include "agxw_contract.h"
 #include "agxw_unified_admission.h"
 #include "agxw_unified_resources.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_kmd_wait.h"
 #include "agxw_lifecycle.h"
 #include "agxw_tdr_policy.h"
@@ -62,7 +62,7 @@ typedef struct {
 typedef struct {
     USHORT Version, Revision;
     ULONG Count;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[AGXW_J813_UNIFIED_RESOURCES];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[AGXW_UNIFIED_RESOURCES];
 } CM_PARTIAL_RESOURCE_LIST, *PCM_PARTIAL_RESOURCE_LIST;
 typedef struct { int InterfaceType; ULONG BusNumber; CM_PARTIAL_RESOURCE_LIST PartialResourceList; }
     CM_FULL_RESOURCE_DESCRIPTOR;
@@ -333,7 +333,7 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_lifecycle_state Lifecycle;
     struct agxw_adapter_identity Identity;
     APPLE_DISPLAY_DEVICE Display;
-    struct agxw_j813_inventory J813UnifiedResources;
+    struct agxw_unified_inventory J813UnifiedResources;
     BOOLEAN DisplayInitialized, DisplayStarted, J813UnifiedResourcesReady, J813NoGpuProducer;
     BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept;
     volatile LONG DisplayVsyncEnabled, DisplayVsyncLegacyEnabled, DisplayVsyncMpoEnabled,
@@ -556,9 +556,9 @@ static NTSTATUS ZwSetValueKey(HANDLE k, UNICODE_STRING *n, ULONG t, ULONG type, 
 static NTSTATUS ZwFlushKey(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static int arm_stuck, arm_reads, arm_deletes, dcp_arm_deletes;
-#define J813_UNIFIED_ARM_VALUE AGXW_J813_UNIFIED_ARM
+#define J813_UNIFIED_ARM_VALUE AGXW_UNIFIED_ARM
 #define J813_DCP_SESSION_ARM_VALUE 0x44313344u /* an accepted session arm (agxw_unified_admission.c) */
-static void AgxwJ813DeleteDcpArms(PAGXW_ADAPTER a) { (void)a; dcp_arm_deletes++; reg_dcp_session_arm = 0; event("dcp-arms-deleted"); }
+static void AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER a) { (void)a; dcp_arm_deletes++; reg_dcp_session_arm = 0; event("dcp-arms-deleted"); }
 /* AppleAgxWddmUnifiedGpu.c AgxwG17ConsumeStartArm, modelled below the include. */
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expected);
 
@@ -785,20 +785,20 @@ static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expec
     return STATUS_SUCCESS;
 }
 
-/* ---- the preflight: actual (AgxwJ813UnifiedPreflight) ----------------------------
+/* ---- the preflight: actual (AgxwUnifiedPreflight) ----------------------------
  * dxgkrnl's GetDeviceInformation hands the unified device's 16 translated
  * memory resources in the contract order: the G17 SGX and two wrappers, the
  * six G17 memory ranges (cacheable), the seven DCP windows by role. */
 static CM_RESOURCE_LIST j813_resources;
 static void build_resources(void)
 {
-    static const uint64_t base[AGXW_J813_UNIFIED_RESOURCES] = {
+    static const uint64_t base[AGXW_UNIFIED_RESOURCES] = {
         AGXW_G17_SGX_BASE, AGXW_G17_GFX_WRAPPER_BASE, AGXW_G17_GFX1_WRAPPER_BASE,
         0x20000000000ull, 0x20000100000ull, 0x20000200000ull, 0x20000300000ull,
         0x20000400000ull, 0x20000600000ull,
         ASI_J813_DISP_0_BASE, ASI_J813_DISP_1_BASE, ASI_J813_DISP0_DART_BASE,
         ASI_J813_DCP_DART_BASE, ASI_J813_DISP_2_BASE, ASI_J813_DISP_3_BASE, ASI_J813_DISP_4_BASE };
-    static const uint64_t size[AGXW_J813_UNIFIED_RESOURCES] = {
+    static const uint64_t size[AGXW_UNIFIED_RESOURCES] = {
         AGXW_G17_SGX_SIZE, AGXW_G17_WRAPPER_SIZE, AGXW_G17_WRAPPER_SIZE,
         0x4000, 0x4000, AGXW_G17_PAGETABLES_MIN, 0x4000, AGXW_G17_DATA_SIZE_GFX,
         AGXW_G17_DATA_SIZE_GFX1,
@@ -808,10 +808,10 @@ static void build_resources(void)
     PCM_PARTIAL_RESOURCE_LIST l = &j813_resources.List[0].PartialResourceList;
     memset(&j813_resources, 0, sizeof(j813_resources));
     j813_resources.Count = 1;
-    l->Count = AGXW_J813_UNIFIED_RESOURCES;
-    for (unsigned i = 0; i < AGXW_J813_UNIFIED_RESOURCES; i++) {
+    l->Count = AGXW_UNIFIED_RESOURCES;
+    for (unsigned i = 0; i < AGXW_UNIFIED_RESOURCES; i++) {
         l->PartialDescriptors[i].Type = CmResourceTypeMemory;
-        l->PartialDescriptors[i].Flags = i >= 3 && i < 9 ? AGXW_J813_MEMORY_CACHEABLE : 0;
+        l->PartialDescriptors[i].Flags = i >= 3 && i < 9 ? AGXW_UNIFIED_MEMORY_CACHEABLE : 0;
         l->PartialDescriptors[i].u.Memory.Start.QuadPart = (int64_t)base[i];
         l->PartialDescriptors[i].u.Memory.Length = (ULONG)size[i];
     }
@@ -829,7 +829,7 @@ static NTSTATUS preflight(PAGXW_ADAPTER a)
     BOOLEAN handled = FALSE;
     NTSTATUS s;
     event("PREFLIGHT");
-    s = AgxwJ813UnifiedPreflight(a, &i, &handled);
+    s = AgxwUnifiedPreflight(a, &i, &handled);
     check(handled, "the preflight handles the unified identity");
     return s;
 }
@@ -891,7 +891,7 @@ static void reset_world(void)
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
-    AgxwJ813ImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0; /* a new boot */
+    AgxwUnifiedImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0; /* a new boot */
     poll_armed = sched_armed = vsync_armed = child_armed = dpc_flushes = 0;
     present_cb_registered = d590_dxgkcb = vsync_worker_past_gate = notify_after_remove = 0;
     remove_key_creates = remove_key_volatile = 0;
@@ -1168,7 +1168,7 @@ static void before_arm_remove(const char *dir)
         s = AgxwG17BackendStart(a, &si, &di, &ns, &nc, TRUE);
         check(!NT_SUCCESS(s) && a->StartMode == AGXW_START_MODE_FULL && !a->J813UnifiedArmConsumed,
               "StartMode FULL was set, the arm was not consumed");
-        check(i == 0 || AgxwIsJ813UnifiedOwner(a), "the owner predicate already holds before the arm");
+        check(i == 0 || AgxwIsUnifiedOwner(a), "the owner predicate already holds before the arm");
         clear_trace();
         r = AgxwRemoveDevice(a);
         check(r == STATUS_SUCCESS && claim_free() && freed_adapter.freed && hw_touches == 0,
@@ -1270,7 +1270,7 @@ static void a5_sequence(const char *dir, const char *name, int release_post_firs
     if (release_post_first) {
         memset(&info, 0xA5, sizeof(info));
         rp = AgxwStopDeviceAndReleasePostDisplayOwnership(a, APPLE_DISPLAY_VIDPN_TARGET_ID, &info);
-        check(rp == AGXW_J813_KEPT_RELEASE_POST_STATUS, "the POST-ownership DDI returns the named status");
+        check(rp == AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS, "the POST-ownership DDI returns the named status");
         check(((unsigned char *)&info)[0] == 0xA5 && ((unsigned char *)&info)[sizeof(info) - 1] == 0xA5,
               "no DisplayInfo is filled");
         if (!NT_SUCCESS(rp))

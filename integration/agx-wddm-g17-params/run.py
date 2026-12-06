@@ -4,7 +4,7 @@
 
 For every case (SGX identity words + RAM size) the Rust reference (verbatim
 Linux excerpts, reference.rs) and the C core (drivers/AppleAgxWddm/core/
-agxw_g17_params.c) produce the 616-byte drm_asahi_params_global. Every field
+agxw_agx3_params.c) produce the 616-byte drm_asahi_params_global. Every field
 must be equal except the documented Windows differences (DIFFERENCES), each of
 which must hold its exact Windows value; refusals must match errno for errno.
 Mutants of the C must each be caught. See FAILURE-MODEL.md."""
@@ -25,10 +25,10 @@ HERE = Path(__file__).resolve().parent
 CORE = ROOT / "drivers/AppleAgxWddm/core"
 KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
 UAT = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
-PARAMS_C = CORE / "agxw_g17_params.c"
+PARAMS_C = CORE / "agxw_agx3_params.c"
 CONTRACT_C = CORE / "agxw_contract.c"
 C_SOURCES = [PARAMS_C, CORE / "agxw_profile.c", CONTRACT_C]
-HEADERS = [CORE / "agxw_g17_params.h", CORE / "agxw_contract.h", CORE / "agxw_profile.h"]
+HEADERS = [CORE / "agxw_agx3_params.h", CORE / "agxw_contract.h", CORE / "agxw_profile.h"]
 
 LINUX_REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
 DEFAULT_LINUX = "/path/to/aurora-silicon/linux"

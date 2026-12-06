@@ -286,7 +286,7 @@ typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntri
 #include "agxw_hardware.h"
 #include "agxw_memory.h"
 #include "agxw_startmode.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_direct_binding.h"
 #include "agx_bo_backing.h"
 
@@ -504,10 +504,10 @@ struct _AGXW_ADAPTER {
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
                                     struct agxw_allocation_plan *Plan);
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter);
+BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter);
 static inline BOOLEAN AgxwG17LocalPoolReady(const AGXW_ADAPTER *Adapter)
 {
-    return Adapter != NULL && AgxwUsesG17Backend(Adapter) &&
+    return Adapter != NULL && AgxwUsesAgx3Backend(Adapter) &&
            InterlockedCompareExchange((volatile LONG *)&Adapter->G17LocalPoolReady, 0, 0) != 0 &&
            Adapter->BackingPoolPartition.vidmm_local_size != 0u;
 }

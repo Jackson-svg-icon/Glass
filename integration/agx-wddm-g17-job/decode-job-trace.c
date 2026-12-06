@@ -3,7 +3,7 @@
  * usage: decode-job-trace <trace.bin>
  * Fixed-width fields only, so the Windows ARM64 layout equals the host
  * layout; magic, version and size are checked. */
-#include "agxw_g17_job.h"
+#include "agxw_agx3_job.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>

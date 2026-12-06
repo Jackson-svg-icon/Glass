@@ -22,7 +22,7 @@ F118). FILE may be a .reg
 export, `reg query` output, or the replays' registry.txt (Name=d:hex for a
 little-endian DWORD, Name=b:hex for REG_BINARY).
 
-Layout: struct agxw_g17_ddi_journal in drivers/AppleAgxWddm/core/agxw_g17_boot.h.
+Layout: struct agxw_g17_ddi_journal in drivers/AppleAgxWddm/core/agxw_agx3_boot.h.
 Entry meanings: integration/agx-wddm-g17-render-start/FAILURE-MODEL.md.
 Exit status: 0 decoded, 2 unreadable or not a journal.
 """
@@ -84,7 +84,7 @@ BINDING_MODE = {1: "scrub_enforced", 2: "unsafe_no_scrub"}
 # FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
 FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepted"),
                  3: ("HELD", "behind_g17_fence"), 4: ("SUBSUMED", "last_completed")}
-# Job core results (agxw_g17_job.h) and boot core results (agxw_g17_boot.h).
+# Job core results (agxw_agx3_job.h) and boot core results (agxw_agx3_boot.h).
 JOB = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -3: "ERR_BUNDLE", -4: "ERR_ALLOCATION",
        -5: "ERR_MAPPING", -6: "ERR_TRANSLATE", -7: "ERR_ENCODE", -8: "ERR_BUSY",
        -9: "ERR_TIMEOUT", -10: "ERR_FIRMWARE", -11: "ERR_ORACLE", -12: "ERR_OUTPUT_HASH",
@@ -101,7 +101,7 @@ STAGES = ["NONE", "ADMIT", "BUNDLE", "USER_VM", "USER_PAGES", "TRANSLATE", "CONT
 # a retirement's SERVICE / OK status is 0).
 SERVICE_RESULT = {0: "IDLE", 1: "PENDING", 2: "RETIRED", 15: "UNSERVICED"}
 PHASES = {0: "NONE", 1: "TA", 2: "DRAW", 3: "COMPUTE"}  # 3: the 2-bit field saturates
-# 0.19.18.0 refusal evidence (core/agxw_g17_refusal.h, agxw_g17_translate.h).
+# 0.19.18.0 refusal evidence (core/agxw_agx3_refusal.h, agxw_agx3_translate.h).
 TRANSLATE = {0: "OK", 1: "HEADER_TRUNCATED", 2: "PAYLOAD_TRUNCATED", 3: "PAYLOAD_TAIL",
              4: "COMMAND_TYPE", 5: "ATTACHMENT_PAYLOAD_SIZE", 6: "ATTACHMENT_COUNT",
              7: "ATTACHMENT_FIELDS", 8: "ATTACHMENT_BARRIER", 9: "HARDWARE_COMMAND_COUNT",
@@ -124,7 +124,7 @@ TRANSLATE_STEP = {0: "none", 1: "parse", 2: "prior", 3: "admit", 4: "depth", 5: 
                   11: "compute_translate", 12: "compute_words", 13: "compute_session",
                   14: "compute_framing", 15: "compute_no_render"}
 JOB_CHECK = {0: None, 5: "usc", 6: "compute"}
-# A compute record's retained[] / command[] (agxw_g17_job.h AGXW_G17_JOB_CHECK_COMPUTE).
+# A compute record's retained[] / command[] (agxw_agx3_job.h AGXW_G17_JOB_CHECK_COMPUTE).
 COMPUTE_RETAINED = ("render_generation", "compute_generation", "outer_head", "queue12_owner",
                     "reserved")
 COMPUTE_COMMAND = ("stream_base", "stream_end", "flags_sampler_count",
@@ -133,7 +133,7 @@ MISMATCH = {0: None, 1: "width", 2: "height", 3: "layers", 4: "utile_config", 5:
 ACCESS = {0: "read", 1: "write", 2: "read_write", 3: "3"}
 REFUSAL_SITE = {1: "JOB_SUBMIT", 2: "JOB_OPEN"}
 # drm_asahi_cmd_render payload offsets (asahi_drm.h, Mesa cd05d39; the
-# translator's parser, core/agxw_g17_translate.c).
+# translator's parser, core/agxw_agx3_translate.c).
 RENDER_FIELDS = [
     (0x00, 4, "flags"), (0x04, 4, "isp_zls_pixels"), (0x08, 8, "vdm_ctrl_stream_base"),
     (0x10, 16, "vertex_helper"), (0x20, 16, "fragment_helper"), (0x30, 8, "isp_scissor_base"),
@@ -163,7 +163,7 @@ REFUSAL_HEAD_FIELDS = (
 REFUSAL_BYTES = 4096
 REFUSAL_SIZE = struct.calcsize(REFUSAL_HEAD) + REFUSAL_BYTES
 COMPARED = ("width", "height", "layers", "utile_config", "tib_blocks")
-# struct agxw_g17_job_generation (core/agxw_g17_job.h), AGXW_G17_JOB_GENERATIONS slots.
+# struct agxw_g17_job_generation (core/agxw_agx3_job.h), AGXW_G17_JOB_GENERATIONS slots.
 GENERATION_RECORD = "<Ii6IQQ4IQQ"
 GENERATION_FIELDS = ("generation", "status", "polls", "oracle_passed", "output_matches", "perf_updates",
                      "perf_state", "perf_events_21d", "draw_counter", "done_counter", "gpc_control",
@@ -267,7 +267,7 @@ def translate_name(status):
 
 
 def refusal_line_fields(status, where, detail):
-    """AGXW_G17_REASON_REFUSAL (agxw_g17_boot.h)."""
+    """AGXW_G17_REASON_REFUSAL (agxw_agx3_boot.h)."""
     mismatch = (where >> 4) & 7
     field = (where >> 16) & 0xFFF
     out = {"translate_status": status, "translate": translate_name(status),
@@ -312,7 +312,7 @@ def refusal_line_text(f):
 
 
 def decode_refusal_record(blob):
-    """struct agxw_g17_refusal_record (core/agxw_g17_refusal.h)."""
+    """struct agxw_g17_refusal_record (core/agxw_agx3_refusal.h)."""
     import hashlib
     if len(blob) != REFUSAL_SIZE:
         raise ValueError(f"AgxwRefusalRecord: {len(blob)} bytes, expected {REFUSAL_SIZE}")

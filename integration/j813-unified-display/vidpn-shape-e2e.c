@@ -36,7 +36,7 @@ typedef uint32_t D3DDDI_VIDEO_PRESENT_TARGET_ID; typedef int KIRQL;
 #include "AppleDisplayPresentCore.h"
 #include "AppleDisplayModeSetCensus.h"
 #include "AppleDisplayRuntimeTelemetry.h"
-#include "agxw_unified_admission.h" /* agxw_j813_cadence_matches: the flip start's cadence check (059647b) */
+#include "agxw_unified_admission.h" /* agxw_unified_cadence_matches: the flip start's cadence check (059647b) */
 
 #define TRUE 1
 #define FALSE 0
@@ -906,10 +906,10 @@ int main(int argc, char **argv)
                   "Y: every J813 timing selection gives RefreshHz 60, period 166667, 60000 mHz");
             check(o.mhz_after == g_sel_mhz && o.period_after == g_sel_period && o.hz_after == g_sel_hz,
                   "Y: ActiveRefreshMilliHz and ActiveVsyncPeriod100ns are unchanged after the whole Y schedule");
-            check(agxw_j813_cadence_matches(o.period_after, o.mhz_after) && delta == 20000u && o.mhz_after == 60000u,
+            check(agxw_unified_cadence_matches(o.period_after, o.mhz_after) && delta == 20000u && o.mhz_after == 60000u,
                   "Y: the real cadence check passes the flip start's inputs: |166667 x 60000 - 10^10| = 20000, "
                   "allowed 60000 (one third of a step)");
-            check(raster_mhz == 59998u && !agxw_j813_cadence_matches(o.period_after, (uint32_t)raster_mhz) &&
+            check(raster_mhz == 59998u && !agxw_unified_cadence_matches(o.period_after, (uint32_t)raster_mhz) &&
                       delta_mixed == 313334u,
                   "Y: counterfactual: had the raster's 59998 mHz reached the check beside 166667, it would refuse "
                   "(313334 > 59998)");

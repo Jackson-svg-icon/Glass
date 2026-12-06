@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* The unified preflight's RAM-overlap rule (the actual AgxwJ813RamOverlap,
+/* The unified preflight's RAM-overlap rule (the actual AgxwUnifiedRamOverlap,
  * extracted by ram-overlap-run.py into ram-overlap.inc) against a guest
  * physical memory map, for the six G17 regions Mu patches and reserves.
  * The map is HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory,
@@ -54,7 +54,7 @@ int main(int argc, char **argv)
     }
     printf("{\"ranges\":%u,\"regions\":[", n);
     for (unsigned r = 0; r < 6; r++) {
-        int v = AgxwJ813RamOverlap(ram, start[r], length[r]);
+        int v = AgxwUnifiedRamOverlap(ram, start[r], length[r]);
         refused += v != 0;
         printf("%s{\"start\":\"0x%llx\",\"length\":\"0x%llx\",\"overlap\":%d}", r ? "," : "",
                (unsigned long long)start[r], (unsigned long long)length[r], v);

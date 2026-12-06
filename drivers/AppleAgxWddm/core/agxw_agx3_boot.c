@@ -11,7 +11,7 @@
  *   resources.rs  control_counters, publish_idle_wake, drain_reports
  *   pmgr-pwrstate.c  power-state sequence
  */
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_g15_boot.h"
 #include <string.h>
 

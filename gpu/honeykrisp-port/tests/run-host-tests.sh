@@ -95,12 +95,12 @@ suites() {
     # J813 GET_PARAMS bytes from the KMD's own builder, through the winsys
     # core: recognition, VM_CREATE reservations, a USC-window bind and a
     # submit naming a USC-window buffer. Needs a J813 Mesa (agx_m5_va.h).
-    if [ -f "$lib_src/agx_m5_va.h" ] && [ -f "$wddm_core/agxw_g17_params.c" ]; then
+    if [ -f "$lib_src/agx_m5_va.h" ] && [ -f "$wddm_core/agxw_agx3_params.c" ]; then
         "$runner" hk-j813-params \
             -I"$uat_core" \
             "$lib_src/agx_d3dkmt_core.c" \
             "$wddm_core/agxw_contract.c" \
-            "$wddm_core/agxw_g17_params.c" \
+            "$wddm_core/agxw_agx3_params.c" \
             "$wddm_core/agxw_profile.c" \
             "$here/HkJ813ParamsTests.c"
     else

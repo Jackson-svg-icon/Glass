@@ -1,6 +1,6 @@
 # J813 G17 two-processor firmware startup
 
-`drivers/AppleAgxWddm/core/agxw_g17_boot.c` starts both J813 GPU firmware
+`drivers/AppleAgxWddm/core/agxw_agx3_boot.c` starts both J813 GPU firmware
 processors (GFX and GFX1, firmware 25G76 / RTKit-3255.160.4) the way the
 public Linux M5 backend does at `e50ba38b24140fc0751b811ea093c8f843bcec76`
 (`drivers/gpu/drm/asahi/m5/live_boot.rs` and the mailbox, RTKit, MMU, register

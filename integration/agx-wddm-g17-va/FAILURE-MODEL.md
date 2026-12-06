@@ -12,7 +12,7 @@ Modes 14 and 15 were added after the independent review
 
 The device VM is VidMm's process root (TTBR0) plus a per-VM empty upper root
 (TTBR1). The only pages the KMD maps into it are the job core's driver objects
-(`agxw_g17_job.c` `user_object`, the hand-off `agxw_g17_job_rebind`), all in
+(`agxw_agx3_job.c` `user_object`, the hand-off `agxw_g17_job_rebind`), all in
 the fixed driver range `[0x10_0040_0000, 0x18_0000_0000)`: the compact objects
 in `[0x10_0040_0000, 0x11_0000_0000)`, the USC pool in
 `[0x11_0000_0000, 0x18_0000_0000)`, each followed by unmapped guard pages. The
@@ -56,7 +56,7 @@ Independent of the KMD: the user-window bounds `[0x4000, 2^42 - 0x8000)`,
 `DRIVER_BASE`, `USER_END`, 16 KiB alignment and the USC rules
 (`QueueUscWindow::validate`). Not independent: for the KMD-owned ranges, the
 Linux side is configured with the KMD's own values. `reference.rs`'s kernel
-range is `agxw_g17_job.c`'s `KERNEL_START`/`KERNEL_END`, its driver-mapping
+range is `agxw_agx3_job.c`'s `KERNEL_START`/`KERNEL_END`, its driver-mapping
 list is empty, and its `covers_range` always passes. So "Linux refuses them
 too" holds by construction. The refusal evidence for those ranges is the C
 verdicts alone.

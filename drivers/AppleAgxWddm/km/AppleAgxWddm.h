@@ -119,7 +119,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agx_bo_backing.h"
 #include "agx_recovery.h"
 #include "agxkmd_t6020_params.h"
-#include "agxw_g17_params.h"
+#include "agxw_agx3_params.h"
 #include "agxw_unified_resources.h"
 #include "AppleDisplayLibrary.h"
 
@@ -3904,7 +3904,7 @@ typedef struct _AGXW_ADAPTER {
      * Appended so every pinned crash-snapshot offset stays put. */
     PVOID G17Session;
     /* v144: G17 render GET_PARAMS, the 616-byte record built from the
-     * identity the G17 boot measured (core/agxw_g17_params.c), published
+     * identity the G17 boot measured (core/agxw_agx3_params.c), published
      * before Started and immutable afterwards; G17ParamsStatus is the
      * builder's result. Appended for the same reason. */
     struct agxw_g17_params_global G17Params;
@@ -3953,14 +3953,14 @@ typedef struct _AGXW_ADAPTER {
     ULONG G17PrimaryWriteQuarantineCount;
     PVOID G17PrimaryPool; /* bounded pre-publication NC backing; session-owned */
     /* Immutable single-PDO snapshot, published only after both GPU/DCP admission. */
-    struct agxw_j813_inventory J813UnifiedResources;
+    struct agxw_unified_inventory J813UnifiedResources;
     BOOLEAN J813UnifiedResourcesReady;
     volatile LONG J813UnifiedStopBusy;
     ULONG J813UnifiedStopStage; /* monotonic, firmware/pool remain retained */
     /* Stage E (FULL-NO-PRODUCER-FAILURES.md): no GPU producer for this boot,
      * set once by the unified preflight's admission before the start and
      * written by nothing else; refused submissions counted per
-     * enum agxw_j813_np_kind. */
+     * enum agxw_unified_np_kind. */
     BOOLEAN J813NoGpuProducer;
     /* M1 (FP27): set only by AgxwG17ConsumeUnifiedArm, when the unified arm
      * was consumed (SUCCESS) or its consumption was attempted and not proven
@@ -3971,16 +3971,16 @@ typedef struct _AGXW_ADAPTER {
     /* M1 (ruling 5): set at the first successful CommitVidPn or the first
      * accepted Present/SetVidPnSourceAddress* (the DDI wrappers in
      * AppleAgxWddm.c). Until then a Stop or Remove of a unified owner whose
-     * arm was consumed keeps everything (AgxwJ813KeepContext). */
+     * arm was consumed keeps everything (AgxwUnifiedKeepContext). */
     BOOLEAN J813UnifiedShown;
     /* M1 (rulings 4, 7): a Stop or Remove kept this context (software-only
      * cancel ran); every later Stop or Remove keeps it too. The two bytes
      * were J813NoGpuProducerReserved: no size or offset change. */
     BOOLEAN J813UnifiedKept;
-    volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
+    volatile LONG J813NoProducerRefused[AGXW_UNIFIED_NP_KINDS];
     /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): TRUE only when
      * the unified start, after consuming its arm, read the driver-key DWORD
-     * AgxwFirstDrawLift equal to AGXW_J813_FIRST_DRAW_LIFT. Written once by
+     * AgxwFirstDrawLift equal to AGXW_UNIFIED_FIRST_DRAW_LIFT. Written once by
      * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
@@ -4004,7 +4004,7 @@ typedef struct _AGXW_ADAPTER {
      * record itself: its counters are incremented in place (interlocked, at
      * the record's own field names), its header and V1 copy filled when it is
      * written. */
-    struct agxw_j813_snapshot_copy_v2 DisplaySnapshotV2;
+    struct agxw_unified_snapshot_copy_v2 DisplaySnapshotV2;
     LONG64 DisplaySnapshotV2FlushedAt;
     /* Producer S1: the two break reasons past the diagnostics wire record's
      * AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT (STOPPING, PARKED_SLOTS_BUSY). */
@@ -4234,7 +4234,7 @@ typedef struct _AGXW_ADAPTER {
     /* Option A: J813 17th AURA8171 reserved GPU local pool and ready latch
      * (appended at 0x5bdf8; all earlier crash-decoder offsets unchanged).
      * Distinct from BackingPoolReady (J414s AGBP KMD bitmap leases). */
-    struct agxw_j813_resource J813LocalPool;
+    struct agxw_unified_resource J813LocalPool;
     ULONG J813HasLocalPool;
     volatile LONG G17LocalPoolReady;
     /* 0.44.0.0: high-resolution G17 completion poll timer and busy/idle rate
@@ -5140,7 +5140,7 @@ static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
     UNREFERENCED_PARAMETER(Len);
 #endif
 }
-static __forceinline BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
+static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
            Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
@@ -5149,17 +5149,17 @@ static __forceinline BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
             (Adapter->IsJ516cUnified &&
              Adapter->HardwareProfile->id == AGXW_PROFILE_J516C));
 }
-static __forceinline BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter)
+static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->G17Session != NULL &&
            (Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
-            AgxwIsJ813UnifiedOwner(Adapter));
+            AgxwIsUnifiedOwner(Adapter));
 }
 /* Option A: TRUE only on G17 after AgxwG17InitializeLocalPool validated,
  * cache-hygiene-cleaned, and published the 17th AURA8171 reserved pool. */
 static __forceinline BOOLEAN AgxwG17LocalPoolReady(const AGXW_ADAPTER *Adapter)
 {
-    return Adapter != NULL && AgxwUsesG17Backend(Adapter) &&
+    return Adapter != NULL && AgxwUsesAgx3Backend(Adapter) &&
            InterlockedCompareExchange(
                (volatile LONG *)&Adapter->G17LocalPoolReady, 0, 0) != 0 &&
            Adapter->BackingPoolPartition.vidmm_local_size != 0u;
@@ -5217,21 +5217,21 @@ BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
  * otherwise records the refusal (journal reason AGXW_G17_REASON_NO_PRODUCER,
  * J813NoProducerRefused[kind]) and returns STATUS_NOT_SUPPORTED. */
 /* Stage E (FP23): delete Parameters\DcpSessionArm and \DcpProbeArm. */
-VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter);
-NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+VOID AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);
 /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): the driver-key
  * DWORD AgxwFirstDrawLift turns the lift on only with exactly this value;
  * the start echoes what it saw as AgxwFirstDrawState (0 off, 1 on). */
-#define AGXW_J813_FIRST_DRAW_LIFT 0x4631334Au /* 'J13F' */
+#define AGXW_UNIFIED_FIRST_DRAW_LIFT 0x4631334Au /* 'J13F' */
 /* Under the lift, a submit refused for its private version is journalled as
- * SUBMIT / AGXW_G17_REASON_PRIVATE_DATA, where = AGXW_J813_FD_WHERE_VERSION |
+ * SUBMIT / AGXW_G17_REASON_PRIVATE_DATA, where = AGXW_UNIFIED_FD_WHERE_VERSION |
  * site, detail = refusal count << 32 | the private's version, at counts 1, 2,
  * 4, 8, ... only. Sites: AgxwSubmitArgumentsValidate, AgxwSubmitG17Locked. */
-#define AGXW_J813_FD_WHERE_VERSION 0x46440000u /* 'FD' << 16 */
-#define AGXW_J813_FD_SITE_VALIDATE 1u
-#define AGXW_J813_FD_SITE_DISPATCH 2u
+#define AGXW_UNIFIED_FD_WHERE_VERSION 0x46440000u /* 'FD' << 16 */
+#define AGXW_UNIFIED_FD_SITE_VALIDATE 1u
+#define AGXW_UNIFIED_FD_SITE_DISPATCH 2u
 /* TRUE once per G17 session: the first submit the lift lets through. */
 BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter);
 /* Count a version refusal and journal it at power-of-two counts (above). */
@@ -6040,11 +6040,11 @@ NTSTATUS AgxwStandardSnapshotSlotPages(PAGXW_ADAPTER Adapter, SIZE_T Length, ULO
     uint64_t *Pages, SIZE_T Capacity, SIZE_T *Count);
 NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
     SIZE_T Length, ULONG Slot);
-struct agxw_j813_snapshot_copy_v1;
-struct agxw_j813_refill_origin_v1;
+struct agxw_unified_snapshot_copy_v1;
+struct agxw_unified_refill_origin_v1;
 BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN Copied,
     BOOLEAN FromSetAddress, uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
-    struct agxw_j813_snapshot_copy_v1 *Record, struct agxw_j813_refill_origin_v1 *Origin);
+    struct agxw_unified_snapshot_copy_v1 *Record, struct agxw_unified_refill_origin_v1 *Origin);
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 /* Ruling 2, DeviceLock held (AppleAgxWddmMemory.c): the kernel's own CPU
  * writer of a standard primary's pages is in a write; the revoked mark that
@@ -6090,7 +6090,7 @@ VOID AgxwDisplaySetAllocationScanoutActive(
 /* Producer S1: cancel the park timer and clear the park (keep, stop, Remove). */
 VOID AgxwDisplayCancelPark(_Inout_ PAGXW_ADAPTER Adapter);
 /* Producer S1: FALSE until step S4 admits producer mode. */
-BOOLEAN AgxwJ813ProducerMode(_In_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwUnifiedProducerMode(_In_ PAGXW_ADAPTER Adapter);
 /* Producer S1: the G17 render state's Outstanding count (0 without one). */
 LONG AgxwG17RenderOutstandingCount(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwDisplayAllocationDestroyPending(
@@ -7277,7 +7277,7 @@ NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,
 NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter, const DXGKARG_QUERYADAPTERINFO *Query);
 
 /* Closed J813 unified owner admission; no FULL publication. */
-NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
+NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     const DXGKRNL_INTERFACE *Dxgk, PBOOLEAN Handled);
 
 #endif /* APPLE_AGX_WDDM_H */

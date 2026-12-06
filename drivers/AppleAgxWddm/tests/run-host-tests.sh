@@ -763,17 +763,17 @@ build_and_run agxw-tdr-policy \
 build_and_run agxw-g17-pipeline \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
-    "$root/core/agxw_g17_job.c" \
+    "$root/core/agxw_agx3_job.c" \
     "$root/core/agxw_g15_job.c" \
     "$root/core/agxw_g15_boot.c" \
-    "$root/core/agxw_g17_bundle.c" \
-    "$root/core/agxw_g17_sksm.c" \
-    "$root/core/agxw_g17_render.c" \
-    "$root/core/agxw_g17_translate.c" \
-    "$root/core/agxw_g17_compute.c" \
+    "$root/core/agxw_agx3_bundle.c" \
+    "$root/core/agxw_agx3_sksm.c" \
+    "$root/core/agxw_agx3_render.c" \
+    "$root/core/agxw_agx3_translate.c" \
+    "$root/core/agxw_agx3_compute.c" \
     "$root/core/agxw_kernel_uat.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-    "$root/tests/AgxwG17PipelineTests.c"
+    "$root/tests/AgxwAgx3PipelineTests.c"
 
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
 # a guard. Then scans our own sources for the legacy pool family, plain
@@ -1038,17 +1038,17 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
-        "$root/core/agxw_g17_job.c" \
+        "$root/core/agxw_agx3_job.c" \
         "$root/core/agxw_g15_job.c" \
         "$root/core/agxw_g15_boot.c" \
-        "$root/core/agxw_g17_bundle.c" \
-        "$root/core/agxw_g17_sksm.c" \
-        "$root/core/agxw_g17_render.c" \
-        "$root/core/agxw_g17_translate.c" \
-        "$root/core/agxw_g17_compute.c" \
+        "$root/core/agxw_agx3_bundle.c" \
+        "$root/core/agxw_agx3_sksm.c" \
+        "$root/core/agxw_agx3_render.c" \
+        "$root/core/agxw_agx3_translate.c" \
+        "$root/core/agxw_agx3_compute.c" \
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwG17PipelineTests.c"
+        "$root/tests/AgxwAgx3PipelineTests.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi

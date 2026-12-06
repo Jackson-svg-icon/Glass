@@ -1,11 +1,11 @@
 # J813 G17 first render job (native triangle)
 
-`drivers/AppleAgxWddm/core/agxw_g17_job.c` runs the first GPU job of a J813
+`drivers/AppleAgxWddm/core/agxw_agx3_job.c` runs the first GPU job of a J813
 session (Apple M5, G17G, firmware 25G76) the way the public Linux M5 backend
 does at `e50ba38b24140fc0751b811ea093c8f843bcec76`: generation 1 of
 `M5Runtime::submit_application`, which also installs the TA (queue 10) and
 fragment (queue 11) SKSM queues. It is original C, WDK-free, polled and
-bounded, and it runs on top of `agxw_g17_boot.c` once that reached RUNNING.
+bounded, and it runs on top of `agxw_agx3_boot.c` once that reached RUNNING.
 The job is the 256x256 native triangle the J813 Linux DRM path qualified on
 2026-09-12 (18,432 foreground and 47,104 background pixels, RGBA SHA-256
 `ce4e527e…0a13`). Its input is a PRIVATE Apple-derived bundle: it is loaded
@@ -121,7 +121,7 @@ empty list, stamps 0x100, 0xc00; 18,432/47,104 pixels and the RGBA hash.
 
 ### Stage 1: tib_blocks per submit (0.19.19.0)
 
-`stage1.c` (built and run by `run.py`, with `agxw_g17_refusal.c`) reuses the
+`stage1.c` (built and run by `run.py`, with `agxw_agx3_refusal.c`) reuses the
 model through `AGXW_G17_JOB_MODEL_ONLY` for
 `drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md`. At every draw doorbell
 the model requires fragment register 0x10051 and +0x1f38 to hold that

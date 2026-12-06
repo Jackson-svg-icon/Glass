@@ -16,7 +16,7 @@
  * Stand-ins here, carrying only what the copied functions read, by their
  * names: the G17 render state and its VM records, the journal record (every
  * line kept), the context record, and the boot session's TTBAT with
- * core/agxw_g17_boot.c's answers: a first publication refuses a non-empty
+ * core/agxw_agx3_boot.c's answers: a first publication refuses a non-empty
  * slot with ERR_BUSY, an unusable session (not running, or faulted) answers
  * ERR_ARGUMENT.
  *
@@ -171,7 +171,7 @@ uint64_t agxw_g17_ddi_binds_dropped_detail(uint64_t va, uint32_t detail, uint32_
 /* Rule V's stand-ins: the driver key's DWORD reader (AppleAgxWddm.h; a value
  * present or absent; an absent read still writes 0 into its output, so only
  * its answer says absent) and the unified-owner predicate (the header's
- * AgxwIsJ813UnifiedOwner: FULL start mode, the J813 inventory admitted, the
+ * AgxwIsUnifiedOwner: FULL start mode, the J813 inventory admitted, the
  * J813 profile; true by then on the unified start, AppleAgxWddm.c). */
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT;
 typedef const wchar_t *PCWSTR;
@@ -193,7 +193,7 @@ BOOLEAN AgxwReadDriverKeyDword(DEVICE_OBJECT *PhysicalDeviceObject, PCWSTR Name,
     *Value = sr_reg.present ? sr_reg.value : 0u;
     return sr_reg.present;
 }
-static BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
+static BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     (void)Adapter;
     return sr_reg.unified;

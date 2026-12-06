@@ -64,7 +64,7 @@ How the cases read now:
 ## The VIRTUAL op in two phases: its table of outcomes
 
 The automated review of a5ad42e4, in the coordinator's relay:
-- "HIGH, a regression: cross-allocation writes on the legacy backend. The OWNED_PARTS check is now wrapped in `if (AgxwUsesG17Backend(Adapter) && ...)`. So on the legacy backend, a frame not fully owned no longer stops the op, which goes on to the write and copy steps."
+- "HIGH, a regression: cross-allocation writes on the legacy backend. The OWNED_PARTS check is now wrapped in `if (AgxwUsesAgx3Backend(Adapter) && ...)`. So on the legacy backend, a frame not fully owned no longer stops the op, which goes on to the write and copy steps."
 - "MEDIUM, fail-open: a FILL through the backing is not checked for completeness. `if (fill_done) { AgxwVirtualWriteThroughBackingLocked(...); return STATUS_SUCCESS; }` ignores whether every byte was written: an early return on revoked backing, uncovered pages, or a write failure."
 
 The coordinator's wording, as amended:

@@ -39,7 +39,7 @@ def main():
     assert '#define AURA_J813_UNIFIED_DISPLAY_MARKER  "aura,windows-unified-display-v1"' in h.read_text(),'marker name drift'
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c';bind(p)
     # The no-producer gate in AppleAgxWddmUnified.c uses the driver's own owner predicate.
-    owner=function((R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h').read_text(),'AgxwIsJ813UnifiedOwner')
+    owner=function((R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h').read_text(),'AgxwIsUnifiedOwner')
     q=out/'kmd.c';q.write_text('#include "shim.h"\n'+owner+re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M));compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c';bind(p);g=p.read_text()
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h';bind(p);h=p.read_text()
@@ -48,7 +48,7 @@ def main():
     selected=['#define AGXW_G17_RESOURCES 9u',declaration(g,'struct agxw_g17_resource_record\n'),
         'struct agxw_g17_platform { struct agxw_g17_resource_record resources; struct agxw_g17_boot_config config; };',
         declaration(g,'static const uint64_t AgxwG17WindowBase'),declaration(g,'static const uint64_t AgxwG17WindowSize')]
-    selected += [function(h,n) for n in ['AgxwIsJ813UnifiedOwner','AgxwUsesG17Backend','AgxwIsG17Render']]
+    selected += [function(h,n) for n in ['AgxwIsUnifiedOwner','AgxwUsesAgx3Backend','AgxwIsG17Render']]
     selected += [function(g,n) for n in ['AgxwG17FinalizeResources','AgxwG17AdmitUnifiedResources','AgxwG17AdmitResources']]
     (out/'g17.inc').write_text('\n'.join(selected)+'\n')
     p=R/'drivers/AppleDisplay/AppleDisplay.c';bind(p)
@@ -96,12 +96,12 @@ def main():
     core=R/'drivers/AppleAgxWddm/core/agxw_unified_resources.c';core_text=core.read_text();mutants=[]
     for name,old_text,new_text in [
         ('walk-count-16','    entries = rd32(list + 16);\n',
-         '    entries = rd32(list + 16);\n    if (entries != AGXW_J813_UNIFIED_RESOURCES) return -1;\n'),
+         '    entries = rd32(list + 16);\n    if (entries != AGXW_UNIFIED_RESOURCES) return -1;\n'),
         ('walk-raw-index','        memory[found].start = start;\n        memory[found].length = rd32(d + 12);\n'
                           '        memory[found].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;\n',
-         '        memory[i % AGXW_J813_UNIFIED_RESOURCES].start = start;\n'
-         '        memory[i % AGXW_J813_UNIFIED_RESOURCES].length = rd32(d + 12);\n'
-         '        memory[i % AGXW_J813_UNIFIED_RESOURCES].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;\n')]:
+         '        memory[i % AGXW_UNIFIED_RESOURCES].start = start;\n'
+         '        memory[i % AGXW_UNIFIED_RESOURCES].length = rd32(d + 12);\n'
+         '        memory[i % AGXW_UNIFIED_RESOURCES].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;\n')]:
         assert core_text.count(old_text)==1,name
         m=out/('mutant-'+name);m.mkdir();(m/core.name).write_text(core_text.replace(old_text,new_text))
         mcmd=[x if x!=str(core) else str(m/core.name) for x in cmd];mcmd[mcmd.index('-o')+1]=str(m/'e2e')

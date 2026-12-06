@@ -8,7 +8,7 @@
  * code of every loss site, the loss helpers, the service, NotifyHeads and the
  * reset (km/AppleAgxWddmUnifiedRender.c) and AgxwG17SessionGpuOffLocked
  * (km/AppleAgxWddmUnifiedGpu.c), copied unchanged, then this file's CASES part. It
- * links the real core/agxw_g17_boot.c (the stop, its readback, the power-off)
+ * links the real core/agxw_agx3_boot.c (the stop, its readback, the power-off)
  * and core/agxw_vm.c (the fence ring).
  *
  * The model stands in for the register file (the two firmware roles'
@@ -24,8 +24,8 @@
 
 #include <setjmp.h>
 #include "agxw_vm.h"
-#include "agxw_g17_job.h"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_refusal.h"
 #include "kmd_uapi.h"
 
 /* The WDK names the copied code uses beyond fence-shim.h. */
@@ -194,7 +194,7 @@ static uint32_t lost_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t sl
     return (agxw_vm_g17_fence_drop)(ring, slot);
 }
 /* A poll after the off would be a lost session serviced: trapped. TTBAT
- * context operations run through the real core/agxw_g17_boot.c against
+ * context operations run through the real core/agxw_agx3_boot.c against
  * lm.ttbs so retract/publish/ASID-TLBI order is verified directly. */
 static int lost_boot_poll(struct agxw_g17_boot *b) { (void)b; lhw_trap(); return lm.poll_result; }
 /* The journal's ring writer: the record kept for the checks, then the real one. */
@@ -342,14 +342,14 @@ __attribute__((noreturn)) static void KeBugCheckEx(ULONG Code, ULONG_PTR P1, ULO
 }
 
 /* The driver's own functions the copied code calls (km/AppleAgxWddm.h). */
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
-BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
+BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
+BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter) { return Adapter == &lm.adapter ? &lm.render_slot : NULL; }
 static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
 { return Adapter == &lm.adapter ? &lm.platform : NULL; }
 VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters)
 { (void)Adapter; memset(Counters, 0, sizeof(*Counters)); }
-NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId)
 { (void)Adapter; (void)Cmdbuf; (void)CmdbufSize; (void)Private; (void)PrivateBytes; (void)SubmissionFenceId;
@@ -427,7 +427,7 @@ NTSTATUS AgxwCompletionNotifySchedulerEx(PAGXW_ADAPTER Adapter, const struct agx
     return STATUS_SUCCESS;
 }
 
-/* The job core (core/agxw_g17_job.h, agxw_g17_translate.h), scripted. */
+/* The job core (core/agxw_agx3_job.h, agxw_agx3_translate.h), scripted. */
 int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier)
 { return vdm_barrier == 0u && cdm_barrier == 0u ? 0 : -1; }
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot, const struct agxw_g17_job_ops *ops,
@@ -478,7 +478,7 @@ int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
     (void)job;
     lhw_trap();
     *tag = lm.service_tag;
-    /* A firmware crash: the job core faults the boot itself (core/agxw_g17_job.c:1927). */
+    /* A firmware crash: the job core faults the boot itself (core/agxw_agx3_job.c:1927). */
     if (lm.service_result < 0 && lm.service_faults_boot)
         agxw_g17_boot_fault(&lm.platform.boot, AGXW_G17_JOB_ERR_FIRMWARE, 0x4a4f42u);
     return lm.service_result;
@@ -1813,7 +1813,7 @@ static void k1_counts_written(void)
     lm.adapter.RefusedFenceCovered = 1;
     lm.adapter.RefusedFenceLateSilenced = 1;
     lm.adapter.SubmitOutOfOrder = 2;
-    _Static_assert(AGXW_J813_NP_KINDS == 4, "the no-producer kinds k1 sums");
+    _Static_assert(AGXW_UNIFIED_NP_KINDS == 4, "the no-producer kinds k1 sums");
     lm.adapter.J813NoProducerRefused[0] = 3;
     lm.adapter.J813NoProducerRefused[1] = 2;
     lm.adapter.J813NoProducerRefused[2] = 3;

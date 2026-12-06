@@ -140,13 +140,13 @@ static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
 #include <wchar.h>
 static int slot_param_present,slot_param_reads,param_reads;static ULONG slot_param;
 static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER a,const wchar_t*name,ULONG*v){(void)a;param_reads++;if(wcscmp(name,L"AgxwSnapshotSlotCache")==0){slot_param_reads++;if(slot_param_present){*v=slot_param;return TRUE;}}return FALSE;}
-struct agxw_j813_snapshot_slot_v1;
+struct agxw_unified_snapshot_slot_v1;
 #define SLOT_RECORD_BYTES 40
 static int slot_writes,slot_flushes;static unsigned char slot_record[8][SLOT_RECORD_BYTES];static int slot_record_flush[8];
-static void AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER a,const struct agxw_j813_snapshot_slot_v1*r,BOOLEAN f){(void)a;assert(!locked&&r);if(slot_writes<8){memcpy(slot_record[slot_writes],r,SLOT_RECORD_BYTES);slot_record_flush[slot_writes]=f;}slot_writes++;if(f)slot_flushes++;}
+static void AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER a,const struct agxw_unified_snapshot_slot_v1*r,BOOLEAN f){(void)a;assert(!locked&&r);if(slot_writes<8){memcpy(slot_record[slot_writes],r,SLOT_RECORD_BYTES);slot_record_flush[slot_writes]=f;}slot_writes++;if(f)slot_flushes++;}
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a){(void)a;assert(locked);locked=0;}
 static const struct agxw_hardware_profile*AgxwHardwareProfile(PAGXW_ADAPTER a){(void)a;return agxw_profile_lookup(profile);}
-static bool AgxwUsesG17Backend(PAGXW_ADAPTER a){(void)a;return true;}
+static bool AgxwUsesAgx3Backend(PAGXW_ADAPTER a){(void)a;return true;}
 static void AgxwMemorySourceAliasRelease(AGXW_ALLOCATION_SOURCE_ALIAS*a){(void)a;}
 static NTSTATUS AgxwBackingPoolLease(PAGXW_ADAPTER a,ULONG n,int c,bool spill,ULONG*f,void**cpu){(void)a;(void)n;(void)c;(void)spill;(void)f;(void)cpu;abort();}
 static void AgxwBackingPoolRelease(PAGXW_ADAPTER a,ULONG f,ULONG n,int c){(void)a;(void)f;(void)n;(void)c;abort();}

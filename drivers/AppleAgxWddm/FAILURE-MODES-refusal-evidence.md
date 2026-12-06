@@ -2,7 +2,7 @@
 
 Written before the code (repo AGENTS.md). Driver 0.19.18.0. Scope: the J813
 G17 render adapter's command check, `agxw_g17_job_submit` (item 75) and the
-first command of `agxw_g17_job_open` (item 81), in `core/agxw_g17_job.c`, and
+first command of `agxw_g17_job_open` (item 81), in `core/agxw_agx3_job.c`, and
 their km wiring in `km/AppleAgxWddmG17Render.c`.
 
 ## Why
@@ -39,12 +39,12 @@ accepts, and it leaves the trace's "no trace" behaviour as it is.
    runs `agxw_g17_translate_render` unchanged, with `space->covers` wrapped
    to count calls and keep the refused query. It derives the step from the
    status, because each step's statuses are disjoint.
-   - `core/agxw_g17_translate.c` only gains lines: no existing line, check or
+   - `core/agxw_agx3_translate.c` only gains lines: no existing line, check or
      order changes, and the translate suite's mutants still find their
      anchors.
    - With a NULL detail it is `agxw_g17_translate_render` itself.
    - "Which field" is named outside the translator, by
-     `core/agxw_g17_refusal.c`, from the status, the step, the refused range
+     `core/agxw_agx3_refusal.c`, from the status, the step, the refused range
      and the payload. The persisted bytes and the replay tool are the ground
      truth.
 3. **A new journal reason, `REFUSAL` (41).** It follows the existing
@@ -123,7 +123,7 @@ production refusal core. Cases prefixed `paging:` are in
 | C2 | **Refusal storm.** Every refusal rewrites the record, so the first cause is lost, or the journal ring fills with REFUSAL lines. | The ledger (`agxw_g17_refusal_account`, under DeviceLock) fills the record once per boot. Later refusals only count. The REFUSAL line is journaled for the first 8 refusals, then only at powers of two. The existing `JOB_SUBMIT_REFUSED` line is unchanged: one per refusal, urgent, as before 0.19.18.0. | `e2e: second_refusal`, `e2e: storm` |
 | C3 | **Evidence from another submit.** A refusal for state (ERR_STATE, ERR_BUSY) would be reported with an older check's evidence. | `agxw_g17_job_submit` clears `refusal` on entry. Only the command check sets `refusal.status`, and km records evidence only when it is set. | `e2e: state_refusal_no_evidence` |
 | C4 | **"No trace" changed.** The evidence path writes `trace.*` or job state. | The trace is saved and restored around the check exactly as before. `refusal` is a separate member that only the check writes. The cases compare the trace and every generation counter before and after. | `e2e: refused_translator`, `e2e: refused_mismatch` |
-| C5 | **Acceptance changed.** The detail plumbing changes what the translator or the job accepts. | No check is edited: `agxw_g17_translate.c` only gains lines, and `translate_covers` (which the VA suite extracts verbatim) is unchanged. The shim only forwards `covers()`. The replay's oracle is a job field that only `agxw_g17_job_check_command` sets, for its own call; production never sets it. The translate suite (equality with the Rust, mutants), the VA suite and the job suite with its mutants must still pass. | `translate`, `job` suites; `e2e: accepted` |
+| C5 | **Acceptance changed.** The detail plumbing changes what the translator or the job accepts. | No check is edited: `agxw_agx3_translate.c` only gains lines, and `translate_covers` (which the VA suite extracts verbatim) is unchanged. The shim only forwards `covers()`. The replay's oracle is a job field that only `agxw_g17_job_check_command` sets, for its own call; production never sets it. The translate suite (equality with the Rust, mutants), the VA suite and the job suite with its mutants must still pass. | `translate`, `job` suites; `e2e: accepted` |
 | C6 | **Header lost on the queued path.** Submits queued behind a running generation keep only the payload, so the record could not hold the bytes received. | `AGXW_G17R_PENDING_SUBMIT` keeps the 8-byte header and the context id. `AgxwG17rPublish` takes the header for both the direct and the queued path. | review; WDK build (not reachable offline, X2) |
 | C7 | **Open-time refusal lost.** If the boot's first client is the one refused, its first command is translated at `agxw_g17_job_open`, so a JOB_SUBMIT-only record would miss it. | Open's translate fills `refusal` too. km records site 2 (JOB_OPEN) after a `JOB_OPEN_FAILED` whose job `refusal.status` is set. Replay of a site-2 record runs the check with no retained comparison, as open does. | `e2e: open_refused` |
 
