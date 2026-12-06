@@ -37,8 +37,11 @@
 
 #define AOP_POOL_TAG               'spOA'
 #define AOP_PAGE_SIZE              0x4000u
-#define AOP_MAX_DMA_ALLOCS         64u
-#define AOP_MAX_L2_TABLES          8u
+#define AOP_MAX_DMA_ALLOCS         128u
+#define AOP_MAX_L1_TABLES          8u
+#define AOP_MAX_L2_TABLES          24u
+#define AOP_MAX_FW_SEGS            8u
+#define AOP_MAX_DAPF_WINS          16u
 #define AOP_AFK_EP_FIRST           0x20u
 #define AOP_AFK_EP_COUNT           0x11u /* 0x20..0x30 */
 #define AOP_MAX_SERVICES           32u
@@ -46,7 +49,12 @@
 
 /* Aura EL2 live ADT window */
 #define AOP_ADT_PA                 0x5300000000ULL
-#define AOP_ADT_MAP_BYTES          0x7C000u
+#define AOP_ADT_MAP_BYTES_J813     0x7C000u
+#define AOP_ADT_MAP_BYTES_T6031    0x98000u
+
+/* AOP SRAM bootargs descriptor offsets */
+#define AOP_SRAM_BOOTARGS_OFF      0x22Cu
+#define AOP_SRAM_BOOTARGS_SIZE     0x230u
 
 /* AOP ASC & Mailbox register offsets */
 #define AOP_ASC_CPU_CTRL           0x0044u
@@ -69,11 +77,17 @@
 #define AOP_SETUP_RECV0            0x1B0u
 #define AOP_SETUP_RECV1            0x1B8u
 
-/* T8142 DART-AOP (rev 0x204, locked 4-level 42-bit) */
+/* DART-AOP (T8142 rev 0x204 locked 4-level, or T6031 dart,t8110 rev 0x200 unlocked 4-level) */
 #define AOP_DART_PARAMS2           0x0004u
+#define AOP_DART_PARAMS3           0x0008u
 #define AOP_DART_TLB_CMD           0x0080u
 #define AOP_DART_CTC_FLUSH         0x0084u
 #define AOP_DART_ERROR             0x0100u
+#define AOP_DART_STREAM_ENABLE     0x0C00u
+#define AOP_DART_STREAM_DISABLE    0x0C20u
+#define AOP_DART_TCR_BASE          0x1000u
+#define AOP_DART_TCR_TRANSLATE     (1u << 0)
+#define AOP_DART_TCR_FOUR_LEVEL    (1u << 3)
 #define AOP_DART_TTBR_BASE         0x1400u
 #define AOP_DART_V2_EXC0           0x4204u
 #define AOP_DART2_ADDR_MASK        0x3FFFFFFC00ULL
@@ -103,16 +117,30 @@ typedef struct _AOP_DMA_ALLOC {
     size_t   Size;
 } AOP_DMA_ALLOC;
 
+typedef struct _AOP_FW_SEG {
+    uint64_t Phys;
+    uint64_t Remap;
+    uint32_t Size;
+} AOP_FW_SEG;
+
+typedef struct _AOP_DAPF_WIN {
+    uint64_t Start;
+    uint64_t End;
+} AOP_DAPF_WIN;
+
 typedef struct _AOP_DART_STREAM {
     uint32_t           Sid;
+    BOOLEAN            L0Owned;
     uint64_t           L0Phys;
     volatile uint64_t *L0Va;
     uint64_t           NextIova;
-    uint32_t           L0Index;
-    uint64_t           L1Phys;
-    volatile uint64_t *L1Va;
+    uint32_t           L1Count;
+    uint32_t           L1L0Index[AOP_MAX_L1_TABLES];
+    uint64_t           L1Phys[AOP_MAX_L1_TABLES];
+    volatile uint64_t *L1Va[AOP_MAX_L1_TABLES];
     uint32_t           L2Count;
-    uint32_t           L2Index[AOP_MAX_L2_TABLES];
+    uint32_t           L2L0Index[AOP_MAX_L2_TABLES];
+    uint32_t           L2L1Index[AOP_MAX_L2_TABLES];
     uint64_t           L2Phys[AOP_MAX_L2_TABLES];
     volatile uint64_t *L2Va[AOP_MAX_L2_TABLES];
 } AOP_DART_STREAM;
@@ -160,6 +188,15 @@ typedef struct _AOP_DEVICE_CONTEXT {
     SIZE_T          DartLen;
     PUCHAR          SetupBase;
     SIZE_T          SetupLen;
+    BOOLEAN         HasSetupPort;
+    BOOLEAN         EpicV4;
+    uint32_t        DartVer;
+
+    /* T6031 preloaded AOP DRAM firmware segments & DAPF MMIO windows from live ADT */
+    AOP_FW_SEG      FwSegs[AOP_MAX_FW_SEGS];
+    uint32_t        FwSegCount;
+    AOP_DAPF_WIN    DapfWins[AOP_MAX_DAPF_WINS];
+    uint32_t        DapfWinCount;
 
     /* Locked 4-level DART streams */
     AOP_DART_STREAM Dart0;
@@ -399,19 +436,23 @@ static __forceinline uint64_t AopDartLeafPte(uint64_t Phys)
 static void AopDartFlushSid(PAOP_DEVICE_CONTEXT Dev, uint32_t Sid)
 {
     uint32_t t;
+    uint32_t cmd = (Dev->DartVer >= 0x0202u)
+                       ? ((1u << 20) | (1u << 8) | Sid)
+                       : ((1u << 8) | Sid);
     __dsb(_ARM64_BARRIER_SY);
     for (t = 0; t < 2000u; t++) {
         if ((AopRd32(Dev->DartBase, AOP_DART_TLB_CMD) & (1u << 31)) == 0u)
             break;
         KeStallExecutionProcessor(1);
     }
-    AopWr32(Dev->DartBase, AOP_DART_TLB_CMD, (1u << 20) | (1u << 8) | Sid);
+    AopWr32(Dev->DartBase, AOP_DART_TLB_CMD, cmd);
     for (t = 0; t < 2000u; t++) {
         if ((AopRd32(Dev->DartBase, AOP_DART_TLB_CMD) & (1u << 31)) == 0u)
             break;
         KeStallExecutionProcessor(1);
     }
-    if ((AopRd32(Dev->DartBase, AOP_DART_PARAMS2) & (1u << 4)) != 0u) {
+    if (Dev->DartVer >= 0x0202u &&
+        (AopRd32(Dev->DartBase, AOP_DART_PARAMS2) & (1u << 4)) != 0u) {
         AopWr32(Dev->DartBase, AOP_DART_CTC_FLUSH, 0u);
     }
     __dsb(_ARM64_BARRIER_SY);
@@ -429,60 +470,90 @@ static NTSTATUS AopDartInitStream(
     RtlZeroMemory(St, sizeof(*St));
     St->Sid = Sid;
     St->NextIova = IovaBase;
-    St->L0Index = (uint32_t)((IovaBase >> 36) & 0x7FFu);
+    Dev->DartVer = AopRd32(Dev->DartBase, AOP_DART_PARAMS3) & 0xFFFFu;
 
     ttbr = AopRd32(Dev->DartBase, AOP_DART_TTBR_BASE + 4u * Sid);
-    if ((ttbr & 1u) == 0u)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if ((ttbr & 1u) != 0u) {
+        /* Locked/pre-configured DART (J813): adopt firmware's L0 root table. */
+        St->L0Owned = FALSE;
+        St->L0Phys = ((uint64_t)(ttbr & ~1u) >> 2) << 14;
+        pa.QuadPart = (LONGLONG)St->L0Phys;
+        St->L0Va = (volatile uint64_t *)MmMapIoSpace(pa, AOP_PAGE_SIZE, MmNonCached);
+        if (!St->L0Va)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        /* Unlocked dart,t8110 (T6031): allocate L0 root and enable 4-level SID. */
+        AOP_DMA_ALLOC l0;
+        NTSTATUS st = AopAllocAlignedDma(Dev, AOP_PAGE_SIZE, &l0);
+        if (!NT_SUCCESS(st))
+            return st;
+        St->L0Owned = TRUE;
+        St->L0Phys = l0.Phys;
+        St->L0Va = (volatile uint64_t *)l0.Va;
 
-    St->L0Phys = ((uint64_t)(ttbr & ~1u) >> 2) << 14;
-    pa.QuadPart = (LONGLONG)St->L0Phys;
-    St->L0Va = (volatile uint64_t *)MmMapIoSpace(pa, AOP_PAGE_SIZE, MmNonCached);
-    if (!St->L0Va)
-        return STATUS_INSUFFICIENT_RESOURCES;
+        AopWr32(Dev->DartBase, AOP_DART_STREAM_DISABLE, 1u << Sid);
+        AopWr32(Dev->DartBase, AOP_DART_ERROR, 0xFFFFFFFFu);
+        __dsb(_ARM64_BARRIER_SY);
+        AopWr32(Dev->DartBase, AOP_DART_TTBR_BASE + 4u * Sid,
+                (uint32_t)(((St->L0Phys >> 14) << 2) | 1u));
+        AopWr32(Dev->DartBase, AOP_DART_TCR_BASE + 4u * Sid,
+                AOP_DART_TCR_TRANSLATE | AOP_DART_TCR_FOUR_LEVEL);
+        __dsb(_ARM64_BARRIER_SY);
+        AopWr32(Dev->DartBase, AOP_DART_STREAM_ENABLE,
+                AopRd32(Dev->DartBase, AOP_DART_STREAM_ENABLE) | (1u << Sid));
+        AopDartFlushSid(Dev, Sid);
+    }
 
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AopDartMapBuf(
+static NTSTATUS AopDartMapPhysRange(
     PAOP_DEVICE_CONTEXT Dev,
     AOP_DART_STREAM *St,
-    size_t Size,
-    AOP_DMA_ALLOC *OutAlloc)
+    uint64_t Iova,
+    uint64_t Phys,
+    size_t Size)
 {
     NTSTATUS status;
     size_t pages, i;
-    uint64_t baseIova;
 
-    status = AopAllocAlignedDma(Dev, Size, OutAlloc);
-    if (!NT_SUCCESS(status))
-        return status;
+    if (Size == 0u || ((Iova | Phys | (uint64_t)Size) & (AOP_PAGE_SIZE - 1ULL)) != 0ULL)
+        return STATUS_INVALID_PARAMETER;
 
-    pages = OutAlloc->Size / AOP_PAGE_SIZE;
-    baseIova = St->NextIova;
-    St->NextIova += (uint64_t)pages * AOP_PAGE_SIZE;
-    OutAlloc->Iova = baseIova;
-
-    if (!St->L1Va) {
-        AOP_DMA_ALLOC l1;
-        status = AopAllocAlignedDma(Dev, AOP_PAGE_SIZE, &l1);
-        if (!NT_SUCCESS(status))
-            return status;
-        St->L1Phys = l1.Phys;
-        St->L1Va = (volatile uint64_t *)l1.Va;
-        St->L0Va[St->L0Index] = AopDartTableDesc(St->L1Phys);
-    }
-
+    pages = Size / AOP_PAGE_SIZE;
     for (i = 0; i < pages; i++) {
-        uint64_t va = baseIova + (uint64_t)i * AOP_PAGE_SIZE;
-        uint64_t pa = OutAlloc->Phys + (uint64_t)i * AOP_PAGE_SIZE;
+        uint64_t va = Iova + (uint64_t)i * AOP_PAGE_SIZE;
+        uint64_t pa = Phys + (uint64_t)i * AOP_PAGE_SIZE;
+        uint32_t l0i = (uint32_t)((va >> 36) & 0x7FFu);
         uint32_t l1i = (uint32_t)((va >> 25) & 0x7FFu);
         uint32_t l2i = (uint32_t)((va >> 14) & 0x7FFu);
+        volatile uint64_t *l1va = NULL;
         volatile uint64_t *l2va = NULL;
         uint32_t k;
 
+        for (k = 0; k < St->L1Count; k++) {
+            if (St->L1L0Index[k] == l0i) {
+                l1va = St->L1Va[k];
+                break;
+            }
+        }
+        if (!l1va) {
+            AOP_DMA_ALLOC l1;
+            if (St->L1Count >= AOP_MAX_L1_TABLES)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            status = AopAllocAlignedDma(Dev, AOP_PAGE_SIZE, &l1);
+            if (!NT_SUCCESS(status))
+                return status;
+            St->L1L0Index[St->L1Count] = l0i;
+            St->L1Phys[St->L1Count] = l1.Phys;
+            St->L1Va[St->L1Count] = (volatile uint64_t *)l1.Va;
+            St->L1Count++;
+            St->L0Va[l0i] = AopDartTableDesc(l1.Phys);
+            l1va = (volatile uint64_t *)l1.Va;
+        }
+
         for (k = 0; k < St->L2Count; k++) {
-            if (St->L2Index[k] == l1i) {
+            if (St->L2L0Index[k] == l0i && St->L2L1Index[k] == l1i) {
                 l2va = St->L2Va[k];
                 break;
             }
@@ -494,11 +565,12 @@ static NTSTATUS AopDartMapBuf(
             status = AopAllocAlignedDma(Dev, AOP_PAGE_SIZE, &l2);
             if (!NT_SUCCESS(status))
                 return status;
-            St->L2Index[St->L2Count] = l1i;
+            St->L2L0Index[St->L2Count] = l0i;
+            St->L2L1Index[St->L2Count] = l1i;
             St->L2Phys[St->L2Count] = l2.Phys;
             St->L2Va[St->L2Count] = (volatile uint64_t *)l2.Va;
             St->L2Count++;
-            St->L1Va[l1i] = AopDartTableDesc(l2.Phys);
+            l1va[l1i] = AopDartTableDesc(l2.Phys);
             l2va = (volatile uint64_t *)l2.Va;
         }
         l2va[l2i] = AopDartLeafPte(pa);
@@ -506,6 +578,26 @@ static NTSTATUS AopDartMapBuf(
 
     AopDartFlushSid(Dev, St->Sid);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AopDartMapBuf(
+    PAOP_DEVICE_CONTEXT Dev,
+    AOP_DART_STREAM *St,
+    size_t Size,
+    AOP_DMA_ALLOC *OutAlloc)
+{
+    NTSTATUS status;
+    uint64_t baseIova;
+
+    status = AopAllocAlignedDma(Dev, Size, OutAlloc);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    baseIova = St->NextIova;
+    St->NextIova += (uint64_t)OutAlloc->Size;
+    OutAlloc->Iova = baseIova;
+
+    return AopDartMapPhysRange(Dev, St, baseIova, OutAlloc->Phys, OutAlloc->Size);
 }
 
 /* ------------------------------------------------- ADT + ALS Cal Loader */
@@ -552,7 +644,9 @@ static size_t AopAdtWalkNode(
     uint32_t nProps, nChildren, i;
     size_t cur;
     char nodeName[32];
+    BOOLEAN isAop = FALSE;
     BOOLEAN isAopNub = FALSE;
+    BOOLEAN isDartAop = FALSE;
     BOOLEAN isAccel = FALSE;
     BOOLEAN isGyro = FALSE;
 
@@ -584,21 +678,55 @@ static size_t AopAdtWalkNode(
         }
     }
 
+    if (AopAsciiEq(nodeName, "aop"))
+        isAop = TRUE;
     if (AopAsciiEq(nodeName, "iop-aop-nub"))
         isAopNub = TRUE;
+    if (AopAsciiEq(nodeName, "dart-aop"))
+        isDartAop = TRUE;
     if (InAopNub && AopAsciiEq(nodeName, "accel"))
         isAccel = TRUE;
     if (InAopNub && AopAsciiEq(nodeName, "gyro"))
         isGyro = TRUE;
 
-    /* Second pass: extract calibration properties */
+    /* Second pass: extract calibration, AOP DRAM firmware segments, and DAPF windows */
     for (i = 0; i < nProps; i++) {
         const char *pname = (const char *)(Buf + cur);
         uint32_t plen = Le32(Buf + cur + 32u) & 0x7FFFFFFFu;
         uint32_t padded = (plen + 3u) & ~3u;
         const uint8_t *pval = Buf + cur + 36u;
 
-        if (isAccel) {
+        if ((isAop || isAopNub) && AopAsciiEq(pname, "segment-ranges") && (plen % 32u) == 0u) {
+            uint32_t cnt = plen / 32u;
+            uint32_t s;
+            for (s = 0; s < cnt && Dev->FwSegCount < AOP_MAX_FW_SEGS; s++) {
+                const uint8_t *e = pval + (size_t)s * 32u;
+                uint64_t phys = (uint64_t)Le32(e + 0u) | ((uint64_t)Le32(e + 4u) << 32);
+                uint64_t remap = (uint64_t)Le32(e + 16u) | ((uint64_t)Le32(e + 20u) << 32);
+                uint32_t sz = Le32(e + 24u);
+                if (phys >= 0x10000000000ULL && sz > 0u) {
+                    Dev->FwSegs[Dev->FwSegCount].Phys = phys;
+                    Dev->FwSegs[Dev->FwSegCount].Remap = remap;
+                    Dev->FwSegs[Dev->FwSegCount].Size = sz;
+                    Dev->FwSegCount++;
+                }
+            }
+        } else if (isDartAop && AopAsciiEq(pname, "dapf-instance-0") &&
+                   ((plen % 52u) == 0u || (plen % 56u) == 0u)) {
+            uint32_t stride = ((plen % 52u) == 0u) ? 52u : 56u;
+            uint32_t cnt = plen / stride;
+            uint32_t s;
+            for (s = 0; s < cnt && Dev->DapfWinCount < AOP_MAX_DAPF_WINS; s++) {
+                const uint8_t *e = pval + (size_t)s * stride;
+                uint64_t start = (uint64_t)Le32(e + 0u) | ((uint64_t)Le32(e + 4u) << 32);
+                uint64_t end = (uint64_t)Le32(e + 8u) | ((uint64_t)Le32(e + 12u) << 32);
+                if (start > 0ULL && end >= start && start < 0x10000000000ULL) {
+                    Dev->DapfWins[Dev->DapfWinCount].Start = start;
+                    Dev->DapfWins[Dev->DapfWinCount].End = end;
+                    Dev->DapfWinCount++;
+                }
+            }
+        } else if (isAccel) {
             if (AopAsciiEq(pname, "accel-range-intr-cal"))
                 AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[0]);
             else if (AopAsciiEq(pname, "accel-nominal-extr-cal"))
@@ -628,19 +756,98 @@ static void AopLoadAdtCalibration(PAOP_DEVICE_CONTEXT Dev)
 {
     PHYSICAL_ADDRESS pa;
     PVOID va;
+    SIZE_T mapBytes = Dev->HasSetupPort ? AOP_ADT_MAP_BYTES_J813 : AOP_ADT_MAP_BYTES_T6031;
 
     pa.QuadPart = (LONGLONG)AOP_ADT_PA;
-    va = MmMapIoSpace(pa, AOP_ADT_MAP_BYTES, MmCached);
+    /* Aura EL2 maps ADT_EL2_42_BIT as Normal WB in Stage-2 (hv_map_hw);
+     * MmCached is required so unaligned ADT string/calibration copies never
+     * trigger ARM64 Device-memory alignment faults (0x80000002). */
+    va = MmMapIoSpace(pa, mapBytes, MmCached);
     if (!va)
         return;
 
-    (void)AopAdtWalkNode(Dev, (const uint8_t *)va, AOP_ADT_MAP_BYTES, 0u, 0u, FALSE);
-    MmUnmapIoSpace(va, AOP_ADT_MAP_BYTES);
+    (void)AopAdtWalkNode(Dev, (const uint8_t *)va, mapBytes, 0u, 0u, FALSE);
+    MmUnmapIoSpace(va, mapBytes);
 
     if (Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid)
         Dev->Live.AdtCalLoaded |= 1u;
     if (Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid)
         Dev->Live.AdtCalLoaded |= 2u;
+}
+
+static NTSTATUS AopPatchSramBootargs(PAOP_DEVICE_CONTEXT Dev, uint64_t Ec0p, uint64_t Ed0p)
+{
+    uint32_t off, sz, start, end, wordCount, i, idx;
+    uint8_t *buf;
+    uint8_t *argBytes;
+
+    if (!Dev->SramBase || Dev->SramLen < 0x400u)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    off = AopRd32(Dev->SramBase, AOP_SRAM_BOOTARGS_OFF);
+    sz = AopRd32(Dev->SramBase, AOP_SRAM_BOOTARGS_SIZE);
+    if (off == 0u || sz == 0u || sz > 0x2000u || off >= Dev->SramLen || sz > Dev->SramLen - off)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    start = off & ~3u;
+    end = (off + sz + 3u) & ~3u;
+    if (end > Dev->SramLen)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    wordCount = (end - start) / 4u;
+    buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, end - start, AOP_POOL_TAG);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    /* T6031 AOP SRAM requires 32-bit word-aligned MMIO reads and writes. */
+    for (i = 0; i < wordCount; i++) {
+        uint32_t w = AopRd32(Dev->SramBase, start + i * 4u);
+        PutLe32(buf + i * 4u, w);
+    }
+
+    argBytes = buf + (off - start);
+    idx = 0u;
+    while (idx + 8u <= sz) {
+        uint32_t key = Le32(argBytes + idx);
+        uint32_t len = Le32(argBytes + idx + 4u);
+        uint64_t val = 0ULL;
+        BOOLEAN doPatch = FALSE;
+
+        idx += 8u;
+        if (len > sz - idx)
+            break;
+
+        if (key == 0x45433070u) { /* "EC0p" */
+            val = (Ec0p != 0ULL) ? Ec0p : 0x10000000000ULL;
+            doPatch = TRUE;
+        } else if (key == 0x45443070u && Ed0p != 0ULL) { /* "ED0p" */
+            val = Ed0p;
+            doPatch = TRUE;
+        } else if (key == 0x6E43616Cu) { /* "nCal" */
+            val = 1ULL;
+            doPatch = TRUE;
+        } else if (key == 0x616C6967u) { /* "alig" */
+            val = 64ULL;
+            doPatch = TRUE;
+        } else if (key == 0x414F5074u) { /* "AOPt" */
+            val = 0ULL;
+            doPatch = TRUE;
+        }
+
+        if (doPatch && len > 0u && len <= 8u) {
+            uint32_t b;
+            for (b = 0; b < len; b++)
+                argBytes[idx + b] = (uint8_t)((val >> (8u * b)) & 0xFFu);
+        }
+        idx += len;
+    }
+
+    for (i = 0; i < wordCount; i++) {
+        AopWr32(Dev->SramBase, start + i * 4u, Le32(buf + i * 4u));
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    ExFreePoolWithTag(buf, AOP_POOL_TAG);
+    return STATUS_SUCCESS;
 }
 
 static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
@@ -1193,8 +1400,10 @@ static void AopPumpOnce(PAOP_DEVICE_CONTEXT Dev)
     uint64_t msg;
     uint32_t lim = 64u;
 
-    while (lim-- > 0u && AopSetupRecv(Dev, &ep, &msg))
-        AopHandleSetupMsg(Dev, ep, msg);
+    if (Dev->HasSetupPort) {
+        while (lim-- > 0u && AopSetupRecv(Dev, &ep, &msg))
+            AopHandleSetupMsg(Dev, ep, msg);
+    }
 
     lim = 128u;
     while (lim-- > 0u && AopMboxRecv(Dev, &ep, &msg))
@@ -1235,11 +1444,17 @@ static BOOLEAN AopSendEpicV4Sync(
     ehdr[0] = 2u; /* version */
     PutLe16(ehdr + 1u, st->Seq++);
     PutLe32(ehdr + 16u, BodyLen);
-    ehdr[20] = 4u; /* sub_version 4 */
     ehdr[21] = AOP_EPIC_CAT_NOTIFY;
     PutLe16(ehdr + 22u, Subtype);
-    PutLe16(ehdr + 32u, 1u); /* tag */
-    PutLe32(ehdr + 36u, RetLen);
+    if (Dev->EpicV4) {
+        ehdr[20] = 4u; /* EPIC v4 (T8142) */
+        PutLe16(ehdr + 32u, 1u); /* tag */
+        PutLe32(ehdr + 36u, RetLen);
+    } else {
+        ehdr[20] = 2u; /* EPIC v2 (T6031) */
+        PutLe16(ehdr + 24u, 1u); /* tag */
+        PutLe32(ehdr + 36u, 0u);
+    }
 
     PutLe32(qeh + 0u, AOP_QE_MAGIC1);
     PutLe32(qeh + 4u, totalPayload);
@@ -1330,11 +1545,44 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
 
     st = AopDartInitStream(Dev, &Dev->Dart0, 0u, 0x11000000000ULL);
     if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
-    st = AopDartInitStream(Dev, &Dev->Dart1, 1u, 0x20000000000ULL);
-    if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
 
-    st = AopDartMapBuf(Dev, &Dev->Dart1, 13u * AOP_PAGE_SIZE, &Dev->SetupArena);
-    if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+    if (Dev->HasSetupPort) {
+        st = AopDartInitStream(Dev, &Dev->Dart1, 1u, 0x20000000000ULL);
+        if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+
+        st = AopDartMapBuf(Dev, &Dev->Dart1, 13u * AOP_PAGE_SIZE, &Dev->SetupArena);
+        if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+    } else {
+        /* T6031 (unlocked dart,t8110, no Setup Port): map preloaded AOP DRAM
+         * firmware segments (__ETEXT/__EDATA/__OS_LOG) + DAPF MMIO windows
+         * into Dart0 and patch SRAM bootargs before releasing CPU_RUN. */
+        uint64_t ec0p = 0ULL, ed0p = 0ULL;
+        uint32_t s;
+        for (s = 0; s < Dev->FwSegCount; s++) {
+            uint64_t phys = Dev->FwSegs[s].Phys;
+            uint64_t remap = Dev->FwSegs[s].Remap;
+            size_t segSz = ((size_t)Dev->FwSegs[s].Size + (AOP_PAGE_SIZE - 1u)) &
+                           ~(size_t)(AOP_PAGE_SIZE - 1u);
+            st = AopDartMapPhysRange(Dev, &Dev->Dart0, remap, phys, segSz);
+            if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+            if (remap == 0x10000000000ULL)
+                ec0p = remap;
+            else if (remap != phys && ed0p == 0ULL)
+                ed0p = remap;
+        }
+        for (s = 0; s < Dev->DapfWinCount; s++) {
+            uint64_t pStart = Dev->DapfWins[s].Start & ~(uint64_t)(AOP_PAGE_SIZE - 1u);
+            uint64_t pEnd = (Dev->DapfWins[s].End + 1ULL + (AOP_PAGE_SIZE - 1u)) &
+                            ~(uint64_t)(AOP_PAGE_SIZE - 1u);
+            if (pEnd > pStart && (pEnd - pStart) <= 0x1000000ULL) {
+                st = AopDartMapPhysRange(Dev, &Dev->Dart0, pStart, pStart, (size_t)(pEnd - pStart));
+                if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+            }
+        }
+        st = AopPatchSramBootargs(Dev, ec0p, ed0p);
+        if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
+    }
+
     st = AopDartMapBuf(Dev, &Dev->Dart0, AOP_PAGE_SIZE, &Dev->DmRing);
     if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
 
@@ -1348,19 +1596,26 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
     AopWr32(Dev->AscBase, AOP_ASC_CPU_CTRL, AopRd32(Dev->AscBase, AOP_ASC_CPU_CTRL) | AOP_ASC_CPU_RUN);
     AopMboxSend(Dev, 0u, (6ULL << 52) | 0x220ULL);
 
-    /* Wait for RTKit AP ON + Setup Port buffers (up to 4s) */
+    /* Wait for RTKit AP ON (+ Setup Port buffers when present, up to 4s) */
     for (t = 0; t < 2000u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); t++) {
         AopPumpOnce(Dev);
-        if (Dev->RtkApReady && Dev->SetupMapDone && !Dev->SetupPwrSent) {
-            Dev->Live.BootStage = 2u;
-            AopSetupSend(Dev, 0u, (0xBULL << 52) | 0x220ULL);
-            Dev->SetupPwrSent = TRUE;
+        if (Dev->HasSetupPort) {
+            if (Dev->RtkApReady && Dev->SetupMapDone && !Dev->SetupPwrSent) {
+                Dev->Live.BootStage = 2u;
+                AopSetupSend(Dev, 0u, (0xBULL << 52) | 0x220ULL);
+                Dev->SetupPwrSent = TRUE;
+            }
+            if (Dev->RtkApReady && AopAllSetupSvcReady(Dev))
+                break;
+        } else {
+            if (Dev->RtkApReady) {
+                Dev->Live.BootStage = 2u;
+                break;
+            }
         }
-        if (Dev->RtkApReady && AopAllSetupSvcReady(Dev))
-            break;
         AopSleepMs(2u);
     }
-    if (!Dev->RtkApReady || !AopAllSetupSvcReady(Dev)) {
+    if (!Dev->RtkApReady || (Dev->HasSetupPort && !AopAllSetupSvcReady(Dev))) {
         Dev->Live.LastError = (uint32_t)STATUS_IO_TIMEOUT;
         return;
     }
@@ -1380,23 +1635,25 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
         AopSleepMs(2u);
     }
 
-    /* Configure Accelerometer (ADT props 75/76/77 + cal_state 61=2 + 20 Hz) */
+    /* Configure Accelerometer (ADT props 75/76/77 + optional cal_state 61=2 + 20 Hz) */
     se = AopFindServiceByName(Dev, "accel");
     if (se && Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid) {
         (void)AopSetPropBlob(Dev, se, 75u, Dev->AccelCal[0].Data, Dev->AccelCal[0].Len);
         (void)AopSetPropBlob(Dev, se, 76u, Dev->AccelCal[1].Data, Dev->AccelCal[1].Len);
         (void)AopSetPropBlob(Dev, se, 77u, Dev->AccelCal[2].Data, Dev->AccelCal[2].Len);
-        (void)AopSetPropU32(Dev, se, 61u, 2u);
+        if (Dev->EpicV4)
+            (void)AopSetPropU32(Dev, se, 61u, 2u);
         (void)AopSetPropU32(Dev, se, 0u, 50000u);
     }
 
-    /* Configure Gyrometer (ADT props 75/76/77 + cal_state 61=2 + 20 Hz) */
+    /* Configure Gyrometer (ADT props 75/76/77 + optional cal_state 61=2 + 20 Hz) */
     se = AopFindServiceByName(Dev, "gyro");
     if (se && Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid) {
         (void)AopSetPropBlob(Dev, se, 75u, Dev->GyroCal[0].Data, Dev->GyroCal[0].Len);
         (void)AopSetPropBlob(Dev, se, 76u, Dev->GyroCal[1].Data, Dev->GyroCal[1].Len);
         (void)AopSetPropBlob(Dev, se, 77u, Dev->GyroCal[2].Data, Dev->GyroCal[2].Len);
-        (void)AopSetPropU32(Dev, se, 61u, 2u);
+        if (Dev->EpicV4)
+            (void)AopSetPropU32(Dev, se, 61u, 2u);
         (void)AopSetPropU32(Dev, se, 0u, 50000u);
     }
 
@@ -1481,8 +1738,15 @@ static void AopPollThreadRoutine(_In_ PVOID StartContext)
             AopPumpOnce(dev);
             AopPollDevMotionFastpath(dev);
 
-            dev->Live.DartError0 = AopRd32(dev->DartBase, AOP_DART_ERROR);
-            dev->Live.DartExc0 = AopRd32(dev->DartBase, AOP_DART_V2_EXC0);
+            {
+                /* DART_T8110_ERROR signals faults via BIT(31) (ERROR_FLAG) or
+                 * GENMASK(14,0) (ERROR_CODE); ignore non-fault status bits on rev 0x200. */
+                uint32_t err0 = AopRd32(dev->DartBase, AOP_DART_ERROR);
+                dev->Live.DartError0 = ((err0 & 0x80007FFFu) != 0u) ? err0 : 0u;
+            }
+            dev->Live.DartExc0 = (dev->DartLen > AOP_DART_V2_EXC0)
+                                     ? AopRd32(dev->DartBase, AOP_DART_V2_EXC0)
+                                     : 0u;
 
             tick++;
             if ((tick % 4u) == 0u) {
@@ -1554,7 +1818,7 @@ static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
     Dev->FeatHinge.Minimum = 0u;
     AppleAopSensorsFillUtf16(Dev->FeatHinge.FriendlyName, AOP_HID_STR_CHARS, "Apple Lid Hinge Angle");
     AppleAopSensorsFillUtf16(Dev->FeatHinge.Manufacturer, AOP_HID_STR_CHARS, "Apple");
-    AppleAopSensorsFillUtf16(Dev->FeatHinge.Model, AOP_HID_STR_CHARS, "J813 AOP LAS");
+    AppleAopSensorsFillUtf16(Dev->FeatHinge.Model, AOP_HID_STR_CHARS, "Apple AOP LAS");
 
     Dev->InHinge.ReportId = AOP_HID_REPORT_ID_HINGE;
     Dev->InHinge.SensorState = AOP_SEL_STATE_NO_DATA;
@@ -1574,7 +1838,7 @@ static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
     Dev->FeatAccel.Minimum = -160000;
     AppleAopSensorsFillUtf16(Dev->FeatAccel.FriendlyName, AOP_HID_STR_CHARS, "Apple 3D Accelerometer");
     AppleAopSensorsFillUtf16(Dev->FeatAccel.Manufacturer, AOP_HID_STR_CHARS, "Apple");
-    AppleAopSensorsFillUtf16(Dev->FeatAccel.Model, AOP_HID_STR_CHARS, "J813 AOP Accel");
+    AppleAopSensorsFillUtf16(Dev->FeatAccel.Model, AOP_HID_STR_CHARS, "Apple AOP Accel");
 
     Dev->InAccel.ReportId = AOP_HID_REPORT_ID_ACCEL;
     Dev->InAccel.SensorState = AOP_SEL_STATE_NO_DATA;
@@ -1594,7 +1858,7 @@ static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
     Dev->FeatGyro.Minimum = -200000;
     AppleAopSensorsFillUtf16(Dev->FeatGyro.FriendlyName, AOP_HID_STR_CHARS, "Apple 3D Gyrometer");
     AppleAopSensorsFillUtf16(Dev->FeatGyro.Manufacturer, AOP_HID_STR_CHARS, "Apple");
-    AppleAopSensorsFillUtf16(Dev->FeatGyro.Model, AOP_HID_STR_CHARS, "J813 AOP Gyro");
+    AppleAopSensorsFillUtf16(Dev->FeatGyro.Model, AOP_HID_STR_CHARS, "Apple AOP Gyro");
 
     Dev->InGyro.ReportId = AOP_HID_REPORT_ID_GYRO;
     Dev->InGyro.SensorState = AOP_SEL_STATE_NO_DATA;
@@ -1614,7 +1878,7 @@ static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
     Dev->FeatOrient.Minimum = -10000;
     AppleAopSensorsFillUtf16(Dev->FeatOrient.FriendlyName, AOP_HID_STR_CHARS, "Apple Orientation");
     AppleAopSensorsFillUtf16(Dev->FeatOrient.Manufacturer, AOP_HID_STR_CHARS, "Apple");
-    AppleAopSensorsFillUtf16(Dev->FeatOrient.Model, AOP_HID_STR_CHARS, "J813 AOP DevMotion6");
+    AppleAopSensorsFillUtf16(Dev->FeatOrient.Model, AOP_HID_STR_CHARS, "Apple AOP DevMotion6");
 
     Dev->InOrient.ReportId = AOP_HID_REPORT_ID_ORIENT;
     Dev->InOrient.SensorState = AOP_SEL_STATE_NO_DATA;
@@ -1635,7 +1899,7 @@ static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
     Dev->FeatAls.Minimum = 0;
     AppleAopSensorsFillUtf16(Dev->FeatAls.FriendlyName, AOP_HID_STR_CHARS, "Apple Ambient Light");
     AppleAopSensorsFillUtf16(Dev->FeatAls.Manufacturer, AOP_HID_STR_CHARS, "Apple");
-    AppleAopSensorsFillUtf16(Dev->FeatAls.Model, AOP_HID_STR_CHARS, "J813 AOP VD6286");
+    AppleAopSensorsFillUtf16(Dev->FeatAls.Model, AOP_HID_STR_CHARS, "Apple AOP ALS");
 
     Dev->InAls.ReportId = AOP_HID_REPORT_ID_ALS;
     Dev->InAls.SensorState = AOP_SEL_STATE_NO_DATA;
@@ -1655,7 +1919,7 @@ static void AopInitHidState(PAOP_DEVICE_CONTEXT Dev)
     Dev->FeatTemp.Minimum = -4000;
     AppleAopSensorsFillUtf16(Dev->FeatTemp.FriendlyName, AOP_HID_STR_CHARS, "Apple AOP Board Temp");
     AppleAopSensorsFillUtf16(Dev->FeatTemp.Manufacturer, AOP_HID_STR_CHARS, "Apple");
-    AppleAopSensorsFillUtf16(Dev->FeatTemp.Model, AOP_HID_STR_CHARS, "J813 AOP ALS-Temp");
+    AppleAopSensorsFillUtf16(Dev->FeatTemp.Model, AOP_HID_STR_CHARS, "Apple AOP ALS-Temp");
 
     Dev->InTemp.ReportId = AOP_HID_REPORT_ID_TEMP;
     Dev->InTemp.SensorState = AOP_SEL_STATE_NO_DATA;
@@ -1876,7 +2140,12 @@ static NTSTATUS AopEvtPrepareHardware(
         }
     }
 
-    if (!dev->AscBase || !dev->DartBase || !dev->SetupBase)
+    if (!dev->AscBase || !dev->DartBase)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    dev->HasSetupPort = (dev->SetupBase != NULL) ? TRUE : FALSE;
+    dev->EpicV4 = dev->HasSetupPort;
+    if (!dev->HasSetupPort && !dev->SramBase)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     AopInitHidState(dev);
@@ -1944,8 +2213,10 @@ static NTSTATUS AopEvtReleaseHardware(
         dev->VhfStarted = FALSE;
     }
 
-    if (dev->Dart0.L0Va) { MmUnmapIoSpace((PVOID)dev->Dart0.L0Va, AOP_PAGE_SIZE); dev->Dart0.L0Va = NULL; }
-    if (dev->Dart1.L0Va) { MmUnmapIoSpace((PVOID)dev->Dart1.L0Va, AOP_PAGE_SIZE); dev->Dart1.L0Va = NULL; }
+    if (dev->Dart0.L0Va && !dev->Dart0.L0Owned) { MmUnmapIoSpace((PVOID)dev->Dart0.L0Va, AOP_PAGE_SIZE); }
+    dev->Dart0.L0Va = NULL;
+    if (dev->Dart1.L0Va && !dev->Dart1.L0Owned) { MmUnmapIoSpace((PVOID)dev->Dart1.L0Va, AOP_PAGE_SIZE); }
+    dev->Dart1.L0Va = NULL;
 
     /* Note: retain DMA buffers if AOP CPU is still running so DMA never hits freed RAM. */
     if (dev->Live.BootStage == 0u) {

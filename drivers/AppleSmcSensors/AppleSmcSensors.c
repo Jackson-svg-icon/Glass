@@ -47,31 +47,32 @@ NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
 
 typedef struct _SMCS_KEY_SPEC {
     char        Key[4];
+    const char *Fallbacks[4];
     const char *Name;
     const char *FriendlyName;
     uint32_t    UnitKind; /* 0=temp(mC), 1=mW, 2=mV, 3=mA, 4=level */
 } SMCS_KEY_SPEC;
 
 static const SMCS_KEY_SPEC g_TempSpecs[APPLE_SMC_TEMP_SENSOR_COUNT] = {
-    { {'T','V','D','0'}, "SoC Die",       "Apple M5 SoC Die",      0 },
-    { {'T','p','0','0'}, "CPU P-Cluster", "Apple M5 CPU P-Core",   0 },
-    { {'T','g','0','4'}, "GPU Die",       "Apple M5 GPU",          0 },
-    { {'T','s','0','P'}, "Chassis Skin",  "Apple Chassis Skin",    0 },
-    { {'T','H','0','T'}, "NVMe SSD",      "Apple NVMe SSD",        0 },
-    { {'T','B','0','T'}, "Battery Pack",  "Apple Battery Temp",    0 },
-    { {'T','W','0','P'}, "Wi-Fi/BT",      "Apple Wi-Fi/BT Temp",   0 },
-    { {'T','C','H','P'}, "Charger IC",    "Apple Charger Temp",    0 },
+    { {'T','V','D','0'}, { "Tf06", "Tf04", "Tp01", NULL }, "SoC Die",       "Apple Silicon SoC Die",     0 },
+    { {'T','p','0','0'}, { "Tf16", "Tf14", "Tp09", NULL }, "CPU P-Cluster", "Apple Silicon CPU P-Core",  0 },
+    { {'T','g','0','4'}, { "Tf36", "Tf26", "Tg0f", NULL }, "GPU Die",       "Apple Silicon GPU",         0 },
+    { {'T','s','0','P'}, { "Ts0S", "Ts1S", "Tf46", NULL }, "Chassis Skin",  "Apple Chassis Skin",        0 },
+    { {'T','H','0','T'}, { "TH0x", "TH0a", "TH0b", NULL }, "NVMe SSD",      "Apple NVMe SSD",            0 },
+    { {'T','B','0','T'}, { "TB1T", "TB2T", NULL,   NULL }, "Battery Pack",  "Apple Battery Temp",        0 },
+    { {'T','W','0','P'}, { "TW0p", NULL,   NULL,   NULL }, "Wi-Fi/BT",      "Apple Wi-Fi/BT Temp",       0 },
+    { {'T','C','H','P'}, { "TaLP", "TaRF", NULL,   NULL }, "Charger IC",    "Apple Charger Temp",        0 },
 };
 
 static const SMCS_KEY_SPEC g_ElecSpecs[APPLE_SMC_ELEC_SENSOR_COUNT] = {
-    { {'P','S','T','R'}, "System Power",     "System Power (mW)",     1 },
-    { {'P','D','T','R'}, "AC Input Power",   "AC Input Power (mW)",   1 },
-    { {'P','P','0','b'}, "CPU P-Core Power", "CPU P-Core Power (mW)", 1 },
-    { {'P','P','1','b'}, "GPU Power",        "GPU Power (mW)",        1 },
-    { {'V','D','0','R'}, "AC Input Voltage", "AC Input Voltage (mV)", 2 },
-    { {'S','B','A','V'}, "Battery Voltage",  "Battery Voltage (mV)",  2 },
-    { {'I','D','0','R'}, "AC Input Current", "AC Input Current (mA)", 3 },
-    { {'m','T','P','L'}, "Thermal Pressure", "Thermal Pressure",      4 },
+    { {'P','S','T','R'}, { NULL,   NULL, NULL, NULL }, "System Power",     "System Power (mW)",     1 },
+    { {'P','D','T','R'}, { NULL,   NULL, NULL, NULL }, "AC Input Power",   "AC Input Power (mW)",   1 },
+    { {'P','P','0','b'}, { "PMVR", "PCPC", NULL, NULL }, "CPU P-Core Power", "CPU / Rail Power (mW)", 1 },
+    { {'P','P','1','b'}, { "PHPC", "PCPG", NULL, NULL }, "GPU Power",        "GPU / Aux Power (mW)",  1 },
+    { {'V','D','0','R'}, { NULL,   NULL, NULL, NULL }, "AC Input Voltage", "AC Input Voltage (mV)", 2 },
+    { {'S','B','A','V'}, { NULL,   NULL, NULL, NULL }, "Battery Voltage",  "Battery Voltage (mV)",  2 },
+    { {'I','D','0','R'}, { NULL,   NULL, NULL, NULL }, "AC Input Current", "AC Input Current (mA)", 3 },
+    { {'m','T','P','L'}, { NULL,   NULL, NULL, NULL }, "Thermal Pressure", "Thermal Pressure",      4 },
 };
 
 typedef struct _SMCS_SENSOR_POLICY {
@@ -109,6 +110,12 @@ typedef struct _SMCS_CONTEXT {
 
     /* Live sensor snapshot (guarded by StateLock, or atomic read for OpRegion) */
     APPLE_SMC_SENSORS_SNAPSHOT Snap;
+
+    /* Resolved per-board SMC keys (defaulting to primary key until probed) */
+    char         TempKeys[APPLE_SMC_TEMP_SENSOR_COUNT][4];
+    BOOLEAN      TempKeyResolved[APPLE_SMC_TEMP_SENSOR_COUNT];
+    char         ElecKeys[APPLE_SMC_ELEC_SENSOR_COUNT][4];
+    BOOLEAN      ElecKeyResolved[APPLE_SMC_ELEC_SENSOR_COUNT];
 
     /* Atomic cache for fast lock-free OpRegion reads (tenths of Kelvin / flags) */
     volatile LONG AcpiTempTenthsK[APPLE_SMC_TEMP_SENSOR_COUNT];
@@ -300,10 +307,10 @@ SmcsBuildTempFeature(PSMCS_CONTEXT Ctx, uint32_t Idx, SMC_HID_TEMP_FEATURE *Feat
     Feat->MaximumCenti           = 15000;
     Feat->MinimumCenti           = -4000;
 
-    modelBuf[0] = spec->Key[0];
-    modelBuf[1] = spec->Key[1];
-    modelBuf[2] = spec->Key[2];
-    modelBuf[3] = spec->Key[3];
+    modelBuf[0] = Ctx->Snap.Temps[Idx].Key[0];
+    modelBuf[1] = Ctx->Snap.Temps[Idx].Key[1];
+    modelBuf[2] = Ctx->Snap.Temps[Idx].Key[2];
+    modelBuf[3] = Ctx->Snap.Temps[Idx].Key[3];
     modelBuf[4] = '\0';
 
     AppleSmcSensorsFillUtf16(Feat->FriendlyName, SMC_HID_STR_CHARS, spec->FriendlyName);
@@ -341,7 +348,7 @@ SmcsBuildCustomFeature(PSMCS_CONTEXT Ctx, SMC_HID_CUSTOM_FEATURE *Feat)
     Feat->ReportIntervalMs    = pol->ReportIntervalMs;
     Feat->MinReportIntervalMs = 250u;
 
-    AppleSmcSensorsFillUtf16(Feat->FriendlyName, SMC_HID_STR_CHARS, "Apple M5 Power/Elec");
+    AppleSmcSensorsFillUtf16(Feat->FriendlyName, SMC_HID_STR_CHARS, "Apple Silicon Power/Elec");
     AppleSmcSensorsFillUtf16(Feat->Manufacturer, SMC_HID_STR_CHARS, "Apple");
     AppleSmcSensorsFillUtf16(Feat->Model,        SMC_HID_STR_CHARS, "SMC-TELEM");
 }
@@ -792,21 +799,78 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
             return;
     }
 
-    /* Read all 8 temperature sensors */
+    /* Read all 8 temperature sensors (with per-board fallback key probing) */
     for (i = 0; i < APPLE_SMC_TEMP_SENSOR_COUNT; i++) {
         int32_t milliC = 0;
         BOOLEAN valid = FALSE;
 
-        st = SmcsReadKey(Ctx, g_TempSpecs[i].Key, raw, 4, &len, &sessionUp);
-        if (NT_SUCCESS(st) && len == 4) {
-            uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
-                            ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-            valid = SmcsFloatBitsToMilli(bits, &milliC);
+        if (!Ctx->TempKeyResolved[i]) {
+            uint32_t c;
+            BOOLEAN haveAny = FALSE;
+            char firstKey[4];
+            int32_t firstMilli = 0;
+
+            st = SmcsReadKey(Ctx, g_TempSpecs[i].Key, raw, 4, &len, &sessionUp);
+            if (NT_SUCCESS(st) && len == 4) {
+                uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                if (SmcsFloatBitsToMilli(bits, &milliC)) {
+                    haveAny = TRUE;
+                    RtlCopyMemory(firstKey, g_TempSpecs[i].Key, 4);
+                    firstMilli = milliC;
+                    /* Require > 1.0 C so stub 0.00 C keys (e.g. Tg04 on T6031)
+                     * fall through to the board's live sensor key (e.g. Tf36). */
+                    if (milliC > 1000) {
+                        RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Key, 4);
+                        Ctx->TempKeyResolved[i] = TRUE;
+                        valid = TRUE;
+                    }
+                }
+            }
+            if (!Ctx->TempKeyResolved[i]) {
+                for (c = 0; c < 4u && g_TempSpecs[i].Fallbacks[c] != NULL; c++) {
+                    st = SmcsReadKey(Ctx, g_TempSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
+                    if (NT_SUCCESS(st) && len == 4) {
+                        uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                        ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                        if (SmcsFloatBitsToMilli(bits, &milliC)) {
+                            if (!haveAny) {
+                                haveAny = TRUE;
+                                RtlCopyMemory(firstKey, g_TempSpecs[i].Fallbacks[c], 4);
+                                firstMilli = milliC;
+                            }
+                            if (milliC > 1000) {
+                                RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Fallbacks[c], 4);
+                                Ctx->TempKeyResolved[i] = TRUE;
+                                valid = TRUE;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!Ctx->TempKeyResolved[i] && haveAny) {
+                RtlCopyMemory(Ctx->TempKeys[i], firstKey, 4);
+                Ctx->TempKeyResolved[i] = TRUE;
+                milliC = firstMilli;
+                valid = TRUE;
+            }
+            if (!Ctx->TempKeyResolved[i])
+                RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Key, 4);
+        } else {
+            st = SmcsReadKey(Ctx, Ctx->TempKeys[i], raw, 4, &len, &sessionUp);
+            if (NT_SUCCESS(st) && len == 4) {
+                uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                valid = SmcsFloatBitsToMilli(bits, &milliC);
+            }
         }
 
         WdfSpinLockAcquire(Ctx->StateLock);
         Ctx->Snap.SmcSessionUp  = sessionUp;
         Ctx->Snap.LastSmcStatus = (int32_t)st;
+        if (Ctx->TempKeyResolved[i])
+            RtlCopyMemory(Ctx->Snap.Temps[i].Key, Ctx->TempKeys[i], 4);
         if (valid) {
             Ctx->Snap.Temps[i].MilliCelsius = milliC;
             Ctx->Snap.Temps[i].Valid        = 1u;
@@ -820,7 +884,27 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         int32_t milliVal = 0;
         BOOLEAN valid = FALSE;
 
-        st = SmcsReadKey(Ctx, g_ElecSpecs[i].Key, raw, 4, &len, &sessionUp);
+        if (!Ctx->ElecKeyResolved[i]) {
+            uint32_t c;
+            st = SmcsReadKey(Ctx, g_ElecSpecs[i].Key, raw, 4, &len, &sessionUp);
+            if (NT_SUCCESS(st) && len == 4) {
+                RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Key, 4);
+                Ctx->ElecKeyResolved[i] = TRUE;
+            } else {
+                for (c = 0; c < 4u && g_ElecSpecs[i].Fallbacks[c] != NULL; c++) {
+                    st = SmcsReadKey(Ctx, g_ElecSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
+                    if (NT_SUCCESS(st) && len == 4) {
+                        RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Fallbacks[c], 4);
+                        Ctx->ElecKeyResolved[i] = TRUE;
+                        break;
+                    }
+                }
+            }
+            if (!Ctx->ElecKeyResolved[i])
+                RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Key, 4);
+        } else {
+            st = SmcsReadKey(Ctx, Ctx->ElecKeys[i], raw, 4, &len, &sessionUp);
+        }
         if (NT_SUCCESS(st) && len == 4) {
             if (g_ElecSpecs[i].UnitKind == 4u) {
                 /* mTPL: big-endian or little-endian si32 (small 0..3 integer) */
@@ -842,6 +926,8 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         }
 
         WdfSpinLockAcquire(Ctx->StateLock);
+        if (Ctx->ElecKeyResolved[i])
+            RtlCopyMemory(Ctx->Snap.Elecs[i].Key, Ctx->ElecKeys[i], 4);
         if (valid) {
             Ctx->Snap.Elecs[i].MilliUnits = milliVal;
             Ctx->Snap.Elecs[i].Valid      = 1u;
