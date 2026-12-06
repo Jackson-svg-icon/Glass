@@ -32,6 +32,8 @@ typedef struct _APPLE_ADT_DAPF_RANGE {
     uint64_t Start;
     uint64_t End;
     uint32_t R20;
+    uint32_t R0;
+    uint32_t R4;
     uint32_t Reserved;
 } APPLE_ADT_DAPF_RANGE;
 
@@ -136,6 +138,8 @@ AppleAdtParseDapf(const uint8_t *val, uint32_t len,
         outRanges[i].Start = AppleAdtRd64(r + 0);
         outRanges[i].End   = AppleAdtRd64(r + 8);
         outRanges[i].R20   = AppleAdtRd32(r + 16);
+        outRanges[i].R4    = AppleAdtRd32(r + 24);
+        outRanges[i].R0    = ((uint32_t)r[49] << 4) | (uint32_t)r[50];
         outRanges[i].Reserved = 0u;
     }
     *outCount = n;
