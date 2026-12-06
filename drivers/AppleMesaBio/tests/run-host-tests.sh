@@ -44,11 +44,11 @@ fi
 # Skipped rather than failed when the SDK is absent: this repo's toolchain
 # workspace is not a checkout dependency, and a missing SDK is a different
 # problem from a broken transcription.
-asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
-sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
-sdk_include=$sdk/Include/10.0.26100.0
+asahi_root=${AURORA_ASAHI_WORKSPACE:-}
+sdk=${SDK_ROOT:-${asahi_root:+$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}}
+sdk_include=${sdk:+$sdk/Include/10.0.26100.0}
 
-if [ -f "$sdk_include/shared/winbio_ioctl.h" ] && command -v clang >/dev/null 2>&1; then
+if [ -n "$sdk_include" ] && [ -f "$sdk_include/shared/winbio_ioctl.h" ] && command -v clang >/dev/null 2>&1; then
     # -Wno-gnu-folding-constant: the GUID checks compare fields of a
     # DEFINE_GUID'd static const, which clang folds rather than treating as a
     # constant expression. It still rejects a mismatch — see WbdiAbiCheck.c.
@@ -58,5 +58,5 @@ if [ -f "$sdk_include/shared/winbio_ioctl.h" ] && command -v clang >/dev/null 2>
         "$root/tests/WbdiAbiCheck.c"
     echo "apple-mesa-bio: WBDI ABI transcription matches the SDK"
 else
-    echo "apple-mesa-bio: SKIP WBDI ABI check (no Windows SDK at $sdk_include)"
+    echo "apple-mesa-bio: SKIP WBDI ABI check (no Windows SDK; set SDK_ROOT or AURORA_ASAHI_WORKSPACE)"
 fi

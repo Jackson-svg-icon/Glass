@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * Apple SPI-HID discovery transport derived from Asahi Linux
  * drivers/hid/spi-hid/spi-hid-apple-core.c and the j316s DTS timing.

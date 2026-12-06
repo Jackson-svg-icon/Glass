@@ -15,7 +15,10 @@ specific file header.
 | Linux/Asahi drivers | per future source lock | GPL-2.0 family | Hardware behavior is a reference. Reimplement cleanly when the destination license is incompatible. |
 | Microsoft Windows ISO/WDK | exact Microsoft distribution terms | Proprietary | Do not redistribute Microsoft binaries through this source tree. Record hashes and obtain media/tools from Microsoft. |
 | Asahi `macvdmtool` | `b22ae518be4a8024fa82fd4309ce1510c2025aec` | Apache-2.0 | `auroradbg/native/vdm/apple_hpm_lib.h` is adapted from `AppleHPMLib.h`; `hpm_recover_reboot.cpp` derives the fixed HPM operation from `main.cpp`. Retain `auroradbg/native/vdm/NOTICE` and `LICENSES/Apache-2.0.txt`. |
-| Asahi `avd-fw` | open-source MIT AVD CM3 firmware (`avd-fw-v5-t2.bin`) | MIT | `drivers/AppleAvd/avd_fw_v5_t2.h` embeds the open-source MIT Cortex-M3 queue firmware (Copyright The Asahi Linux Contributors). Retain MIT notice and `LICENSES/MIT.txt`. |
+| Asahi `avd-fw` | open-source MIT AVD CM3 firmware (`avd-fw-v5-t2.bin`, `avd-fw-v4-t0.bin`) | MIT | `drivers/AppleAvd/avd_fw_v5_t2.h` (T8142 / M5) and `drivers/AppleAvd/avd_fw_v4_t0.h` (T6031 / M3 Max) embed the open-source MIT Cortex-M3 queue firmware (Copyright The Asahi Linux Contributors). Retain MIT notice and `LICENSES/MIT.txt`. |
+| Asahi Linux DCP (`apple-dcp`) | MIT / dual-licensed protocol headers | MIT | `drivers/AppleDcp/AppleDcpIomfb*Core.{c,h}` and DCP test references retain `Copyright 2021 Alyssa Rosenzweig` and `Copyright The Asahi Linux Contributors` under MIT (`LICENSES/MIT.txt`). |
+| Turing Software `virtio-win-mesa` (`triton`) | `7432d34c2bc10c602d72b1ad4058cde98549f98c` (`neptune`) | MIT | `umd/vendor/triton/` vendors the portable Triton D3D10/D3D11 UMD frontend (`Copyright 2026 Turing Software LLC`, MIT). Retain `umd/vendor/triton/PROVENANCE.txt` and `LICENSES/MIT.txt`. |
+| External GPU port build recipes (`gpu/`) | Mesa (`honeykrisp-port`), DXVK (`dxvk-port`), vkd3d-proton (`vkd3d-port`), Khronos Vulkan-Loader (`vulkan-loader-port`) | MIT / zlib / LGPL-2.1 / Apache-2.0 | `gpu/` contains Aurora's MIT-licensed Windows build harnesses, overlays, and patches applied to external upstream checkouts at build time. Observe each upstream project's license when distributing compiled binaries. |
 
 ## External runtime firmware and calibration files
 
@@ -26,15 +29,17 @@ extracts per-machine/per-model firmware into `ESP:\vendorfw\firmware.tar` +
 every SHA-256 digest and stages files into
 `C:\Windows\System32\drivers\aurora-firmware\` at runtime:
 
-- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat` (raw `aurora-installer` IMX958 setfile; in-driver clean-room H17 stride fixup; legacy fallback `apple-isp-imx958-setfile.bin`).
-- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData`; legacy fallback `aop-als-cal.bin`).
+- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat` (J813 IMX958 setfile) and `isp_1921_01XX.dat` (J516c IMX558 setfile), with in-driver clean-room stride handling.
+- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData` on J813 and J516c).
 - **Apple N1 Wireless (`AppleCentauriBus`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin` (verified against device-key `FirmwareSha256`; legacy fallback `AppleN1-25G76.ftab`).
 - **Apple ANE test harness (`AppleAne/tools/ane-test.c`)**: user-compiled `.hwx` + aux sections supplied via `--fixture-dir <dir>` at runtime.
-- **Broadcom wireless, MTP trackpad, & USB4 Type5**: user-extracted firmware staged outside source control.
+- **Broadcom wireless (`AppleBcmWifi`, `AppleBcmBluetooth`)**: user-extracted firmware staged under `C:\NTASI\wireless\` (`manifest.json` / `FirmwarePackagePath`).
+- **Apple MTP trackpad (`AppleMtpHid`)**: user-extracted `tpmtfw.bin` staged outside source control (`FirmwarePath`).
 
-The code-level evidence behind this table is in
-[`docs/prior-art.md`](docs/prior-art.md). This is an engineering policy, not
-legal advice.
+Per-file `SPDX-License-Identifier` headers and `PROVENANCE.txt`/`NOTICE` files
+are authoritative throughout this repository. All Borealis Windows drivers are
+licensed under MIT (or dual-licensed with MIT). This document is an engineering
+policy, not legal advice.
 
 ## Required provenance for every imported or adapted change
 

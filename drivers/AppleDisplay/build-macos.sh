@@ -8,12 +8,26 @@ set -euo pipefail
 
 driver=${0:A:h}
 project_dir=${driver:h:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-${NTASI_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}}}
-wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
-sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
-compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
-linker=${LINKER:-/opt/homebrew/bin/lld-link}
-readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-${NTASI_ASAHI_WORKSPACE:-}}}
+if [[ -n ${WDK_ROOT:-} ]]; then
+    wdk=$WDK_ROOT
+elif [[ -n $asahi_root ]]; then
+    wdk=$asahi_root/build/deps/wdk-arm64-26100.6584/package/c
+else
+    print -u2 "error: set WDK_ROOT (or AURORA_ASAHI_WORKSPACE)"
+    exit 1
+fi
+if [[ -n ${SDK_ROOT:-} ]]; then
+    sdk=$SDK_ROOT
+elif [[ -n $asahi_root ]]; then
+    sdk=$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c
+else
+    print -u2 "error: set SDK_ROOT (or AURORA_ASAHI_WORKSPACE)"
+    exit 1
+fi
+compiler=${CLANG_CL:-$([[ -x /opt/homebrew/opt/llvm/bin/clang-cl ]] && echo /opt/homebrew/opt/llvm/bin/clang-cl || command -v clang-cl || echo /opt/homebrew/opt/llvm/bin/clang-cl)}
+linker=${LINKER:-$([[ -x /opt/homebrew/bin/lld-link ]] && echo /opt/homebrew/bin/lld-link || command -v lld-link || echo /opt/homebrew/bin/lld-link)}
+readobj=${LLVM_READOBJ:-$([[ -x /opt/homebrew/opt/llvm/bin/llvm-readobj ]] && echo /opt/homebrew/opt/llvm/bin/llvm-readobj || command -v llvm-readobj || echo /opt/homebrew/opt/llvm/bin/llvm-readobj)}
 out=${OUT_DIR:-$project_dir/build/apple-display}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0

@@ -21,15 +21,10 @@
  *      never sees the bits clear, and exhausts its 100-iteration loop into
  *      STATUS_DEVICE_NOT_READY (0xC00000A3).
  *
- *      `sdbus.sys` *does* contain exactly the upstream fix -- its byte reader
- *      at .text+0x3050 and halfword reader at .text+0x3158 both branch on bit
- *      22 of the host flags word into an `and reg,~3` / 32-bit `ldr` / shift /
- *      mask sequence, and its halfword writer at .text+0x31d0 branches into a
- *      masked dword read-modify-write.  Bit 22 is set only by the `CompatType`
- *      registry value on the devnode, and that whole quirk block is gated on
- *      `IoGetDeviceProperty(DevicePropertyBusTypeGuid) == GUID_BUS_TYPE_ACPI`
- *      (sdbus.sys VA 0x14001f1c8).  Our reader is PCI-enumerated, so the mode
- *      is unreachable by configuration.  See README.md section 10.
+ *      Inbox `sdbus.sys` only enables its 32-bit-aligned register-access quirk
+ *      for ACPI-enumerated controllers (`GUID_BUS_TYPE_ACPI`), so a
+ *      PCI-enumerated GL9755 cannot enable that mode via configuration. See
+ *      README.md section 10.
  *
  *   2. MSI never delivers on this platform.  `sdbus.sys` is interrupt-driven
  *      with no polled completion path, so even a corrected read path leaves

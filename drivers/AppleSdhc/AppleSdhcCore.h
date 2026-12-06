@@ -15,25 +15,12 @@
  *         service=sdbus problem=10 status=0xc0000001
  *
  * i.e. CM_PROB_FAILED_START / STATUS_UNSUCCESSFUL: PnP granted resources and
- * IRP_MN_START_DEVICE was refused by sdbus.sys itself.  Disassembly of the
- * shipped ARM64 sdbus.sys 10.0.26100.7920 (extracted from this repo's own
- * build/apple-dart-target-winpe-a89498c/boot.wim; image base 0x140000000)
- * pins the exact gate.  Its IRP_MN_START_DEVICE worker at 0x1400402e0 copies
- *
- *   - the first CmResourceTypeInterrupt descriptor of the RAW list to
- *     devext+0x2c8, and
- *   - the first CmResourceTypeInterrupt descriptor of the TRANSLATED list to
- *     devext+0x2dc
- *
- * (the two copies are adjacent, and 0x2dc - 0x2c8 == 20 == sizeof
- * CM_PARTIAL_RESOURCE_DESCRIPTOR).  The mapping is proved by the
- * IoConnectInterruptEx(CONNECT_FULLY_SPECIFIED) at 0x140040ba8, which takes
- * Irql from +0x2e0, Vector from +0x2e4 and Affinity from +0x2e8 -- exactly
- * u.Interrupt.Level/Vector/Affinity of the TRANSLATED copy at +0x2dc.
- *
- * The worker then gates on `ldrh w8, [x19, #0x2cc]` at 0x140040ae4 -- the
- * first USHORT of the RAW descriptor's `u` union -- and returns
- * STATUS_UNSUCCESSFUL when it is zero.  In wdm.h that field is
+ * IRP_MN_START_DEVICE was refused by sdbus.sys itself.  During start, inbox
+ * sdbus.sys copies the first CmResourceTypeInterrupt descriptor from both the
+ * RAW and TRANSLATED resource lists, connects via IoConnectInterruptEx using
+ * the TRANSLATED descriptor, and gates start on the first USHORT of the RAW
+ * descriptor's `u` union being non-zero -- returning STATUS_UNSUCCESSFUL when
+ * it is zero.  In wdm.h that field is
  *
  *     u.Interrupt.Level              for a LINE-based resource (a GSIV,
  *                                    always non-zero), but

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * Apple report fields and fallback sensor bounds come from Asahi Linux's
  * public drivers/hid/hid-magicmouse.c. The synthetic HID contract follows

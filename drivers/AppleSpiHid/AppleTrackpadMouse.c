@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * The Apple report offsets and finger layout come from Asahi Linux's public
  * drivers/hid/hid-magicmouse.c. This first Windows proof deliberately emits

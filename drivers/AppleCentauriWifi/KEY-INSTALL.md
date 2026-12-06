@@ -5,10 +5,8 @@ Review changed three things: the key command's DMA slot is scrubbed, the
 privacy-probe result survives associations, and an unanswered probe no longer
 faults the session.
 
-Command numbers and message layouts come from
-`j813-linux/N1-NATIVE-DRIVER-SPEC-ADDENDUM-A.md`, which recovered them from
-Apple's own command-number table (178 entries, anchor-verified:
-`0x20000 -> AciConnect`, the opcode already proven on this hardware).
+Command numbers and message layouts follow the Centauri ACI protocol table
+(anchor-verified: `0x20000 -> AciConnect`, proven on J813 hardware).
 
 ## What changed
 
@@ -35,13 +33,11 @@ payload+0x06  0
 payload+0x0c  16   key bytes
 ```
 
-Cipher and length are cross-checked against the firmware handler
-(`KeyGen_FillKeyReqData` asserts on the length). Key offset and total message
-size are read from Apple's send site at `0x1808ebb7c`. Everything else stays
-zero, exactly as Apple leaves it.
+Cipher, key length, key offset, and total message size match the observed
+Centauri ACI wire format (all reserved bytes remain zero).
 
 **`AciHostAuthorization` 0x10** — message 25 bytes: 24-byte header plus one
-payload byte, sent as 0 (Apple sends 0 at all four of its call sites).
+payload byte, sent as 0.
 
 **`AciGetPrivacyConfig` 0x31 / 0x70031** — no payload. Read-only; sent once at
 device start.

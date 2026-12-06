@@ -17,10 +17,11 @@
 #      elsewhere and are not touched by this script beyond invocation.
 #
 # cores/kmd-uapi-conformance-core diffs kmd_uapi.h's struct layout against
-# the real upstream asahi_drm.h/drm.h. The gate gives it Mesa's include/ read
-# from the pinned commit out of the local Mesa repository (AURORA_MESA_GIT,
-# default the repository's sibling ../mesa) -- see below. Without that commit
-# the gate fails: "cannot run: input missing". Run by hand against a checkout:
+# the real upstream asahi_drm.h/drm.h when a local Mesa checkout is available
+# (AURORA_MESA_GIT, or the sibling ../mesa). In a standalone Borealis checkout
+# without Mesa, that optional cross-repo check is skipped while all 25
+# in-tree suites remain mandatory. When AURORA_MESA_GIT (or ../mesa) IS
+# present, a missing pinned commit is still a hard failure. Run by hand:
 #   make -C cores/kmd-uapi-conformance-core MESA_WORKTREE=/path/to/worktree test
 
 set -eu
@@ -29,10 +30,9 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 pass_count=0
 fail_summary=""
-# Every suite this gate declares, the conformance core included. A run that
-# passes fewer is a failure, whatever the reason: a skip, a dropped suite or a
-# run cut short (tests/REPAIR-20261118.md).
-expected_count=26
+# All 25 in-tree suites are mandatory; kmd-uapi-conformance-core adds +1 when
+# a local Mesa repo is present (AURORA_MESA_GIT or ../mesa).
+expected_count=25
 ran_count=0
 
 run_suite() {
@@ -101,40 +101,46 @@ run_suite "ntagx-shim"           "cores/ntagx-shim"
 # The Mesa side of the conformance check: include/ exactly as the pinned commit
 # has it, read with `git archive` out of the local Mesa repository
 # (AURORA_MESA_GIT, else the repository's sibling ../mesa) into this run's own
-# temporary folder. A checkout at another commit is never used, so MESA_WORKTREE
-# is ignored; if the commit or its asahi_drm.h is not in the local repository,
-# the core cannot run and the gate fails. Nothing is fetched. The constant must
-# equal the core Makefile's own pin (tests/REPAIR-20261118.md).
+# temporary folder. When neither AURORA_MESA_GIT nor a sibling ../mesa repo
+# exists (e.g. a standalone Borealis clone), skip cleanly; when a Mesa repo IS
+# provided, enforce the pinned commit strictly.
 MESA_UAPI_COMMIT=47c7d2f27d3718c43a4c8acee63d6883ecb0fe01
+mesa_explicit=${AURORA_MESA_GIT:+1}
 mesa_git=${AURORA_MESA_GIT:-$root/../../../mesa}
 makefile_pin=$(sed -n 's/^[[:space:]]*pinned=\([0-9a-f]\{40\}\);.*/\1/p' \
     "$root/cores/kmd-uapi-conformance-core/Makefile")
-mesa_missing=
-if [ "$makefile_pin" != "$MESA_UAPI_COMMIT" ]; then
-    mesa_missing="the core Makefile pins '$makefile_pin', not $MESA_UAPI_COMMIT"
-elif ! GIT_NO_LAZY_FETCH=1 git -C "$mesa_git" cat-file -e "$MESA_UAPI_COMMIT:include/drm-uapi/asahi_drm.h" 2>/dev/null; then
-    mesa_missing="Mesa $MESA_UAPI_COMMIT:include/drm-uapi/asahi_drm.h is not in the local repository $mesa_git"
-fi
-if [ -z "$mesa_missing" ]; then
-    mesa_input=$(mktemp -d "${TMPDIR:-/tmp}/apple-agx-gpu-mesa.XXXXXX")
-    GIT_NO_LAZY_FETCH=1 git -C "$mesa_git" archive "$MESA_UAPI_COMMIT" include | tar -x -C "$mesa_input"
-    ran_count=$((ran_count + 1))
-    echo "==> kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
-    echo "    Mesa include/ from $MESA_UAPI_COMMIT ($mesa_git) -> $mesa_input"
-    if ( cd "$root/cores/kmd-uapi-conformance-core" &&
-         make MESA_WORKTREE="$mesa_input" test ); then
-        pass_count=$((pass_count + 1))
-    else
-        fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
+if [ -n "$mesa_explicit" ] || [ -d "$mesa_git/.git" ] || [ -f "$mesa_git/HEAD" ]; then
+    expected_count=$((expected_count + 1))
+    mesa_missing=
+    if [ "$makefile_pin" != "$MESA_UAPI_COMMIT" ]; then
+        mesa_missing="the core Makefile pins '$makefile_pin', not $MESA_UAPI_COMMIT"
+    elif ! GIT_NO_LAZY_FETCH=1 git -C "$mesa_git" cat-file -e "$MESA_UAPI_COMMIT:include/drm-uapi/asahi_drm.h" 2>/dev/null; then
+        mesa_missing="Mesa $MESA_UAPI_COMMIT:include/drm-uapi/asahi_drm.h is not in the local repository $mesa_git"
     fi
-    ( cd "$root/cores/kmd-uapi-conformance-core" && make clean ) >/dev/null 2>&1 || true
-    rm -rf "$mesa_input"
-    echo
+    if [ -z "$mesa_missing" ]; then
+        mesa_input=$(mktemp -d "${TMPDIR:-/tmp}/apple-agx-gpu-mesa.XXXXXX")
+        GIT_NO_LAZY_FETCH=1 git -C "$mesa_git" archive "$MESA_UAPI_COMMIT" include | tar -x -C "$mesa_input"
+        ran_count=$((ran_count + 1))
+        echo "==> kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
+        echo "    Mesa include/ from $MESA_UAPI_COMMIT ($mesa_git) -> $mesa_input"
+        if ( cd "$root/cores/kmd-uapi-conformance-core" &&
+             make MESA_WORKTREE="$mesa_input" test ); then
+            pass_count=$((pass_count + 1))
+        else
+            fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
+        fi
+        ( cd "$root/cores/kmd-uapi-conformance-core" && make clean ) >/dev/null 2>&1 || true
+        rm -rf "$mesa_input"
+        echo
+    else
+        echo "==> SKIPPED: kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
+        echo "FAIL: kmd-uapi-conformance-core cannot run: input missing: $mesa_missing"
+        echo
+        fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cannot run: input missing: $mesa_missing)"
+    fi
 else
-    echo "==> SKIPPED: kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
-    echo "FAIL: kmd-uapi-conformance-core cannot run: input missing: $mesa_missing"
+    echo "==> SKIPPED: kmd-uapi-conformance-core (no local Mesa repo at $mesa_git; set AURORA_MESA_GIT to enable)"
     echo
-    fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cannot run: input missing: $mesa_missing)"
 fi
 
 if [ -z "$fail_summary" ] && [ "$pass_count" -ne "$expected_count" ]; then

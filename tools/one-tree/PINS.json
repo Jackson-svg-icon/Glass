@@ -1,11 +1,11 @@
 {
   "schema": "j813-one-tree-pins-v1",
-  "note": "Everything tools/one-tree/build-package.py builds from that is not in this tree. Paths are after the 2026-11-21 workspace moves (common/MOVES-20261121.tsv, then j813/records/MOVES-j813-20261121.tsv). A change here is a commit of this tree; the package manifest records the pins it was built with.",
+  "note": "External inputs consumed by tools/one-tree/build-package.py. Paths are placeholders overridden via local environment/CLI flags; the package manifest records the exact pins used for a build.",
   "work_dir": "/path/to/aurora-silicon/j813/work/one-tree/work",
   "mesa": {
     "repository": "/path/to/aurora-silicon/j813/repos/mesa",
-    "note": "The build reads only this repository's objects at `commit`, by hermetic git: no Mesa checkout is an input of any kind. build-package.py builds from a fresh detached worktree of the commit that it makes in the work folder (WORK/mesa-source); build-native-tools.py archives the commit from the repository. (The shared checkout this entry used to name as `worktree` was dropped on 2026-11-21: nothing reads it.)",
-    "branch": "codex/j813-mesa-v6-bigstack",
+    "note": "The build reads only this repository's objects at `commit`, by hermetic git: build-package.py builds from a fresh detached worktree of the commit under WORK/mesa-source; build-native-tools.py archives the commit from the repository.",
+    "branch": "aurora-j813-mesa",
     "commit": "f91e3d9d92752d73ba8d6e151c836be18ee953e3"
   },
   "dxvk": {
@@ -42,7 +42,7 @@
       "what": "the retired pinned set (its tools.txt), generated on Linux from Mesa 694afb7fdb9; kept on disk, not read by the build",
       "path": "/path/to/aurora-silicon/j813/build/vulkan/libagx-pin-694afb7",
       "sha256sums": "d904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f",
-      "builder": "lima-j873-builder, Linux 7.0.0-42-generic aarch64",
+      "builder": "linux-aarch64-builder, Linux 7.0.0-42-generic aarch64",
       "llvm": "21.1.8",
       "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
       "llvmspirvlib": "21.1.5 (libllvmspirvlib-21-dev; pkg-config 21.1.0.0)",
@@ -54,7 +54,7 @@
   "toolchains": "/path/to/aurora-silicon/j813/build/toolchains",
   "asahi_workspace": "/path/to/asahi-workspace",
   "release_tool": {
-    "path": "/path/to/worktree/aura-internal/build/windows-hardware/unified-j813-package-01/host/uj813p01_r9b.py",
+    "path": "/path/to/aurora-release-tool/uj813p01_r9b.py",
     "sha256": "e5238fe5da6cfd1eb5e5ae9b4ae873296565b9f007be5f717d4dd4830ecffb35"
   },
   "rg": "rg",
@@ -85,7 +85,7 @@
   },
   "meson_note": "meson is the Meson both Mesa builds run (build-windows.sh, build-native-tools.py: TOOLCHAINS/mesa-venv/bin/meson, resolving to Homebrew's entry script); meson_python is the interpreter its first line names and meson_python_framework the Python library that interpreter loads. build-package.py checks the entry script's interpreter line names meson_python and that `meson --version` is meson_version. The mesonbuild package the script imports is held by meson_version and the versioned Cellar path only; the tools' other loaded libraries are not pinned.",
   "meson_version": "1.12.1",
-  "tools_sha256_note": "The sha256 of each tools entry's resolved file, and as rg of the rg shim's target (rg above); build-package.py stops before building on any difference, a missing pin or a pin without a tool, so a tool change is a commit here. The tools entries' values were taken 2026-11-21 from the run-3668598-1 package manifest (its `tools`) and checked equal to the files on disk before pinning; rg was hashed from the file on disk on 2026-11-21 (no earlier record; the path names the Claude app version 2.1.326 that run-3668598-1 used). meson, meson_python and meson_python_framework were hashed from the files on disk on 2026-11-21 (no earlier record of their bytes; each resolved file was made and last changed before run-1, the last package, and `meson --version` is the 1.12.1 its manifest records).",
+  "tools_sha256_note": "The sha256 of each resolved tool binary listed in `tools` (and `rg` above); build-package.py verifies every tool hash before building so toolchain drift requires an explicit pin update.",
   "tools_sha256": {
     "clang_cl": "9d0a3f7f8ddaf3f6d8a633f7d06b2edb515e78c1929ac9edaf95f9930d8aec86",
     "lld_link": "030cb3e4e93f36334617651e5ce97ef7ff6417986228786069b4fd63e69aa771",

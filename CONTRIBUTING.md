@@ -17,13 +17,13 @@ before opening a new bug report or pull request.
    `*.dylib`, `*.so`). Hardware that needs per-machine calibration or vendor
    firmware must load user-extracted files from disk at runtime.
 3. **SPDX headers and notices.** Every source file must carry an
-   `SPDX-License-Identifier:` header (typically `MIT` for new Windows drivers
-   and tools; preserve `GPL-2.0-only` or `Apache-2.0` where applicable). Record
-   any imported or adapted upstream code in `LICENSES.md`.
+   `SPDX-License-Identifier:` header (`MIT` for Borealis drivers and tools;
+   preserve dual-license or `Apache-2.0` headers where applicable). Record any
+   imported or adapted upstream code in `LICENSES.md`.
 4. **No hardcoded personal paths.** Build scripts and tools must accept
    environment variables (`AURORA_ASAHI_WORKSPACE`, `WDK_ROOT`, `SDK_ROOT`,
-   `OUT_DIR`, etc.) or repo-relative paths rather than local `/Users/...` or
-   machine-specific directories.
+   `OUT_DIR`, etc.) or repo-relative paths rather than local `/Users/<you>/...`
+   or machine-specific directories.
 5. **Hardware behavior over macOS symbol names.** Describe observed hardware
    registers, protocol formats, and specifications in code and comments rather
    than internal macOS class/method names.

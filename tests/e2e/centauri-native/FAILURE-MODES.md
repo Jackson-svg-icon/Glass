@@ -1,7 +1,7 @@
 # Native connect (Windows-run handshake): ways it can fail
 
-Written before the code, 2026-11-17. Design authority:
-`j813/j813-linux/N1-NATIVE-DRIVER-SPEC.md`. Each entry names the failure and
+Written before the code, 2026-11-17. Design authority: Centauri native ACI
+driver contract. Each entry names the failure and
 what the end-to-end run must show. "Record" means a fixed-size registry
 diagnostic record that holds counts, lengths, indices, cipher identifiers and
 status codes only: never frame contents, never key bytes.

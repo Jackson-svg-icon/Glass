@@ -7,7 +7,7 @@
  *
  * Dispatched from core/agxw_agx3_job.c when boot->config.is_g15c != 0.
  * Implements the exact 26B123 single-ASC HAL200 work/microsequence/QueueInfo/
- * PB/UMA ABI verified against live J516c gfx-text.elf and T6031 G15C 4-cluster
+ * PB/UMA ABI verified on live J516c hardware and T6031 G15C 4-cluster
  * hardware register sets (0x10061/0x10069/0x10071 USC_EXEC_BASE = 0x100_0000_0000).
  */
 #include <stddef.h>

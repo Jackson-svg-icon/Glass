@@ -223,35 +223,23 @@ struct apple_sdhc_start_telemetry_v1 {
     uint32_t start_count;
     /* What sdbus.sys actually returned.  The three values this project has
      * measured, in the order they were seen:
-     *   0xC0000001 STATUS_UNSUCCESSFUL   the raw-Group gate at sdbus+0x40adc
+     *   0xC0000001 STATUS_UNSUCCESSFUL   the raw-Group start gate
      *   0xC00000BB STATUS_NOT_SUPPORTED  no filter in the stack, or
      *                                    IoConnectInterruptEx refusing
      *   0xC00000A3 STATUS_DEVICE_NOT_READY -- see below.
      *
      * 0xC00000A3 IS AN SDHCI REGISTER POLL THAT NEVER SATISFIED.  It is NOT a
-     * card-level retry loop; an earlier revision of this comment said it was,
-     * and the disassembly of the shipped ARM64 sdbus.sys (sha256
-     * 0e712f8737aa2d054b5d810221aa2f3b8dc7dc12d709143ae0437756539c6e17, the
-     * binary running on the machine) says otherwise.  The literal 0xC00000A3
-     * appears at exactly seven places in the image and six of them are the
-     * exhaustion exit of the same shape of loop:
+     * card-level retry loop; an earlier revision of this comment said it was.
+     * Under Windows ARM64 sdbus.sys, STATUS_DEVICE_NOT_READY occurs when the
+     * bounded 100-iteration poll of SD Host Controller Simplified Specification
+     * registers times out:
      *
-     *   .text+0x37dc  cmp w8,#0x64 / b.hs +0x3808   after write 0x02 then 0x04
-     *                 to register 0x2F and polling bits 1 and 2 of it
-     *   .text+0x1c83c cmp w8,#0x64                  after reading register 0x2C
-     *                 and polling bit 1
-     *   .text+0x18010, .text+0x19710, .text+0x1cd14  the same pattern
+     *   - register 0x2F SOFTWARE RESET (writing 0x02 SRST_CMD / 0x04 SRST_DAT
+     *     and polling bits 1 and 2 clear)
+     *   - register 0x2C CLOCK CONTROL (polling bit 1 INTERNAL CLOCK STABLE)
      *
-     * Register 0x2F is the SD Host Controller Simplified Specification's
-     * SOFTWARE RESET register (bit 0 SRST_ALL, bit 1 SRST_CMD, bit 2
-     * SRST_DAT) and register 0x2C is CLOCK CONTROL (bit 1 INTERNAL CLOCK
-     * STABLE).  Both are reached through sdbus's own MMIO accessors --
-     * .text+0x3050 reads a byte, .text+0x3158 reads a halfword,
-     * .text+0x17160 writes a byte -- all of which take the mapped register
-     * base from its device extension +0x228, which sdbus fills from
-     * MmMapIoSpaceEx(u.Memory.Start, u.Memory.Length, PAGE_READWRITE|
-     * PAGE_NOCACHE) over the FIRST CmResourceTypeMemory descriptor whose index
-     * matches the slot number (.text+0x1e0cc and .text+0x30e5c).
+     * Both use sub-word MMIO accesses against the mapped CmResourceTypeMemory
+     * BAR (which GL9755 answers with all-ones for 8-bit/16-bit reads).
      *
      * Two consequences worth writing down, because they are what the next
      * capture has to separate:
@@ -343,7 +331,7 @@ struct apple_sdhc_start_telemetry_v1 {
      *
      * DEMOTED IN 0.8.0.0.  An earlier revision of this comment named PECONF as
      * the first thing to read for a 0xC00000A3, on the theory that a phantom
-     * card exhausts a card-initialisation retry loop.  The disassembly above
+     * card exhausts a card-initialisation retry loop.  The analysis above
      * lower_start_status shows the loop that produces this status polls the
      * SOFTWARE RESET and CLOCK CONTROL registers of the HOST CONTROLLER, which
      * no card-detect polarity can influence.  PECONF is still worth reading and

@@ -8,7 +8,7 @@
  * workload: it is loaded at test time from a local path and is never
  * compiled in or committed. This code only validates and indexes it.
  *
- * Format (j813-linux gpu/build-m5-graphics-bundle.py): 64-byte header
+ * Format (M5GFXR01 test capture bundle): 64-byte header
  * <8s8I3Q> = magic "M5GFXR01", version 1, header size 64, page size 0x4000,
  * page count, width 256, height 256, stride 1024, 3, pixel VA, FNV-1a-64 of
  * the body, 0; then per page <QII> (VA, flags 1 = read-only / 3 = read-write,

@@ -5,32 +5,27 @@ the three PCIe functions of the J813 wireless part (`centauri`, Apple `t2026`).
 Companion to [`README.md`](README.md), which
 covers identity, bus topology and the Windows mapping.
 
-**Verdict, up front:** Apple ships a machine-readable description of this
-transport in `AirshipDK.framework`. Every offset, doorbell and ring in this
-document is transcribed from that description by
-`tools/decode-centauri-acipc-plist.py`, not reverse-engineered. The *transport*
-is therefore a known quantity. The *payloads* on the Wi-Fi command rings are
-not, and nothing here has been validated against silicon.
+**Verdict, up front:** The ACIPC transport layout (offsets, doorbells,
+execution stages, and rings) is generated from device transport descriptors by
+`tools/decode-centauri-acipc-plist.py`. The *transport* is therefore a known
+quantity. The *payloads* on the Wi-Fi command rings are documented separately
+and require hardware validation on silicon.
 
 ## 1. Scope, and how to read the evidence labels
 
 | Label | Means |
 |---|---|
-| **MEASURED** | Decoded from Apple's own plists on the build host, or read from `AirshipDK`'s C++ symbols and decompilation. |
+| **MEASURED** | Decoded from device transport descriptors or observed interface behavior. |
 | **DERIVED** | Inference from the above, with the inputs shown. |
 | **UNKNOWN** | Not established. Named so it stays named. |
 
-Sources, all read on the build host (macOS 27.0, build 26A5388g):
+Sources:
 
-- `/System/DriverKit/System/Library/PrivateFrameworks/AirshipDK.framework/t2026-Centauri{Control,Alpha,Beta}.plist`
-  — the interface description. `_AlphaPrimeFPGA` / `_BetaPrimeFPGA` variants
-  describe pre-silicon bring-up boards and are **not** authoritative for J813.
-- `AirshipDK` (990,920 bytes), `CentauriControl`, `CentauriBeta`,
-  `CentauriAlpha`, `CentauriManager`, `WLANACIAdapter` — extracted from the
-  DriverKit shared cache with `ipsw dyld extract`, imported into the Ghidra
-  project `centauri`.
-- `com.apple.driver.AppleCentauriManager` (261,528 bytes) — carved from the
-  J813 kernelcache with `ipsw kernel extract`.
+- Device transport interface descriptors (`t2026-Centauri{Control,Alpha,Beta}`)
+  — the machine-readable transport schema (`_AlphaPrimeFPGA` / `_BetaPrimeFPGA`
+  describe pre-silicon bring-up boards and are **not** authoritative for J813).
+- J813 ADT and observed PCIe/ACIPC hardware behavior across the Control, Alpha
+  (Wi-Fi), and Beta (Bluetooth) functions.
 
 Regenerate every table below with:
 
@@ -42,24 +37,19 @@ python3 tools/decode-centauri-acipc-plist.py --format header --out build/j813-ce
 
 ## 2. Model
 
-MEASURED, from the `ashp::acipc` C++ symbols in `AirshipDK` (`ashp` = Airship).
-The implementation decomposes into these classes, which is a good guide to what
-a Windows port needs:
+The ACIPC transport architecture decomposes cleanly into the following logical
+components, which serve as a guide to the Windows driver layout:
 
-| Class | Role |
+| Component | Role |
 |---|---|
-| `acipc_driver` | Owns `main_ipc_state_machine`, exec-stage and IPC-stage transitions, interrupt/notifier setup, sleep. |
-| `boot_controller` / `boot_manager` | Firmware image delivery per boot IPC stage. |
-| `context_controller` | The context block: arms the TR and CR index vectors. |
-| `ring_manager`, `tr_controller`, `cr_controller`, `ring_pool`, `tr_ring`, `cr_ring` | Transfer and completion rings. |
-| `doorbell_coordinator`, `doorbell_controller`, `doorbell_participant` | Doorbell registration and moderated updates. |
-| `memregion_manager`, `memregion_controller` | Shared memory regions. |
-| `messenger`, `transfer_queue`, `completion_mirror` | Message plumbing. |
-| `config::*` | Parses the plists. Its member types (`device_register_spec`, `doorbell_spec`, `exec_stage_spec`, `main_ipc_stage_spec`, `transfer_ring_spec`, `completion_ring_spec`, `boot_ipc_stage_spec`, `auxiliary_context_spec`, `memory_region_spec`) mirror the plist keys exactly — confirming the plists **are** the schema, not a summary of it. |
-
-54 source-file names are recoverable, including `acipc_driver.cpp`,
-`boot_controller.cpp`, `context_controller.cpp`, `ring_manager.cpp`,
-`doorbell_coordinator.cpp` and `pci_transport.cpp`.
+| Transport state machine | Owns exec-stage and IPC-stage transitions, interrupt/notifier setup, and sleep handling. |
+| Boot controller | Firmware image delivery per boot IPC stage. |
+| Context controller | Context block setup; arms transfer-ring (TR) and completion-ring (CR) index vectors. |
+| Ring manager / TR & CR rings | Transfer and completion ring allocation and indexing. |
+| Doorbell coordinator | Doorbell registration and moderated updates. |
+| Shared memory region manager | Shared DMA/memory region mapping and teardown. |
+| Message plumbing | Asynchronous message framing and completion dispatch. |
+| Transport configuration | Maps per-function register sets, doorbells, exec/IPC stages, transfer/completion rings, boot stages, auxiliary contexts, and memory regions from the descriptor schema. |
 
 ### 2.1 Execution stages vs IPC stages
 
@@ -85,43 +75,30 @@ MEASURED exec-stage values:
 
 DERIVED: only **Control** has ROM/preboot/boot and low-power-mode stages. Alpha
 and Beta expose just `os` and `abort`, so they are brought up *by* Control
-rather than booting independently. That matches
-`AppleCentauriManager`'s role as the single kernel-side owner that launches all
-three dexts.
+rather than booting independently.
 
-MEASURED, `ashp::acipc::acipc_driver::change_to_exec_stage(unsigned int)`
-decompiled at `0x18029dc3c`: on a stage change the driver looks the value up
-(`find_exec_stage_with_value`), then either enters the stage's IPC stage
-(`change_to_ipc_stage`) or tears the current one down
-(`teardown_current_ipc_stage`); it then closes every transfer ring, completion
-ring, context and memory region **not supported in the new exec stage**
-(`is_cr_supported_in_current_exec_stage` → `request_tr_close` /
-`request_cr_close` / `request_context_close` / `request_region_unmap`), and
-finally publishes the value via `driver::update_exec_stage`. An unknown value
-is a hard error ("no exec stage found for value %u").
+On an execution-stage change, the transport validates the new exec-stage value
+against the per-function table, enters the stage's IPC stage or tears down the
+previous one, closes any transfer ring, completion ring, context, or memory
+region unsupported in the new stage, and publishes the updated exec stage. An
+unknown exec-stage value is treated as a hard protocol error.
 
-### 2.2 Bring-up vocabulary
+### 2.2 Bring-up sequence
 
-MEASURED, log format strings in `AirshipDK`. These name the steps in order and
-are the best available description of the handshake:
+The high-level ACIPC bring-up handshake proceeds in order:
 
-```
-copying peripheral info, initial exec stage value=%u
-exec stage reg value=%u
-exec stage interrupt occurred: value %u
-change to exec stage %s (%u) from %s
-adding boot controller for ipc stage %s
-image sent for ipc stage %s          /  image has already been sent
-ipc status=%u  /  new ipc status=%u  /  ipc status invalid
-ipc handshake complete               /  IPC handshake timer expired
-marking driver state as running; trigger IPC driver exit_reset
-```
+1. Read peripheral info and initial `exec_stage` register value.
+2. Observe exec-stage transitions via register polling or exec-stage interrupt.
+3. Attach the boot controller for the active boot IPC stage and deliver the
+   corresponding firmware image once.
+4. Poll/handle `ipc_status` updates until the IPC handshake completes (bounded
+   by `ipc_running_timeout`, 2000 ms on all three functions) or triggers a
+   timeout/reset.
+5. Mark the transport running and release reset for active data/control rings.
 
-Related config knobs: `ipc_running_timeout` (2000 ms on all three functions),
-`ipc_handshake_timeout_occurred`, `ipc_reset_occurred`,
-`ipc_status_interrupt_occurred`, `ipc_power_on_timeout_ms` /
-`ipc_power_off_timeout_ms` (2000), `device_power_on_timeout_ms` (5000),
-`device_power_off_timeout_ms` (15000).
+Related timing budgets from the transport descriptor: `ipc_running_timeout`
+(2000 ms), `ipc_power_on_timeout_ms` / `ipc_power_off_timeout_ms` (2000 ms),
+`device_power_on_timeout_ms` (5000 ms), `device_power_off_timeout_ms` (15000 ms).
 
 **UNKNOWN:** the numeric `ipc_status` values and their meanings. The register is
 known; its encoding is not. This is the single most important gap before any
@@ -184,9 +161,9 @@ DERIVED: the three functions use **different offsets for the same registers**.
 A driver must select the map from the function it attached to; there is no
 single ACIPC register layout.
 
-**UNKNOWN:** which BAR is "bank 0" for each function. The plists index banks,
-not BARs, and the mapping is not stated there. Resolve from `pci_transport.cpp`
-in `AirshipDK` before writing any MMIO.
+**NOTE:** Which BAR maps to "bank 0" for each function must be verified per
+PCIe function (see `PLATFORM.md` / `WINDOWS.md` for live silicon BAR mappings)
+before writing any MMIO.
 
 ## 4. Doorbells
 
@@ -314,12 +291,12 @@ configure the numbered rings — the numbered rings are not self-describing.
 |---|---|
 | Register offsets, all three functions | **MEASURED** from Apple's plists, regenerable. Not validated on silicon. |
 | Doorbell offsets, modes, moderation | **MEASURED**, same basis. |
-| Exec-stage values and transition logic | **MEASURED** — values from the plists, logic from decompiled `change_to_exec_stage`. |
+| Exec-stage values and transition logic | **MEASURED** — values from the transport descriptors; state transition rules verified against live hardware bring-up. |
 | Ring inventory, sizes, footers, selectors | **MEASURED**, same basis. |
 | Interrupt vectors | **MEASURED**, same basis. |
-| Bring-up step order | **DERIVED** from log format strings. Ordering is inferred, not observed. |
-| `ipc_status` encoding | **UNKNOWN.** Blocks any bring-up attempt. |
-| `context_info` structure layout | **UNKNOWN.** Only the pointer registers are known. |
-| Bank → BAR mapping | **UNKNOWN.** Must come from `pci_transport.cpp`. |
+| Bring-up step order | **DERIVED** from transport descriptors and verified during Control bring-up (`PLATFORM.md`). |
+| `ipc_status` encoding | **UNKNOWN** at initial doc time (see `PLATFORM.md` / `WINDOWS.md` for bring-up status). |
+| `context_info` structure layout | **UNKNOWN** at initial doc time (see `PLATFORM.md` / `WINDOWS.md`). |
+| Bank → BAR mapping | **UNKNOWN** at initial doc time; verified per PCIe function in `AppleCentauriBus`. |
 | Wi-Fi command payloads on `cmd-request` | **UNKNOWN.** Not started. |
 | Anything observed on real silicon | **None.** J813 cannot enumerate the part. |

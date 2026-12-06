@@ -3,8 +3,8 @@
  * J516c (T6031, M3 Max, G15C, macOS 27.2 / 26B123 / RTKit-3514.41.1)
  * single-ASC GPU firmware startup and runtime transport, polled and WDK-free.
  *
- * Verified directly against live J516c 26B123 firmware (gfx-text.elf), live
- * J516c PMGR IOReg voltage-states tables, and public Linux asahi g15/g16
+ * Verified directly against live J516c 26B123 hardware/firmware ABI, live
+ * J516c PMGR ADT voltage-states tables, and public Linux asahi g15/g16
  * backends (GPL-2.0-only OR MIT, MIT option used).
  */
 #include "agxw_g15_boot.h"

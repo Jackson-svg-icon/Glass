@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT — Windows overlay */
+/* SPDX-License-Identifier: MIT */
+/* Windows overlay */
 /*
  * Shadow of MESA/include/drm-uapi/drm.h (honeykrisp-h1-execution.md SS5.3).
  * Unlike drm-uapi/asahi_drm.h (sibling in this dir), this shadow does NOT

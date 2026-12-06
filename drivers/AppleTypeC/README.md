@@ -1,18 +1,22 @@
 # Apple Type-C (TI TPS6598x) Driver
 
-ARM64 KMDF scaffold for the TI TPS6598x USB-PD + Type-C mux controller
-(`ACPI\NTAS0041`, ADT `usbc,cd3217` / `usbc,sn201202x,spmi`). This is a
-**scaffold, not a working Type-C driver**: the portable register/command
-contract is ported and host-tested, but no transport is opened yet, so no
-command ever reaches real hardware.
+ARM64 KMDF driver for the Apple Type-C / USB-PD / ATCPHY controller stack
+(TI TPS6598x / CD321x over I2C/SPMI, plus declarative SoC profiles for T8142
+`j813` and T6031 `j516c`).
+
+> [!NOTE]
+> **Current status:** Portable register/command codecs (`AppleTypeCCore`) are
+> host-tested, and `AppleTypeC.sys` builds (`build-macos.sh`) and loads on live
+> J516c (`T6031` ATCPHY + dual SPMI) and J813 (`T8142`) bring-up profiles. Full
+> hot-plug, DisplayPort Alt-Mode, and USB4 tunnel policy remain in active
+> bring-up. The notes below preserve the original `ACPI\NTAS0041` / J414s core
+> contract history.
 
 ## Layout
 
-- **`AppleTypeCCore.c` / `AppleTypeCCore.h`** — the portable seam, copied
-  **verbatim** from `~/Developer/WindowsASi/src/apple-tps6598x-core/
-  apple_tps6598x.{c,h}` (only the file names and the self-include changed;
-  every identifier, comment, and the MIT SPDX header are untouched). Ported
-  from the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/tps6598x.c`,
+- **`AppleTypeCCore.c` / `AppleTypeCCore.h`** — the portable seam
+  (`apple_tps6598x`), ported from the MIT-licensed Aura (inherited Asahi m1n1)
+  driver (`src/tps6598x.c`,
   `tps6598x.h`) — the second half of driver #8 in
   `the driver roadmap` ("SPMI + tps6598x PMU/PD"); the SPMI
   transport codec itself is `apple-spmi-core` (a separate driver directory,

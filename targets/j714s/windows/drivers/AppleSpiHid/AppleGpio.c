@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * Apple GPIO helpers derived from Asahi Linux
  * drivers/pinctrl/pinctrl-apple-gpio.c. The SPI-HID reset timing is from

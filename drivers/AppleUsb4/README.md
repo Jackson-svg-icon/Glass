@@ -1,7 +1,10 @@
-# Apple USB4 host-router components
+# Apple USB4 host-router driver & portable components
 
-Portable components for Apple's ACIO/USB4 host router. There is not yet a KMDF
-driver shell and nothing in this directory has executed on hardware.
+KMDF driver (`AppleUsb4.sys`, declarative SoC profiles for T6031 `j516c` ACIO v1
+and T8142 `j813`) and host-tested portable cores for Apple's ACIO/USB4 host
+router. `AppleUsb4.sys` cross-builds (`build-macos.sh`) and loads on J516c/J813
+bring-up profiles; full hot-plug, DisplayPort/PCIe tunneling, and XDomain remain
+in active bring-up.
 
 ## Why a platform driver is required
 

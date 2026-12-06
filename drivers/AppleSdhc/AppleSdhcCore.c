@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Raw-interrupt-descriptor rewrite policy.  See AppleSdhcCore.h for the
- * disassembly that motivates every branch here.
+ * PnP/sdbus start-gate contract that motivates every branch here.
  *
  * All multi-byte accesses go through the little-endian byte helpers below
  * rather than through a cast to uint16_t/uint32_t.  Two reasons: the host
@@ -330,9 +330,8 @@ int ntasi_sdhc_revert_group_rewrite(
 }
 
 /* ==========================================================================
- * TRANSLATED affinity narrowing.  See AppleSdhcCore.h for the ntoskrnl
- * disassembly that makes IntPartIsInterruptSteerable's "mask == all CPUs" test
- * the thing that has to stop being true.
+ * TRANSLATED affinity narrowing.  See AppleSdhcCore.h for the Windows
+ * interrupt-steering contract that motivates narrowing away from all CPUs.
  * ========================================================================== */
 
 /*

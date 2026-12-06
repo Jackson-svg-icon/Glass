@@ -1,6 +1,9 @@
 MIT License
 
+Copyright Aurora Silicon Contributors
 Copyright The Asahi Linux Contributors
+Copyright 2021 Alyssa Rosenzweig
+Copyright 2026 Turing Software LLC
 
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of this software and associated documentation files (the
