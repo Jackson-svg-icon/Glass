@@ -14,6 +14,7 @@ out=${OUT_DIR:-$project_dir/build/aurora-control}
 mkdir -p "$out"
 
 "$cc" -O2 -Wall -Wextra -Werror -municode -mwindows \
+    -I"$project_dir/include" \
     "$app_dir/AuroraControl.c" \
     -lcomctl32 -lsetupapi -ldwmapi -lshell32 -lgdi32 -luser32 \
     -o "$out/AuroraControl.exe"
