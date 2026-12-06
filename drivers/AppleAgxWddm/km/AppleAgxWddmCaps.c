@@ -11,7 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_scheduler_notification.h"
 
 static uint32_t AgxwDiagRead32(_In_ volatile LONG *Value)
@@ -484,7 +484,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
      * GPU pool is initialized; otherwise keep 1 segment (aperture only) for
      * 16-resource backwards compatibility. */
     {
-        BOOLEAN g17 = AgxwUsesG17Backend(Adapter);
+        BOOLEAN g17 = AgxwUsesAgx3Backend(Adapter);
         BOOLEAN g17Local = AgxwG17LocalPoolReady(Adapter);
         BOOLEAN g17UmaReportedLocal =
             (g17 && !g17Local && Adapter->UmaDedicatedVramSize != 0u);
@@ -533,7 +533,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
          * 0.44.0.0: on J813 unified display owner, direct-scanout primaries are
          * backed directly by G17PrimaryPool pages in DISP0 SID0 DART with zero
          * per-frame CPU copies, so advertise DirectFlip on Segment 1. */
-        seg->Flags.DirectFlip = (!g17 || AgxwIsJ813UnifiedOwner(Adapter)) ? 1 : 0;
+        seg->Flags.DirectFlip = (!g17 || AgxwIsUnifiedOwner(Adapter)) ? 1 : 0;
         /* VidMm may select its 64 KiB leaf format only when both allocation
          * alignment/size and the resident segment advertise this capability. */
         seg->Flags.Use64KBPages = 1;
@@ -555,7 +555,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
             seg->Flags.NonLocalBudgetGroup = 0;
             /* No scanout on the render-only adapter (Basic Display keeps it);
              * unified J813/J516c still owns scanout in Pure UMA. */
-            seg->Flags.DirectFlip = AgxwIsJ813UnifiedOwner(Adapter) ? 1 : 0;
+            seg->Flags.DirectFlip = AgxwIsUnifiedOwner(Adapter) ? 1 : 0;
             if (g17UmaReportedLocal) {
                 local = (DXGK_SEGMENTDESCRIPTOR4 *)(
                     suppliedDescriptors +
@@ -592,9 +592,9 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
             uint64_t poolBase = Adapter->BackingPoolPartition.vidmm_local_base;
             uint64_t poolSize = Adapter->BackingPoolPartition.vidmm_local_size;
 
-            if (poolSize < AGXW_J813_LOCAL_POOL_MIN_SIZE ||
-                poolSize > AGXW_J813_LOCAL_POOL_MAX_SIZE ||
-                ((poolBase | poolSize) & (AGXW_J813_LOCAL_POOL_ALIGN - 1u)) != 0u ||
+            if (poolSize < AGXW_UNIFIED_LOCAL_POOL_MIN_SIZE ||
+                poolSize > AGXW_UNIFIED_LOCAL_POOL_MAX_SIZE ||
+                ((poolBase | poolSize) & (AGXW_UNIFIED_LOCAL_POOL_ALIGN - 1u)) != 0u ||
                 poolBase > (uint64_t)MAXLONGLONG ||
                 poolSize > (uint64_t)MAXSIZE_T) {
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -673,7 +673,7 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     uint32_t expectedVariant;
 
     RtlZeroMemory(Output, sizeof(*Output));
-    if (!AgxwIsJ813UnifiedOwner(Adapter))
+    if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_NOT_SUPPORTED;
     isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
     completionOk = isJ516c
@@ -725,7 +725,7 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         struct agxw_paging_diagnostics *diagnosticsOutput =
             (struct agxw_paging_diagnostics *)Query->pOutputData;
 
-        if (Adapter->Started && AgxwUsesG17Backend(Adapter) &&
+        if (Adapter->Started && AgxwUsesAgx3Backend(Adapter) &&
             KeGetCurrentIrql() == PASSIVE_LEVEL) {
             AgxwG17DiagFlushToRegistry(Adapter);
         }
@@ -4394,7 +4394,7 @@ static NTSTATUS AgxwQueryNodePerfData(
     }
     data = (struct agxw_node_perfdata_wire *)Query->pOutputData;
     RtlZeroMemory(data, Query->OutputDataSize);
-    if (AgxwUsesG17Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
+    if (AgxwUsesAgx3Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
         data->Frequency = (ULONGLONG)perf.freq_mhz * 1000000ULL;
         data->MaxFrequency = (ULONGLONG)(perf.max_freq_mhz ? perf.max_freq_mhz : 1578u) * 1000000ULL;
         data->MaxFrequencyOC = data->MaxFrequency;
@@ -4424,7 +4424,7 @@ static NTSTATUS AgxwQueryAdapterPerfData(
     }
     data = (struct agxw_adapter_perfdata_wire *)Query->pOutputData;
     RtlZeroMemory(data, Query->OutputDataSize);
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         if (AgxwG17SessionReadPerf(Adapter, &perf) && perf.gpu_power_mw > 0u) {
             /* DXGK_ADAPTER_PERFDATA.Power is in tenths of a Watt (0.1 W). */
             data->Power = (perf.gpu_power_mw + 50u) / 100u;
@@ -4454,7 +4454,7 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
     }
     caps = (struct agxw_adapter_perfdata_caps_wire *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         caps->MaxFanRPM = AgxwG17RenderSmcMaxFanRpm(Adapter);
         caps->TemperatureMax = 1100u;     /* 110.0 C */
         caps->TemperatureWarning = 930u;  /* 93.0 C */
@@ -4566,7 +4566,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
      * abandons still shows how far its queries got. A repeated pair is only
      * counted (query_call_count above): dxgkrnl repeats its interval queries
      * many times a second (0.20.3.0 U2b). */
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         firstPair = AgxwG17RenderJournalQueryFirst(
             Adapter, (ULONG)Query->Type, (LONG)status);
         if (firstPair) {

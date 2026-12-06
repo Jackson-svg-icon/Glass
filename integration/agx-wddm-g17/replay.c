@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end owned graph -> real kernel mapper -> actual UAT walk -> cleanup. */
-#include "agxw_g17_graph.h"
+#include "agxw_agx3_graph.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>

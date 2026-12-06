@@ -105,7 +105,7 @@ static unsigned fills(void) { return M.fills; }
 static int no_scanned_slot_written(void) { return M.fills_into_current == 0 && M.fills_into_pending == 0; }
 
 /* The fix's per-present copy record, as the driver wrote it to its key. */
-static int record(struct agxw_j813_snapshot_copy_v1 *r)
+static int record(struct agxw_unified_snapshot_copy_v1 *r)
 {
     ULONG size = 0;
     const uint8_t *d = model_reg("AgxwSnapshotCopyV1", &size);
@@ -113,13 +113,13 @@ static int record(struct agxw_j813_snapshot_copy_v1 *r)
     if (d == NULL || size != sizeof(*r))
         return 0;
     memcpy(r, d, sizeof(*r));
-    return r->magic == AGXW_J813_SNAPSHOT_COPY_MAGIC;
+    return r->magic == AGXW_UNIFIED_SNAPSHOT_COPY_MAGIC;
 }
 
 static void case_record_counts(void)
 {
     MODEL_ALLOC *p = new_primary();
-    struct agxw_j813_snapshot_copy_v1 r;
+    struct agxw_unified_snapshot_copy_v1 r;
     for (unsigned i = 1; i <= 6; i++) {
         if (i == 6)
             settle(1100000); /* past the once-a-second flush */
@@ -175,7 +175,7 @@ static void case_origin_counts(void)
 {
     static const int flip[7] = {1, 0, 0, 1, 0, 1, 0}; /* three set-address flips, four blt re-presents */
     MODEL_ALLOC *p = new_primary();
-    struct agxw_j813_snapshot_copy_v1 r;
+    struct agxw_unified_snapshot_copy_v1 r;
     unsigned shown_ok = 0;
     ULONG size = 0, vsize = 0;
     CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
@@ -209,7 +209,7 @@ static void case_origin_counts(void)
 static void case_origin_flush_with_v1(void)
 {
     MODEL_ALLOC *p = new_primary();
-    struct agxw_j813_snapshot_copy_v1 r;
+    struct agxw_unified_snapshot_copy_v1 r;
     ULONG size = 0;
     (void)blt(p, 0x5d000001u);
     settle(20000);
@@ -623,7 +623,7 @@ static void case_blt_after_04(void) { blt_after(0x04u); }
 static void case_blt_after_05(void) { blt_after(0x05u); }
 
 /* Ruling 8, no change on any other owner: the same J813 adapter without the
- * unified resources (AgxwIsJ813UnifiedOwner FALSE). Pinned to what the code
+ * unified resources (AgxwIsUnifiedOwner FALSE). Pinned to what the code
  * did before the ruling: a ModeChange-only address set latches nothing; a
  * FlipOnNextVSync flip latches its primary; a blt re-present on a flip slot
  * last used by that flip latches the blt's address through the slot's flags. */
@@ -632,7 +632,7 @@ static void case_non_unified_cookie(void)
     MODEL_ALLOC *p = new_primary(), *q = new_primary();
     const PHYSICAL_ADDRESS xq = {.QuadPart = 0x1040000};
     unsigned maps, unmaps, ranges, violations;
-    CHECK(!AgxwIsJ813UnifiedOwner(A) && A->DisplayScanoutMode == AGXW_DISPLAY_SCANOUT_DIRECT_V3,
+    CHECK(!AgxwIsUnifiedOwner(A) && A->DisplayScanoutMode == AGXW_DISPLAY_SCANOUT_DIRECT_V3,
           "non-unified: the flip start runs DIRECT_V3 without the unified owner");
     dm_counts(&maps, &unmaps, &ranges, &violations);
     CHECK(maps == 0u, "non-unified: no snapshot slot is mapped at the flip start");

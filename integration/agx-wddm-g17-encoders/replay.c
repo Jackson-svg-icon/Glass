@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* C engine of the differential encoder harness. Reads the case file written by
- * run.py, runs the production C encoders (core/agxw_g17_render.c and
- * core/agxw_g17_sksm.c) and prints `<id> <status> <hex>` per case, in the same
+ * run.py, runs the production C encoders (core/agxw_agx3_render.c and
+ * core/agxw_agx3_sksm.c) and prints `<id> <status> <hex>` per case, in the same
  * format as reference.rs. It also checks a C-only property: where Rust returns
  * no value on Err, the C output must still hold its pre-call contents. */
-#include "agxw_g17_render.h"
-#include "agxw_g17_sksm.h"
+#include "agxw_agx3_render.h"
+#include "agxw_agx3_sksm.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>

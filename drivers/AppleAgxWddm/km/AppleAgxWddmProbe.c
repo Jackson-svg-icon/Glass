@@ -11,7 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_refusal.h"
 
 #include <ntstrsafe.h>
 

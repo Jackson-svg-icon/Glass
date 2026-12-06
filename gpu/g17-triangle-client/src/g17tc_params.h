@@ -18,14 +18,14 @@
 #include <stdint.h>
 
 #include "agxw_contract.h"
-#include "agxw_g17_params.h"
+#include "agxw_agx3_params.h"
 #include "g17tc_core.h"
 #include "g17tc_kmt.h"
 
 /* agx_d3dkmt_parse_identity: blob_size >= sizeof, struct_size == sizeof. */
 #define G17TC_GP_IDENTITY_BYTES ((uint32_t)sizeof(struct agxw_adapter_identity))
 /* AGX_D3DKMT_PARAMS_GLOBAL_SIZE (agx_d3dkmt_core.h): the only layout the
- * winsys accepts; the KMD's G17 record (agxw_g17_params.h) is that size. */
+ * winsys accepts; the KMD's G17 record (agxw_agx3_params.h) is that size. */
 #define G17TC_GP_PARAMS_BYTES AGXW_PARAMS_GLOBAL_G17_SIZE
 #define G17TC_GP_ESCAPE_BYTES ((uint32_t)sizeof(struct agxw_escape_header) + G17TC_GP_PARAMS_BYTES)
 

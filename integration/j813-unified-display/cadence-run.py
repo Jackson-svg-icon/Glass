@@ -6,7 +6,7 @@ No earlier workflow executes the KMD bodies these items are about (transaction-e
 AgxwStartDisplayFlip as a stub; quiesce-e2e extracts only AgxwDisplayCapsMatchBackend), so this is its own
 workflow. It extracts the ACTUAL bodies from km/AppleAgxWddmDisplay.c (the flip start, GetScanLine, the vsync
 timer callback and worker, the D590 completion callback and drain with their helpers) plus
-AgxwIsJ813UnifiedOwner and AgxwDisplayAccountWait from km/AppleAgxWddm.h, builds the adapter struct from the
+AgxwIsUnifiedOwner and AgxwDisplayAccountWait from km/AppleAgxWddm.h, builds the adapter struct from the
 real AGXW_ADAPTER field declarations, and compiles them with the actual core/agxw_unified_cadence.c and the
 display core's AppleDisplayModeCore.c (for the refresh and period the core hands the KMD). Modeled: the
 dxgkrnl callbacks, the v3 DCP interface, pool, timer and work-queue effects, the admission-trace write.
@@ -87,7 +87,7 @@ def generate(o, disp, hdr):
     fields = set()
     for b in bodies.values():
         fields |= set(re.findall(r'[Aa]dapter->(\w+)', b))
-    owner = body(hdr, 'AgxwIsJ813UnifiedOwner')
+    owner = body(hdr, 'AgxwIsUnifiedOwner')
     fields |= set(re.findall(r'Adapter->(\w+)', owner))
     decls = []
     for f in sorted(fields):
@@ -167,7 +167,7 @@ def main():
             'if (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ)\n        return ASI_DISP_ERR_RANGE;' in
             body((d / 'AppleDisplayModeCore.c').read_text(), 'asi_disp_timing_j813_fixed'),
         'the cadence check precedes the timer, the v3 query and publication in AgxwStartDisplayFlip':
-            start.index('agxw_j813_cadence_matches(') < start.index('ExAllocateTimer(') <
+            start.index('agxw_unified_cadence_matches(') < start.index('ExAllocateTimer(') <
             start.index('AppleDisplayLibraryQueryInterface(') < start.index('OpenPublication:'),
         'the displayed cookie has exactly these writers: init, start (zero), D590 drain, IBOOT_SYNC branch':
             writers == {'AgxwInitializeDisplayFlip': 1, 'AgxwStartDisplayFlip': 1, 'AgxwDisplayDrainOneCompletion': 1,
@@ -214,14 +214,14 @@ def main():
 
     mutants = []
     for name, func, old_text, new_text, scope, witness in [
-        ('cadence-check-removed', 'AgxwStartDisplayFlip', 'if (j813 && !agxw_j813_cadence_matches(',
-         'if (0 && !agxw_j813_cadence_matches(', 'fp21-wrong', 'FAIL fp21'),
+        ('cadence-check-removed', 'AgxwStartDisplayFlip', 'if (j813 && !agxw_unified_cadence_matches(',
+         'if (0 && !agxw_unified_cadence_matches(', 'fp21-wrong', 'FAIL fp21'),
         ('timer-reports-pending-frame', 'AgxwDisplayVsyncWorker',
          'notify.Data.CrtcVsync.PhysicalAddress.QuadPart =\n                InterlockedCompareExchange64(\n'
          '                    &adapter->DisplayFlipDisplayedAddress, 0, 0);',
          'notify.Data.CrtcVsync.PhysicalAddress.QuadPart =\n                adapter->DisplayPendingPresent.PrimaryAddress.QuadPart;',
          'fp22-late', 'FAIL fp22'),
-        ('scanline-fabricated', 'AgxwGetScanLine', 'if (AgxwIsJ813UnifiedOwner(adapter))\n        return STATUS_NOT_SUPPORTED;',
+        ('scanline-fabricated', 'AgxwGetScanLine', 'if (AgxwIsUnifiedOwner(adapter))\n        return STATUS_NOT_SUPPORTED;',
          '', 'fp20', 'FAIL fp20')]:
         m = o / ('mutant-' + name)
         (m / 'cases').mkdir(parents=True)

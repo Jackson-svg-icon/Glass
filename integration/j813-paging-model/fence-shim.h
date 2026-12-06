@@ -216,7 +216,7 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #include "agxw_scheduler_notification.h"
 #include "agxw_completion.h"
 #include "agxw_submit.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_dma_copy.h"
 #include "agxw_profile.h"
 #include "agxw_unified_noprod.h"
@@ -263,7 +263,7 @@ struct _AGXW_ADAPTER {
     BOOLEAN G17PrimaryWriteContract;
     /* The no-producer refusal (J813.c). */
     BOOLEAN J813NoGpuProducer, J813FirstDrawLift;
-    volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
+    volatile LONG J813NoProducerRefused[AGXW_UNIFIED_NP_KINDS];
     /* The deferred completion timer (AgxwCompletionArmDeferredInternal). */
     KTIMER SchedulerCompletionTimer;
     KDPC SchedulerCompletionTimerDpc;
@@ -323,7 +323,7 @@ struct _AGXW_ADAPTER {
  * fence-model.c stands in for them. */
 #define AGXW_UNUSED(P) ((void)(P))
 #define AGXW_DIAG_NO_POINTER(p) ((void)(p), (uint64_t)0u)
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter);
+BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter);
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter);
 BOOLEAN AgxwTdrSubmitAdmissionOpen(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
@@ -345,7 +345,7 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(PAGXW_ADAPTER Adapter, UINT SubmissionF
 NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionKickFenceDependencies(PAGXW_ADAPTER Adapter);
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter);
-BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter);
+BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter);
 BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version);
 BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,

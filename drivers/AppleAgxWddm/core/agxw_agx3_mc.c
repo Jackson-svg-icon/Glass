@@ -7,7 +7,7 @@
  * Copyright (c) 2026 Aurora Silicon
  */
 
-#include "agxw_g17_mc.h"
+#include "agxw_agx3_mc.h"
 
 #include <string.h>
 

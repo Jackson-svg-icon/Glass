@@ -16,7 +16,7 @@ typedef unsigned long long ULONGLONG;
 #define AGXW_G17_JOB_ERR_TIMEOUT (-9)
 static int model_unified_owner = 1;
 static unsigned tdr_records, tdr_poll_arms, tdr_cpu_stop_all, tdr_drops, tdr_boot_polls, tdr_slot_services, tdr_stalls;
-static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a) { (void)a; return model_unified_owner; }
+static BOOLEAN AgxwIsUnifiedOwner(PAGXW_ADAPTER a) { (void)a; return model_unified_owner; }
 static void AgxwG17rRecord(AGXW_G17R_STATE *s, USHORT d, USHORT r, LONG st, ULONG w, ULONGLONG x)
 { (void)s; (void)d; (void)r; (void)st; (void)w; (void)x; tdr_records++; }
 static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a) { (void)a; tdr_poll_arms++; return TRUE; }

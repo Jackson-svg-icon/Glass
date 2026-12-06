@@ -14,7 +14,7 @@
  * contract core the winsys compiles (agxw_contract.c: bind, read-range and
  * USC-base validators over the layout the published params describe), the
  * paging guard (agxw_paging.c), and the job's command-pointer admission
- * (translate_covers, extracted from agxw_g17_job.c by run.py into
+ * (translate_covers, extracted from agxw_agx3_job.c by run.py into
  * job_covers.inc with covers() stubbed to "mapped").
  */
 #include <inttypes.h>
@@ -26,8 +26,8 @@
 #include "agx_uat.h"
 #include "agxw_contract.h"
 #include "agxw_dma_copy.h"
-#include "agxw_g17_params.h"
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_params.h"
+#include "agxw_agx3_translate.h"
 #include "agxw_paging.h"
 #include "agxw_profile.h"
 
@@ -40,7 +40,7 @@ static int covers(struct agxw_g17_job *j, uint64_t va, uint64_t size, int write)
 }
 #include "job_covers.inc"
 
-/* agxw_g17_job.c's constants are the contract's and the profile's. */
+/* agxw_agx3_job.c's constants are the contract's and the profile's. */
 _Static_assert(KERNEL_START == AGXW_J813_DRIVER_START, "job KERNEL_START is the driver range");
 _Static_assert(KERNEL_END == AGXW_J813_DRIVER_END, "job KERNEL_END is the driver range");
 

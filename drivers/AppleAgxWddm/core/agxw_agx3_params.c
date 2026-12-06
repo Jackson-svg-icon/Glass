@@ -5,7 +5,7 @@
  * m5/drm.rs M5DrmGpu::get_params and file.rs get_params, with this KMD's own
  * values where it differs from the Linux kernel. See
  * integration/agx-wddm-g17-params (FAILURE-MODEL.md, run.py). */
-#include "agxw_g17_params.h"
+#include "agxw_agx3_params.h"
 
 #include <string.h>
 

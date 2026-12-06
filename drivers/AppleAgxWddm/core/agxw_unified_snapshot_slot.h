@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AGXW_J813_SNAPSHOT_SLOT_H
-#define AGXW_J813_SNAPSHOT_SLOT_H
+#ifndef AGXW_UNIFIED_SNAPSHOT_SLOT_H
+#define AGXW_UNIFIED_SNAPSHOT_SLOT_H
 /*
  * 0.20.3.0 U1a: which memory the two standard snapshot slots took, and why.
  * Start parameter AgxwSnapshotSlotCache (REG_DWORD, device driver key),
@@ -18,13 +18,13 @@
 extern "C" {
 #endif
 
-#define AGXW_J813_SNAPSHOT_SLOT_MAGIC UINT32_C(0x5133314a) /* 'J13Q' */
-#define AGXW_J813_SNAPSHOT_SLOT_VERSION 1u
-#define AGXW_J813_SNAPSHOT_SLOT_ABSENT UINT32_C(0xFFFFFFFF) /* the parameter was not set */
-#define AGXW_J813_SNAPSHOT_SLOT_RELEASED 0u /* mode 0: the released pool slots */
-#define AGXW_J813_SNAPSHOT_SLOT_OWN_WC 1u   /* mode 1: own write-combined chunks */
+#define AGXW_UNIFIED_SNAPSHOT_SLOT_MAGIC UINT32_C(0x5133314a) /* 'J13Q' */
+#define AGXW_UNIFIED_SNAPSHOT_SLOT_VERSION 1u
+#define AGXW_UNIFIED_SNAPSHOT_SLOT_ABSENT UINT32_C(0xFFFFFFFF) /* the parameter was not set */
+#define AGXW_UNIFIED_SNAPSHOT_SLOT_RELEASED 0u /* mode 0: the released pool slots */
+#define AGXW_UNIFIED_SNAPSHOT_SLOT_OWN_WC 1u   /* mode 1: own write-combined chunks */
 
-struct agxw_j813_snapshot_slot_v1 {
+struct agxw_unified_snapshot_slot_v1 {
     uint32_t magic;
     uint32_t version;
     uint32_t bytes;
@@ -34,12 +34,12 @@ struct agxw_j813_snapshot_slot_v1 {
                                      (reservation over the own capacity) or STATUS_NOT_SUPPORTED (unknown) */
     uint32_t slot_pages;          /* 16 KiB pages reserved per slot; 0 until the first reservation */
     uint32_t own_capacity_pages;  /* per slot, when the own chunks exist; else 0 */
-    uint32_t copy_loop_requested; /* U4's AgxwJ813SnapshotCopyLoop; ABSENT when not set */
+    uint32_t copy_loop_requested; /* U4's AgxwUnifiedSnapshotCopyLoop; ABSENT when not set */
     uint32_t copy_loop_applied;   /* 0 or 1 */
 };
 
 #if !defined(__cplusplus)
-_Static_assert(sizeof(struct agxw_j813_snapshot_slot_v1) == 40, "AgxwSnapshotSlotV1 is 40 bytes");
+_Static_assert(sizeof(struct agxw_unified_snapshot_slot_v1) == 40, "AgxwSnapshotSlotV1 is 40 bytes");
 #endif
 
 #if defined(__cplusplus)

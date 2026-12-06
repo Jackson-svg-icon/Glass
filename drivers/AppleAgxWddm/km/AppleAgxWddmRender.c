@@ -185,7 +185,7 @@ static VOID AgxwFlipPresentReject(PAGXW_ADAPTER Adapter, ULONG Reason)
 
 /* C1 (FAILURE-MODES-user-present-path.md): every exit of the flip branch is
  * journalled (AGXW_G17_DDI_PRESENT, the first 16 calls; layout in
- * agxw_g17_boot.h). PASSIVE, after DeviceLock is released. Returns Status. */
+ * agxw_agx3_boot.h). PASSIVE, after DeviceLock is released. Returns Status. */
 static NTSTATUS AgxwFlipPresentFinish(PAGXW_ADAPTER Adapter, const DXGKARG_PRESENT *Present,
                                       NTSTATUS Status, ULONG Reject,
                                       const struct agxw_allocation_plan *Plan)
@@ -534,7 +534,7 @@ cdd_fail:
     /* First-draw experiment (FAILURE-MODES-user-present-path.md P7): on the
      * J813 unified owner a user flip is accepted only under the lift; its
      * packet is the user-present handler's (AppleAgxWddmSubmit.c). */
-    if (ready && AgxwIsJ813UnifiedOwner(adapter) && !adapter->J813FirstDrawLift) {
+    if (ready && AgxwIsUnifiedOwner(adapter) && !adapter->J813FirstDrawLift) {
         ready = FALSE;
         reject = AGXW_FLIP_REJECT_NOT_LIFTED;
     }

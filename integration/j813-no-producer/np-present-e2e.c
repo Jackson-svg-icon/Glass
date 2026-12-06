@@ -9,7 +9,7 @@
 #include "actual.h"
 #include "agxw_unified_admission.h"
 #include "agxw_unified_noprod.h"
-/* agxw_g17_boot.h collides with the standard shim; run-no-producer.py reads
+/* agxw_agx3_boot.h collides with the standard shim; run-no-producer.py reads
  * the two values from it and passes them in. */
 #define AGXW_G17_DDI_SUBMIT NP_DDI_SUBMIT
 #define AGXW_G17_REASON_NO_PRODUCER NP_REASON_NO_PRODUCER
@@ -30,7 +30,7 @@ static void AgxwG17RenderJournal(PAGXW_ADAPTER a, USHORT d, USHORT r, LONG s, UL
     journal_reason = r;
 }
 /* Model of the owner predicate (the actual one runs in np-gate-e2e). */
-static BOOLEAN AgxwIsJ813UnifiedOwner(const ADAPTER *a) { return a->J813UnifiedOwnerModel; }
+static BOOLEAN AgxwIsUnifiedOwner(const ADAPTER *a) { return a->J813UnifiedOwnerModel; }
 #include "gate.inc"
 
 static unsigned checks;
@@ -70,7 +70,7 @@ static unsigned char snapshot_byte(AGXW_DISPLAY_PHYSICAL_REFERENCE *r, SIZE_T i)
 
 int main(void)
 {
-    static const LONG zero[AGXW_J813_NP_KINDS];
+    static const LONG zero[AGXW_UNIFIED_NP_KINDS];
     adapter.J813UnifiedOwnerModel = 1; /* the unified owner, and */
     adapter.J813NoGpuProducer = 1; /* the state, set before anything below */
     adapter.G17PrimaryWriteContract = true; cpu_boot.running = true; cpu_state.Boot = &cpu_boot;
@@ -101,8 +101,8 @@ int main(void)
     locked = 0;
     {
         uint8_t render[8] = {0};
-        NTSTATUS g = AgxwJ813NoProducerRefuse(&adapter, render, 8u, NULL, 0u, 1u);
-        CHECK(g == STATUS_NOT_SUPPORTED && adapter.J813NoProducerRefused[AGXW_J813_NP_RENDER] == 1 &&
+        NTSTATUS g = AgxwUnifiedNoProducerRefuse(&adapter, render, 8u, NULL, 0u, 1u);
+        CHECK(g == STATUS_NOT_SUPPORTED && adapter.J813NoProducerRefused[AGXW_UNIFIED_NP_RENDER] == 1 &&
                   journal_reason == AGXW_G17_REASON_NO_PRODUCER,
               "the same adapter refuses a render submit: the state was really set");
     }

@@ -11,7 +11,7 @@
  */
 #include <stddef.h>
 #include <stdint.h>
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -115,7 +115,7 @@ struct agxw_g15_boot_state {
     uint8_t boot_ready;
 };
 
-/* Core boot/lifecycle entrypoints dispatched from agxw_g17_boot.c when config.is_g15c != 0. */
+/* Core boot/lifecycle entrypoints dispatched from agxw_agx3_boot.c when config.is_g15c != 0. */
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
 int agxw_g15_boot_poll(struct agxw_g17_boot *b);

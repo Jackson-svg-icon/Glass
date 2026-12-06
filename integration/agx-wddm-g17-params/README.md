@@ -2,7 +2,7 @@
 
 On a G17 render-only adapter the AppleAgxWddm GET_PARAMS escape returns the
 616-byte `drm_asahi_params_global` of Mesa cd05d39's `asahi_drm.h`, built by
-`drivers/AppleAgxWddm/core/agxw_g17_params.c` from the SGX identity words the
+`drivers/AppleAgxWddm/core/agxw_agx3_params.c` from the SGX identity words the
 G17 boot read (`agxw_g17_boot_trace`). The adapter identity (UMDRIVERPRIVATE)
 takes its chip, generation, variant, revision and features from the same
 record and announces `params_blob_size = 616`. `FAILURE-MODEL.md` (written

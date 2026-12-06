@@ -16,7 +16,7 @@
  */
 
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 
 #include "agx_buffer_backing.h"
 #include "agx_notifier_threshold.h"
@@ -954,7 +954,7 @@ static NTSTATUS AgxwSubmitG17Locked(
         /* First-draw experiment: the refusal is journalled (sampled). */
         if (Adapter->J813FirstDrawLift)
             AgxwG17RenderJournalVersionRefused(
-                Adapter, STATUS_NOT_SUPPORTED, AGXW_J813_FD_SITE_DISPATCH,
+                Adapter, STATUS_NOT_SUPPORTED, AGXW_UNIFIED_FD_SITE_DISPATCH,
                 ((const struct agxw_submit_private *)Submit->pDmaBufferPrivateData)->version);
         return STATUS_NOT_SUPPORTED;
     }
@@ -1045,7 +1045,7 @@ static NTSTATUS AgxwSubmitArgumentsValidate(
             if (Adapter->J813FirstDrawLift)
                 AgxwG17RenderJournalVersionRefused(
                     Adapter, STATUS_REVISION_MISMATCH,
-                    AGXW_J813_FD_SITE_VALIDATE, p->version);
+                    AGXW_UNIFIED_FD_SITE_VALIDATE, p->version);
             return STATUS_REVISION_MISMATCH;
         }
     }
@@ -6778,11 +6778,11 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
             RtlZeroMemory(&cdd_read_context, sizeof(cdd_read_context));
             if (!color_fill && record->SourceVirtualAddress != 0u &&
                 context->Device != NULL &&
-                (AgxwUsesG17Backend(Adapter) || Adapter->ResourceInventory.ranges[
+                (AgxwUsesAgx3Backend(Adapter) || Adapter->ResourceInventory.ranges[
                     NTASI_AGX_RESOURCE_TTBS].start != 0u)) {
                 cdd_read_context.Adapter = Adapter;
                 cdd_read_context.VmId = context->Device->VmId;
-                cdd_source.read64 = AgxwUsesG17Backend(Adapter)
+                cdd_source.read64 = AgxwUsesAgx3Backend(Adapter)
                     ? AgxwSubmitG17Read64 : AgxwSubmitRead64;
                 cdd_source.read = AgxwSubmitReadPhysical;
                 cdd_source.context = &cdd_read_context;
@@ -6806,7 +6806,7 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                  * few blits, and it either names the correct VM or proves the
                  * pixels are in none of them.
                  */
-                if (!AgxwUsesG17Backend(Adapter) &&
+                if (!AgxwUsesAgx3Backend(Adapter) &&
                     AgxwDiagnosticsCaptureEnabled(Adapter) &&
                     InterlockedIncrement(&Adapter->CddVmSweepCount) <= 4) {
                     struct agxw_dma_copy_source sweep = cdd_source;
@@ -7065,7 +7065,7 @@ static NTSTATUS AgxwSubmitUserPresentPacket(
     if (Handled != NULL)
         *Handled = FALSE;
     if (Adapter == NULL || Submit == NULL || Handled == NULL ||
-        !AgxwUsesG17Backend(Adapter))
+        !AgxwUsesAgx3Backend(Adapter))
         return STATUS_SUCCESS;
     context = (PAGXW_CONTEXT)Submit->hContext;
     kind = agxw_submit_user_present_classify(
@@ -8255,7 +8255,7 @@ static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter)
         return STATUS_DEVICE_HARDWARE_ERROR;
     if (adapter->Stopping || !adapter->Started ||
         !adapter->HardwarePrepared || !adapter->FirmwareBooted ||
-        (!adapter->ResourceContractValid && !AgxwUsesG17Backend(adapter)) ||
+        (!adapter->ResourceContractValid && !AgxwUsesAgx3Backend(adapter)) ||
         !adapter->ContextBackendInstalled)
         return STATUS_DEVICE_NOT_READY;
     return STATUS_SUCCESS;
@@ -8378,7 +8378,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
     status = AgxwSubmitArgumentsValidate(adapter, pSubmitCommand);
     if (!NT_SUCCESS(status)) {
-        if (AgxwUsesG17Backend(adapter) && pSubmitCommand != NULL) {
+        if (AgxwUsesAgx3Backend(adapter) && pSubmitCommand != NULL) {
             AgxwG17RenderJournal(
                 adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT, status,
                 ((ULONG)pSubmitCommand->Flags.Value & 0xffffu) |
@@ -8414,7 +8414,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     cmdbuf_capacity = pSubmitCommand->DmaBufferSize -
                       sizeof(struct agxw_dma_header);
     {
-        const BOOLEAN is_g17 = AgxwUsesG17Backend(adapter);
+        const BOOLEAN is_g17 = AgxwUsesAgx3Backend(adapter);
 
         /* Claim the preallocated scratch if it is free and large enough,
          * otherwise allocate exactly as before. On G17 only cmdbuf is used;
@@ -8503,12 +8503,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     diag_stage = 6;
     status = AgxwSubmitAdapterAdmitsLocked(adapter);
     if (!NT_SUCCESS(status)) {
-        if (AgxwUsesG17Backend(adapter))
+        if (AgxwUsesAgx3Backend(adapter))
             AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
                                  status, (0x25u << 24), pSubmitCommand->SubmissionFenceId);
         goto unlock;
     }
-    if (AgxwUsesG17Backend(adapter)) {
+    if (AgxwUsesAgx3Backend(adapter)) {
         /* J813 G17 render-only adapter: none of the G14 stages below apply. */
         BOOLEAN arm_poll = FALSE;
 
@@ -9489,7 +9489,7 @@ unlock:
             perf_lock_hold_start, perf_lock_hold_end);
     }
 out:
-    if (AgxwUsesG17Backend(adapter))
+    if (AgxwUsesAgx3Backend(adapter))
         AgxwG17RenderFlushJournalDeferred(adapter);
     if (perf_scope.active != 0u &&
         perf_scope.active_phase != AGXW_SUBMIT_PERF_PHASE_CLEANUP) {
@@ -9619,7 +9619,7 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     NTSTATUS status;
 
     /* G17 render: no G14 queue, so no placement-fence dependency ordering. */
-    if (!AgxwUsesG17Backend(adapter) &&
+    if (!AgxwUsesAgx3Backend(adapter) &&
         AgxwSubmitIsOrderedPacket(pSubmitCommand) &&
         NT_SUCCESS(AgxwSubmitFenceDependencyResolveContext(
             adapter, pSubmitCommand, &context))) {
@@ -9717,7 +9717,7 @@ NTSTATUS AgxwSubmitCommandVirtual(
     if (AgxwCompletionSubmitOutOfOrder(
             adapter, pSubmitCommand->SubmissionFenceId, predecessor,
             pSubmitCommand->Flags.Resubmission ? TRUE : FALSE)) {
-        if (AgxwUsesG17Backend(adapter))
+        if (AgxwUsesAgx3Backend(adapter))
             AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
                                  STATUS_INVALID_PARAMETER, (0x21u << 24) | ((ULONG)pSubmitCommand->Flags.Value & 0xffffu),
                                  ((ULONGLONG)predecessor << 32) | pSubmitCommand->SubmissionFenceId);
@@ -9735,7 +9735,7 @@ NTSTATUS AgxwSubmitCommandVirtual(
             AgxwG17RenderJournalPresentDrainRefused(
                 adapter, (ULONG)pSubmitCommand->Flags.Value,
                 (ULONG)pSubmitCommand->SubmissionFenceId);
-        if (AgxwUsesG17Backend(adapter))
+        if (AgxwUsesAgx3Backend(adapter))
             AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
                                  STATUS_INVALID_PARAMETER, (0x22u << 24) | ((ULONG)pSubmitCommand->Flags.Value & 0xffffu),
                                  ((ULONGLONG)predecessor << 32) | pSubmitCommand->SubmissionFenceId);

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Offline E2E replay of the production J813 G17 first-job runtime
- * (drivers/AppleAgxWddm/core/agxw_g17_job.c) on top of the production startup
+ * (drivers/AppleAgxWddm/core/agxw_agx3_job.c) on top of the production startup
  * core, against the startup model (integration/agx-wddm-g17-boot/replay.c,
  * reused) extended with a 25G76 job firmware model.
  *
@@ -20,8 +20,8 @@
  */
 #define AGXW_G17_BOOT_MODEL_ONLY 1
 #include "../agx-wddm-g17-boot/replay.c"
-#include "agxw_g17_job.h"
-#include "agxw_g17_sksm.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_sksm.h"
 
 /* ---- Expected values (spec sections 2.2-2.6, 5.1; J813 log 2026-09-12) --------------- */
 #define X_CTX 5

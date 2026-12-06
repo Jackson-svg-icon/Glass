@@ -80,7 +80,7 @@ S1-21. CWRC advances the generation but leaves DisplayFlipDisplayedAddress. dxgk
 S1-22. CWRC of an MPO3 flip does not publish its PresentId, or publishes it twice.
 S1-23. CWRC leaks or double-drops the allocation reference, or does not release the slot.
 S1-24. CWRC touches DisplayResyncAllocation.
-S1-25. CWRC (a) (never-written) is active while AgxwJ813ProducerMode is FALSE (all of S1), changing tonight's path.
+S1-25. CWRC (a) (never-written) is active while AgxwUnifiedProducerMode is FALSE (all of S1), changing tonight's path.
 S1-26. The never-written HOLD is reused for standard primaries: it spins, then publishes black (Display.c:2975-3041,
        held=192 forced=24) (PM15).
 S1-27. A size or format mismatch at a mode set (PM17, Display.c:2310-2319) drops the flip instead of CWRC.

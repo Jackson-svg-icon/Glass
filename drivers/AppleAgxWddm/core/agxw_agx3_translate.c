@@ -5,8 +5,8 @@
  * Rust order; see integration/agx-wddm-g17-translate/FAILURE-MODEL.md. The
  * render payload is parsed in the asahi_drm.h layout, as e50ba38's
  * g18/uapi/command.rs parses it, not at m5's offsets (FAILURE-MODEL 30-34). */
-#include "agxw_g17_translate.h"
-#include "agxw_g17_uapi.h"
+#include "agxw_agx3_translate.h"
+#include "agxw_agx3_uapi.h"
 #include <string.h>
 
 /* command.rs private constants */
@@ -766,7 +766,7 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
 
     if ((e = agxw_g17_parse_render_command(payload, bytes, &command)) != 0)
         return e;
-    /* G17 advertises no EXACT_PRIOR_BARRIERS (agxw_g17_params.c): an exact
+    /* G17 advertises no EXACT_PRIOR_BARRIERS (agxw_agx3_params.c): an exact
      * prior ordinal could only name a dependency this queue does not track. */
     if (command.prior_vdm != 0u || command.prior_cdm != 0u)
         return AGXW_G17_TRANSLATE_PRIOR_REFUSED;

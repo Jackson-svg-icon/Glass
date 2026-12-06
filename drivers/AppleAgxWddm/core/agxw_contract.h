@@ -4017,7 +4017,7 @@ _Static_assert(sizeof(struct agxw_escape_header) == 24, "sizeof escape_header");
 #define AGXW_GET_TIME_SIZE 16u
 /* sizeof(drm_asahi_params_global) in Mesa cd05d39 / Linux e50ba38
  * asahi_drm.h: the 592-byte block plus usc_generation, gpu_hal_generation,
- * memory_limit and client_memory_limit (core/agxw_g17_params.h). A tail
+ * memory_limit and client_memory_limit (core/agxw_agx3_params.h). A tail
  * extension of the 592-byte layout, so the contract version is unchanged:
  * the G17 render adapter announces it in params_blob_size and answers only
  * that size. */
@@ -4047,7 +4047,7 @@ int agxw_va_range_is_user(uint64_t base, uint64_t size);
  * the 42-bit VM (Linux e50ba38 m5/drm.rs user_range: 0x4000 to 2^42 - 0x8000)
  * and the range is the KMD's fixed driver range
  * [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END): every page the KMD maps into
- * a client device VM lies there (core/agxw_g17_job.c, core/agxw_profile.c).
+ * a client device VM lies there (core/agxw_agx3_job.c, core/agxw_profile.c).
  * GET_PARAMS cannot describe it: vm_kernel_min_size is Linux's least client
  * reservation, which on M5 the client places (VM_CREATE kernel_start/end).
  */

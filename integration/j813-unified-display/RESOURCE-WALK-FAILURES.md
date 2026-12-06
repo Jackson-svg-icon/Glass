@@ -38,7 +38,7 @@ RW5. More than one full list, or a byte length shorter than the declared
      past the bytes the list declares.
 RW6. The shape check loosened while fixing the count: zero, negative or
      unaligned starts, wrong cacheable flags, wrong order, or overlap with
-     OS RAM admitted. Required: agxw_j813_unified_resources still checks all
+     OS RAM admitted. Required: agxw_unified_resources still checks all
      of that on the 16 filtered entries, unchanged.
 RW7. Private entries in other places (first, two in a row, last) refused,
      or one of them shifting the memory order. Required: skipped wherever
@@ -75,9 +75,9 @@ Both must make the real-translated case fail.
 
 ## What runs on hardware for the first time
 
-Everything in AgxwJ813UnifiedPreflight after the old count check
+Everything in AgxwUnifiedPreflight after the old count check
 (AppleAgxWddmJ813.c:165) has never run on hardware: the descriptor walk,
-agxw_j813_unified_resources on real addresses, the RAM-overlap test against
+agxw_unified_resources on real addresses, the RAM-overlap test against
 MmGetPhysicalMemoryRanges, AppleDisplayLibrarySetDirectResourceInventory, the
 arm reads, the admission, and the V1 and V2 records with resources. Its
 first run is the next key-on boot.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Decode AgxwUnifiedAdmissionV2 (core/agxw_unified_admission.h,
-struct agxw_j813_admission_v2) as JSON. AgxwUnifiedAdmissionV1 keeps its
+struct agxw_unified_admission_v2) as JSON. AgxwUnifiedAdmissionV1 keeps its
 own layout and decoder; this is a new decoder under a new name.
 usage: decode-admission-v2.py <blob>"""
 import json, struct, sys

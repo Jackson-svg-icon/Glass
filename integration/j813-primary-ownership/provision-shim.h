@@ -94,13 +94,13 @@ typedef struct _ADAPTER {LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltF
 /* 0.20.3.0 U1a: no start parameter here (mode 0, the released slots), and the AgxwSnapshotSlotV1 record is not kept. */
 #include <wchar.h>
 static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER a,const wchar_t*name,ULONG*v){(void)a;(void)name;(void)v;return FALSE;}
-struct agxw_j813_snapshot_slot_v1;
-static void AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER a,const struct agxw_j813_snapshot_slot_v1*r,BOOLEAN f){(void)a;(void)r;(void)f;}
+struct agxw_unified_snapshot_slot_v1;
+static void AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER a,const struct agxw_unified_snapshot_slot_v1*r,BOOLEAN f){(void)a;(void)r;(void)f;}
 static ADAPTER adapter;
 static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a){(void)a;assert(locked);locked=0;}
 static const struct agxw_hardware_profile*AgxwHardwareProfile(PAGXW_ADAPTER a){(void)a;return agxw_profile_lookup(profile);}
-static bool AgxwUsesG17Backend(PAGXW_ADAPTER a){(void)a;return true;}
+static bool AgxwUsesAgx3Backend(PAGXW_ADAPTER a){(void)a;return true;}
 static void AgxwMemorySourceAliasRelease(AGXW_ALLOCATION_SOURCE_ALIAS*a){(void)a;}
 static NTSTATUS AgxwBackingPoolLease(PAGXW_ADAPTER a,ULONG n,int c,bool spill,ULONG*f,void**cpu){(void)a;(void)n;(void)c;(void)spill;(void)f;(void)cpu;abort();}
 static void AgxwBackingPoolRelease(PAGXW_ADAPTER a,ULONG f,ULONG n,int c){(void)a;(void)f;(void)n;(void)c;abort();}

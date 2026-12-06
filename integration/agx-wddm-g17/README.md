@@ -17,7 +17,7 @@ firmware-adopted MMIO leaves that the generic mapper would accept idempotently. 
 The QOS/AON objects occupy the first two pages of the public allocator's dynamic
 interval; this fixed policy reserves those pages from future graph allocations.
 
-`agxw_g17_graph.c` owns each backing once; aliases only borrow it. Preparation
+`agxw_agx3_graph.c` owns each backing once; aliases only borrow it. Preparation
 validates allocation sizes, overflow, uniqueness and 42-bit physical limits.
 Binding requires the 42-bit mapper, performs cache visibility callbacks before
 publishing any PTE, and verifies every resulting physical address and protection
@@ -84,7 +84,7 @@ timestamp zero and then:
 
 ```sh
 python3 integration/agx-wddm-g17/generate.py build/g17-graph-e2e/zero \
-  drivers/AppleAgxWddm/core/agxw_g17_generated.h
+  drivers/AppleAgxWddm/core/agxw_agx3_generated.h
 ```
 
 ## Next native integration boundaries

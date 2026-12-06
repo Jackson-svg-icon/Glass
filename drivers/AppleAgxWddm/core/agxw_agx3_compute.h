@@ -30,8 +30,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "agxw_g17_sksm.h"
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_sksm.h"
+#include "agxw_agx3_translate.h"
 
 #if defined(__cplusplus)
 extern "C" {

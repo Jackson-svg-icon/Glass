@@ -52,11 +52,11 @@ STRIP       := $(LLVM)/llvm-strip
 endif
 
 INCLUDES    := -Isrc -I$(WDDM_CORE) -I$(KMD_UAPI) -I$(UAT_CORE)
-CORE_SRC    := src/g17tc_core.c src/g17tc_sha256.c src/g17tc_params.c $(WDDM_CORE)/agxw_g17_bundle.c \
-               $(WDDM_CORE)/agxw_contract.c $(WDDM_CORE)/agxw_profile.c $(WDDM_CORE)/agxw_g17_params.c
-HEADERS     := $(wildcard src/*.h) $(WDDM_CORE)/agxw_contract.h $(WDDM_CORE)/agxw_g17_uapi.h \
-               $(WDDM_CORE)/agxw_g17_bundle.h $(KMD_UAPI)/kmd_uapi.h \
-               $(WDDM_CORE)/agxw_g17_params.h $(WDDM_CORE)/agxw_profile.h
+CORE_SRC    := src/g17tc_core.c src/g17tc_sha256.c src/g17tc_params.c $(WDDM_CORE)/agxw_agx3_bundle.c \
+               $(WDDM_CORE)/agxw_contract.c $(WDDM_CORE)/agxw_profile.c $(WDDM_CORE)/agxw_agx3_params.c
+HEADERS     := $(wildcard src/*.h) $(WDDM_CORE)/agxw_contract.h $(WDDM_CORE)/agxw_agx3_uapi.h \
+               $(WDDM_CORE)/agxw_agx3_bundle.h $(KMD_UAPI)/kmd_uapi.h \
+               $(WDDM_CORE)/agxw_agx3_params.h $(WDDM_CORE)/agxw_profile.h
 
 # -std=c99 like gpu/vkprobe; no CRT: own entry point, own mem* (src/g17tc_rt.c).
 ARM64_CFLAGS := -std=c99 -O2 -Wall -Wextra -ffreestanding -ffunction-sections -fdata-sections \
@@ -113,7 +113,7 @@ HOST_DIR    := $(BUILD)/host
 HOST_SRC    := test/host_test.c test/uapi_e50ba38.c test/kmt_layout.c $(CORE_SRC)
 
 ifeq ($(TRANSLATE),1)
-HOST_SRC    += $(WDDM_CORE)/agxw_g17_translate.c
+HOST_SRC    += $(WDDM_CORE)/agxw_agx3_translate.c
 HOST_CFLAGS += -DG17TC_WITH_TRANSLATE
 endif
 
@@ -124,7 +124,7 @@ $(HOST_DIR)/hk/agx_d3dkmt.h: $(HK_PATCH)
 	  | sed -n '/^@@/,$$p' | grep '^+' | sed 's/^+//' > $@
 	@test -s $@ || { echo "FAIL: could not extract agx_d3dkmt.h"; exit 1; }
 
-# The Linux uapi header at the commit agxw_g17_uapi.h was printed from.
+# The Linux uapi header at the commit agxw_agx3_uapi.h was printed from.
 $(HOST_DIR)/linux-uapi/stamp:
 	@mkdir -p $(HOST_DIR)/linux-uapi
 	@cp test/shim/drm.h $(HOST_DIR)/linux-uapi/drm.h

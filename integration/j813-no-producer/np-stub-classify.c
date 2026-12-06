@@ -5,7 +5,7 @@
 #include "agxw_unified_admission.h"
 #include "agxw_unified_noprod.h"
 
-uint32_t agxw_j813_np_classify(const uint8_t *cmd, uint32_t cmd_bytes, const uint8_t *priv,
+uint32_t agxw_unified_np_classify(const uint8_t *cmd, uint32_t cmd_bytes, const uint8_t *priv,
                                uint32_t priv_bytes, uint32_t *declares_writes)
 {
     static unsigned calls;
@@ -16,4 +16,4 @@ uint32_t agxw_j813_np_classify(const uint8_t *cmd, uint32_t cmd_bytes, const uin
     return calls++ == 0u ? 7u : 0xffffffffu;
 }
 
-uint32_t agxw_j813_np_gate_version(void) { return AGXW_J813_NP_GATE_VERSION; }
+uint32_t agxw_unified_np_gate_version(void) { return AGXW_UNIFIED_NP_GATE_VERSION; }

@@ -177,7 +177,7 @@ FENCE_FUNCTIONS = [('c', n) for n in [
     'AgxwLegacyNotificationTry', 'AgxwCompletionPollWorkOutstanding', 'AgxwSubmitCommand',
     'AgxwQueryCurrentFence']] + [('s', n) for n in [
     'AgxwSubmitDmaStatus', 'AgxwSubmitG17Locked', 'AgxwSubmitArgumentsValidate',
-    'AgxwSubmitCommandVirtualAdmitted', 'AgxwSubmitCommandVirtual']] + [('j', 'AgxwJ813NoProducerRefuse')]
+    'AgxwSubmitCommandVirtualAdmitted', 'AgxwSubmitCommandVirtual']] + [('j', 'AgxwUnifiedNoProducerRefuse')]
 # Absent before the rule (its cases then FAIL): (file, name, the stub used then, or None). The adapter
 # gate's stub is Inner's inline gate as it stood at a254ea6f, so the same exits refuse there.
 FENCE_OPTIONAL_FUNCTIONS = [
@@ -196,7 +196,7 @@ FENCE_OPTIONAL_FUNCTIONS = [
      ' if (InterlockedCompareExchange(&adapter->CompletionPoisoned, 0, 0) != 0 ||'
      ' InterlockedCompareExchange(&adapter->MailboxPoisoned, 0, 0) != 0) return STATUS_DEVICE_HARDWARE_ERROR;'
      ' if (adapter->Stopping || !adapter->Started || !adapter->HardwarePrepared || !adapter->FirmwareBooted ||'
-     ' (!adapter->ResourceContractValid && !AgxwUsesG17Backend(adapter)) || !adapter->ContextBackendInstalled)'
+     ' (!adapter->ResourceContractValid && !AgxwUsesAgx3Backend(adapter)) || !adapter->ContextBackendInstalled)'
      ' return STATUS_DEVICE_NOT_READY; return STATUS_SUCCESS; }')]
 # The files' own types and constants.
 FENCE_TYPES = [('c', 'AGXW_SCHEDULER_NOTIFY_CONTEXT'), ('c', 'AGXW_REFUSED_FENCE_DRAIN_CONTEXT'),
@@ -207,7 +207,7 @@ FENCE_HEADER_DEFINES = ['AGXW_SUBMIT_LATENCY_SLOTS', 'AGXW_REFUSED_FENCE_SLOTS',
                         'AGXW_REFUSED_FENCE_JOURNAL_REPEATED', 'AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW',
                         'AGXW_REFUSED_FENCE_JOURNAL_FIRST', 'AGXW_REFUSED_FENCE_JOURNAL_SILENCED',
                         'AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER',
-                        'AGXW_J813_FD_SITE_VALIDATE', 'AGXW_J813_FD_SITE_DISPATCH',
+                        'AGXW_UNIFIED_FD_SITE_VALIDATE', 'AGXW_UNIFIED_FD_SITE_DISPATCH',
                         'AGXW_G17_SET_ROOT_NOT_READY', 'AGXW_G17_SET_ROOT_SLOT_TAKEN']
 # The seventh program (setroot, REFUSALS-FATAL bug 4): the paging program's code with the real G17 backend of
 # km/AppleAgxWddmUnifiedRender.c, these functions copied by name when the tree has them (the last is bug 4's fix);
@@ -304,7 +304,7 @@ def fence(tree, d, out, header):
 
 # The eighth program, lost (FAILURE-MODES-boot2-fence.md item 4): the lost-session exits. The real code of
 # km/AppleAgxWddmUnifiedRender.c (every loss site, the loss helpers, the service, NotifyHeads, the reset) and of
-# AgxwG17SessionGpuOffLocked (km/AppleAgxWddmUnifiedGpu.c), copied unchanged, over the real core/agxw_g17_boot.c and
+# AgxwG17SessionGpuOffLocked (km/AppleAgxWddmUnifiedGpu.c), copied unchanged, over the real core/agxw_agx3_boot.c and
 # core/agxw_vm.c; fence-cases-boot2.c is the model (register file, job core, dxgkrnl) and the cases.
 LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutstanding', 'AgxwG17rLose',
                   'AgxwG17rWaitIdleLocked', 'AgxwG17rVmDestroy', 'AgxwG17rOpenJob', 'AgxwG17rPublish',
@@ -361,7 +361,7 @@ def lost(tree, d, out):
     gen += ['#define BOOT2_LOST_CASES', '#include "fence-cases-boot2.c"']
     (out / 'gen-lost.c').write_text('\n'.join(gen) + '\n')
     core, cores = d / 'core', tree / 'drivers/AppleAgxGpu/cores'
-    srcs = [out / 'gen-lost.c', core / 'agxw_g17_boot.c', core / 'agxw_g17_graph.c', core / 'agxw_kernel_uat.c',
+    srcs = [out / 'gen-lost.c', core / 'agxw_agx3_boot.c', core / 'agxw_agx3_graph.c', core / 'agxw_kernel_uat.c',
             core / 'agxw_vm.c', core / 'agxw_profile.c', core / 'agxw_contract.c',
             cores / 'agx-uat-core/agx_uat.c']
     cmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
@@ -568,9 +568,9 @@ def main():
         raise SystemExit('display-removal build failed; see build-display-removal.log')
     dr = subprocess.run([str(out / 'display-removal')], capture_output=True, text=True, timeout=600)
     (out / 'run-display-removal.log').write_text(dr.stdout + dr.stderr)
-    # The fourth program: the GPU off (core/agxw_g17_boot.c, compiled unchanged with its real dependencies)
+    # The fourth program: the GPU off (core/agxw_agx3_boot.c, compiled unchanged with its real dependencies)
     # against a stand-in register file that traps every access once the off is confirmed.
-    gsrcs = [HERE / 'gpu-off-cases.c', d / 'core/agxw_g17_boot.c', d / 'core/agxw_g17_graph.c',
+    gsrcs = [HERE / 'gpu-off-cases.c', d / 'core/agxw_agx3_boot.c', d / 'core/agxw_agx3_graph.c',
              d / 'core/agxw_kernel_uat.c', uat / 'agx_uat.c']
     gcmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
             '-Wno-unused-parameter', '-Wno-missing-braces', '-fsanitize=address,undefined',

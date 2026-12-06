@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * J813 G17 boot probe: Windows platform for core/agxw_g17_boot.c.
+ * J813 G17 boot probe: Windows platform for core/agxw_agx3_boot.c.
  *
  * Selected only by AgxwStartMode = 'G17B' with the J813 diagnostic profile.
  * Runs once per boot inside DxgkDdiStartDevice at PASSIVE_LEVEL:
@@ -21,10 +21,10 @@
  */
 #include "AppleAgxWddm.h"
 #include <ntstrsafe.h>
-#include "agxw_g17_boot.h"
-#include "agxw_g17_bundle.h"
-#include "agxw_g17_job.h"
-#include "agxw_g17_pmc.h"
+#include "agxw_agx3_boot.h"
+#include "agxw_agx3_bundle.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_pmc.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
 #endif
@@ -629,8 +629,8 @@ static VOID AgxwG17SyncAllMessages(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         Adapter->J813InterruptCount == 0u)
         return;
-    limit = Adapter->J813InterruptCount > AGXW_J813_MAX_INTERRUPTS
-                ? AGXW_J813_MAX_INTERRUPTS
+    limit = Adapter->J813InterruptCount > AGXW_UNIFIED_MAX_INTERRUPTS
+                ? AGXW_UNIFIED_MAX_INTERRUPTS
                 : Adapter->J813InterruptCount;
     for (msg = 0u; msg < limit; msg++)
     {
@@ -1125,14 +1125,14 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
 static NTSTATUS AgxwG17AdmitUnifiedResources(struct agxw_g17_platform *P,
                                            PAGXW_ADAPTER Adapter)
 {
-    if (P == NULL || !AgxwIsJ813UnifiedOwner(Adapter) || Adapter->Started ||
+    if (P == NULL || !AgxwIsUnifiedOwner(Adapter) || Adapter->Started ||
         Adapter->G17Session != NULL || !Adapter->Display.EmbeddedResourceInventoryReady)
         return STATUS_INVALID_DEVICE_STATE;
-    for (ULONG i = 0; i < AGXW_J813_GPU_RESOURCES; i++) {
+    for (ULONG i = 0; i < AGXW_UNIFIED_GPU_RESOURCES; i++) {
         P->resources.base[i] = Adapter->J813UnifiedResources.gpu[i].start;
         P->resources.size[i] = Adapter->J813UnifiedResources.gpu[i].length;
     }
-    P->resources.count = AGXW_J813_GPU_RESOURCES;
+    P->resources.count = AGXW_UNIFIED_GPU_RESOURCES;
     return AgxwG17FinalizeResources(P);
 }
 
@@ -1274,7 +1274,7 @@ static BOOLEAN AgxwG17PoolTake(struct agxw_g17_platform *P, uint32_t Purpose, ui
     return result == 0;
 }
 
-/* Zeroed, physically contiguous, write-combined, never freed (agxw_g17_job.h):
+/* Zeroed, physically contiguous, write-combined, never freed (agxw_agx3_job.h):
  * a prewarmed block when one matches exactly, else allocated here and now.
  * Both are zeroed by AgxwG17AllocateContiguous and written by nobody until
  * the job has them (AGXW_G17_JOB_ZEROED, item 87). */
@@ -1537,10 +1537,10 @@ NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
  * key through the PDO every 10 s (Run->Pdo, unreferenced by the session
  * platform). One reference on the driver object keeps the image mapped, one
  * on the PDO keeps the device object. Once per boot, never released. */
-static volatile LONG AgxwJ813ImagePinned;
-static VOID AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER Adapter)
+static volatile LONG AgxwUnifiedImagePinned;
+static VOID AgxwUnifiedPinImageUntilReboot(PAGXW_ADAPTER Adapter)
 {
-    if (InterlockedCompareExchange(&AgxwJ813ImagePinned, 1, 0) != 0)
+    if (InterlockedCompareExchange(&AgxwUnifiedImagePinned, 1, 0) != 0)
         return;
     if (AgxwDriverObject != NULL)
         ObReferenceObject(AgxwDriverObject);
@@ -1550,7 +1550,7 @@ static VOID AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER Adapter)
 
 NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
 {
-    if (!AgxwIsJ813UnifiedOwner(Adapter))
+    if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_INVALID_DEVICE_STATE;
     {
         ULONG persist = 0, value = 0;
@@ -1573,12 +1573,12 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
          * flag clear and pins nothing. */
         if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {
             Adapter->J813UnifiedArmConsumed = TRUE;
-            AgxwJ813PinImageUntilReboot(Adapter);
+            AgxwUnifiedPinImageUntilReboot(Adapter);
         }
         /* Stage E (FP23): a consumption that was attempted but not proven
          * (ARM_STUCK) counts as consumed: the DCP arms go too. */
         if (status == AGXW_G17_STATUS_ARM_STUCK)
-            AgxwJ813DeleteDcpArms(Adapter);
+            AgxwUnifiedDeleteDcpArms(Adapter);
         return status;
     }
 }
@@ -2256,7 +2256,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
 
 static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
 {
-    if (!AgxwUsesG17Backend(Adapter))
+    if (!AgxwUsesAgx3Backend(Adapter))
         return NULL;
     return (struct agxw_g17_platform *)Adapter->G17Session;
 }
@@ -2301,7 +2301,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     int r;
-    if (!AgxwIsJ813UnifiedOwner(Adapter) || !Adapter->Stopping ||
+    if (!AgxwIsUnifiedOwner(Adapter) || !Adapter->Stopping ||
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     AgxwG17RenderStopThermal(Adapter);

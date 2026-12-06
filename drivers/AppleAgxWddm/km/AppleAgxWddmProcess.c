@@ -20,7 +20,7 @@
  */
 
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 
 #define AGXW_PROCESS_POOL_TAG 'PXGA'
 #define AGXW_PROCESS_SUPPORTED_FLAGS 0x3u
@@ -186,7 +186,7 @@ static BOOLEAN AgxwProcessAdapterReady(const PAGXW_ADAPTER Adapter)
     return Adapter != NULL && !Adapter->Stopping &&
            Adapter->HardwarePrepared && Adapter->FirmwareBooted &&
            (Adapter->HardwareState.started != 0u ||
-            AgxwUsesG17Backend(Adapter)) &&
+            AgxwUsesAgx3Backend(Adapter)) &&
            Adapter->StartPolicy.create_devices != 0u && Adapter->Uat != NULL;
 }
 
@@ -533,7 +533,7 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
     AgxwProcessUnlock(adapter);
 
     /* G17 render: tell dxgkrnl the driver range is not this process's. */
-    if (AgxwUsesG17Backend(adapter) &&
+    if (AgxwUsesAgx3Backend(adapter) &&
         (pArgs->Flags.Value & AGXW_PROCESS_FLAG_SYSTEM) == 0u)
         AgxwG17ReserveDriverRange(adapter, process);
 
@@ -548,7 +548,7 @@ LONG AgxwG17RenderProcessReservationLocked(PAGXW_ADAPTER Adapter, HANDLE Process
 {
     PAGXW_PROCESS process;
 
-    if (!AgxwUsesG17Backend(Adapter) || Process == NULL)
+    if (!AgxwUsesAgx3Backend(Adapter) || Process == NULL)
         return AGXW_G17_RESERVATION_NONE;
     process = AgxwProcessFindLocked(Adapter, Process);
     if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
@@ -565,7 +565,7 @@ BOOLEAN AgxwG17RenderGuardedProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
 {
     PAGXW_PROCESS process;
 
-    if (!AgxwUsesG17Backend(Adapter) || Process == NULL)
+    if (!AgxwUsesAgx3Backend(Adapter) || Process == NULL)
         return FALSE;
     process = AgxwProcessFindLocked(Adapter, Process);
     return process != NULL && process->Magic == AGXW_PROCESS_MAGIC &&
@@ -855,7 +855,7 @@ VOID AgxwSetRootPageTable(
     BOOLEAN historical = FALSE;
     NTSTATUS mapper_status = STATUS_SUCCESS;
     UINT root_entries = agxw_page_table_entry_count(2u);
-    const BOOLEAN g17 = AgxwUsesG17Backend(adapter);
+    const BOOLEAN g17 = AgxwUsesAgx3Backend(adapter);
     int32_t platform_status = 0;
     int32_t rollback_platform_status = 0;
     int rollback_result = AGXW_UAT_BACKEND_OK;

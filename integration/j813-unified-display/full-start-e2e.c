@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Stage E: the FULL unified start with no GPU producer (FULL-NO-PRODUCER-
  * FAILURES.md). Actual bodies: AgxwG17BackendStart (unified), the no-producer
- * gate AgxwJ813NoProducerRefuse, the admission core agxw_unified_admission.c and
+ * gate AgxwUnifiedNoProducerRefuse, the admission core agxw_unified_admission.c and
  * the lifecycle. OS/DDI, registry arms, firmware and display effects modeled
  * (prefix derived from transaction-e2e.c). */
 #include <assert.h>
@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_lifecycle.h"
 #include "agxw_kmd_wait.h"
 #include "agxw_unified_admission.h"
@@ -73,7 +73,7 @@ typedef struct adapter {
  LONG MailboxPoisoned,PagingPoisoned,LifecycleRestartStage,LifecycleRestartStatus,J813UnifiedStopBusy;
  ULONG J813UnifiedStopStage;
  struct agxw_kmd_wait_record KmdWaits;
- BOOLEAN J813NoGpuProducer; BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept; LONG J813NoProducerRefused[AGXW_J813_NP_KINDS]; ULONG J813NoProducerReserved;
+ BOOLEAN J813NoGpuProducer; BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept; LONG J813NoProducerRefused[AGXW_UNIFIED_NP_KINDS]; ULONG J813NoProducerReserved;
 } AGXW_ADAPTER,*PAGXW_ADAPTER;
 static LONG AgxwLiveRestartRefusedCount;
 static LONG InterlockedExchange(LONG*p,LONG v){LONG o=*p;*p=v;return o;}
@@ -86,7 +86,7 @@ static uint32_t control[2],cpu_status[2];
 static void event(const char*s){size_t n=strlen(s);assert(used+n+2<sizeof(events));memcpy(events+used,s,n);used+=(unsigned)n;events[used++]=' ';events[used]=0;}
 static int effect(int n,const char*s){event(s);return fail_stage==n?STATUS_DEVICE_BUSY:STATUS_SUCCESS;}
 static void check(int v,const char*s){checks++;if(!v){failures++;fprintf(stderr,"FAIL %s trace=%s\n",s,events);}}
-static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a){return a&&a->J813UnifiedResourcesReady&&a->StartMode==2;}
+static BOOLEAN AgxwIsUnifiedOwner(PAGXW_ADAPTER a){return a&&a->J813UnifiedResourcesReady&&a->StartMode==2;}
 static int AgxwSelectHardwareProfile(PAGXW_ADAPTER a){a->profile.uat.l0_bit=42;return effect(1,"profile");}
 static struct profile *AgxwHardwareProfile(PAGXW_ADAPTER a){return &a->profile;}
 static int agxw_start_policy_for_mode(int m,int*p){*p=m;return 0;}
@@ -98,10 +98,10 @@ static uint32_t reg_unified,reg_session,reg_probe;
 /* AgxwG17ConsumeStartArm's contract (G17.c): NOT_ARMED = nothing consumed;
  * ARM_STUCK = the delete was attempted and not proven; SUCCESS = deleted. */
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a,const wchar_t*name,ULONG expected){(void)a;(void)name;event("unified-arm");if(reg_unified!=expected)return AGXW_G17_STATUS_NOT_ARMED;reg_unified=0;return fail_stage==2?AGXW_G17_STATUS_ARM_STUCK:STATUS_SUCCESS;}
-static void AgxwJ813DeleteDcpArms(PAGXW_ADAPTER a){(void)a;event("dcp-arms-deleted");reg_session=reg_probe=0;}
+static void AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER a){(void)a;event("dcp-arms-deleted");reg_session=reg_probe=0;}
 /* M1 ruling 6: the image and PDO pin taken at the unified arm's consumption (modelled). */
 static unsigned pins;
-static void AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER a){(void)a;pins++;event("pin");}
+static void AgxwUnifiedPinImageUntilReboot(PAGXW_ADAPTER a){(void)a;pins++;event("pin");}
 static int AgxwG17ConsumeRenderArm(PAGXW_ADAPTER a){(void)a;return effect(2,"render-arm");}
 static int AgxwClaimStartDeviceMarker(void){event("marker");return marker;}
 static void AgxwLoadTunables(PAGXW_ADAPTER a){(void)a;}
@@ -153,24 +153,24 @@ static void AgxwG17RenderJournal(PAGXW_ADAPTER a,USHORT d,USHORT r,LONG s,ULONG 
 
 #define DCP_ARM UINT32_C(0x44313348) /* 'D13H', one of the display core's accepted session arms */
 static void reset(AGXW_ADAPTER*a){memset(a,0,sizeof(*a));a->J813UnifiedResourcesReady=a->DisplayInitialized=1;agxw_lifecycle_init(&a->Lifecycle);events[0]=0;used=0;pins=0;fail_stage=marker=0;
- reg_unified=AGXW_J813_UNIFIED_ARM;reg_session=DCP_ARM;reg_probe=DCP_ARM;journal_count=0;
+ reg_unified=AGXW_UNIFIED_ARM;reg_session=DCP_ARM;reg_probe=DCP_ARM;journal_count=0;
  /* What the preflight's admission sets for an armed H1 (FP8: its only writer). */
  a->J813NoGpuProducer=1;}
 static int start(AGXW_ADAPTER*a,ULONG*ns,ULONG*nc){DXGKRNL_INTERFACE i={sizeof(i),a};DXGK_START_INFO s={0};*ns=*nc=99;return AgxwG17BackendStart(a,&s,&i,ns,nc,1);}
 static void save(const char*dir,const char*name,int status){char p[1024];snprintf(p,sizeof(p),"%s/%s.json",dir,name);FILE*f=fopen(p,"w");assert(f);fprintf(f,"{\"case\":\"%s\",\"status\":%d,\"trace\":\"%s\",\"arms_left\":[%u,%u,%u],\"checks\":%u,\"failures\":%u}\n",name,status,events,reg_unified!=0,reg_session!=0,reg_probe!=0,checks,failures);fclose(f);}
-int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;ULONG ns,nc;int r;char name[64];struct agxw_j813_arms in;struct agxw_j813_admission adm;
+int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;ULONG ns,nc;int r;char name[64];struct agxw_unified_arms in;struct agxw_unified_admission adm;
  /* ---- Admission: one decision per blocker (FP1-FP6). ---- */
- memset(&in,0,sizeof(in));check(agxw_j813_admit(&in,&adm)==AGXW_J813_MODE_NONE&&adm.refusal==AGXW_J813_REFUSE_NOT_ARMED&&adm.blocked_before==7u&&adm.blocked_after==7u,"unarmed: mode none, blocked 7 -> 7 (refused as today)");
- in.unified_arm=0x4a313344u;in.dcp_session_arm=DCP_ARM;check(agxw_j813_admit(&in,&adm)==AGXW_J813_MODE_NONE&&adm.refusal==AGXW_J813_REFUSE_UNKNOWN_MODE&&adm.blocked_after==7u,"another value in the unified arm: unknown mode, refused");
- in.unified_arm=AGXW_J813_UNIFIED_ARM;in.dcp_session_arm=0;check(agxw_j813_admit(&in,&adm)==AGXW_J813_MODE_NONE&&adm.refusal==AGXW_J813_REFUSE_DCP_ARM&&adm.blocked_after==7u,"J13U without the DCP session arm: refused before any arm is consumed");
- in.dcp_session_arm=0x12345678u;check(agxw_j813_admit(&in,&adm)==AGXW_J813_MODE_NONE&&adm.refusal==AGXW_J813_REFUSE_DCP_ARM,"a DCP session arm the display core would not accept: refused");
- in.dcp_session_arm=DCP_ARM;check(agxw_j813_admit(&in,&adm)==AGXW_J813_MODE_FULL_NO_PRODUCER&&adm.blocked_before==7u&&adm.blocked_after==0u&&adm.refusal==0u,"armed: full-no-producer, blocked 7 -> 0");
- check(adm.reason[0]==AGXW_J813_REASON_PRIMARY_STANDARD_CPU&&adm.reason[1]==AGXW_J813_REASON_GPU_NO_PRODUCER&&adm.gpu_gate_version==AGXW_J813_NP_GATE_VERSION&&adm.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT,"one recorded reason per blocker: standard CPU primary, no GPU producer, nominal cadence as an accepted limit");
- {uint32_t reason=0;check(agxw_j813_admit_primary(AGXW_J813_MODE_NONE,&reason)==0&&agxw_j813_admit_gpu_lease(AGXW_J813_MODE_NONE,&reason,&(uint32_t){1})==0&&agxw_j813_admit_cadence(AGXW_J813_MODE_NONE,&reason)==0,"no blocker is admitted outside the full-no-producer mode");}
- {struct agxw_j813_admission_v2 v2;agxw_j813_admission_v2_fill(&adm,0,16u,&in,&v2);check(v2.magic==AGXW_J813_ADMISSION_V2_MAGIC&&v2.version==2u&&v2.bytes==sizeof(v2)&&v2.mode==AGXW_J813_MODE_FULL_NO_PRODUCER&&v2.blocked_before==7u&&v2.blocked_after==0u&&v2.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT&&v2.unified_arm_seen==AGXW_J813_UNIFIED_ARM&&v2.dcp_session_arm_seen==DCP_ARM&&v2.gpu_gate_version==AGXW_J813_NP_GATE_VERSION,"V2 record: mode, masks before and after, one reason per blocker, the arm values read (not consumed)");{char p[1024];snprintf(p,sizeof(p),"%s/admission-v2.bin",argv[1]);FILE*f=fopen(p,"wb");assert(f&&sizeof(v2)==60u);fwrite(&v2,sizeof(v2),1,f);fclose(f);}}
+ memset(&in,0,sizeof(in));check(agxw_unified_admit(&in,&adm)==AGXW_UNIFIED_MODE_NONE&&adm.refusal==AGXW_UNIFIED_REFUSE_NOT_ARMED&&adm.blocked_before==7u&&adm.blocked_after==7u,"unarmed: mode none, blocked 7 -> 7 (refused as today)");
+ in.unified_arm=0x4a313344u;in.dcp_session_arm=DCP_ARM;check(agxw_unified_admit(&in,&adm)==AGXW_UNIFIED_MODE_NONE&&adm.refusal==AGXW_UNIFIED_REFUSE_UNKNOWN_MODE&&adm.blocked_after==7u,"another value in the unified arm: unknown mode, refused");
+ in.unified_arm=AGXW_UNIFIED_ARM;in.dcp_session_arm=0;check(agxw_unified_admit(&in,&adm)==AGXW_UNIFIED_MODE_NONE&&adm.refusal==AGXW_UNIFIED_REFUSE_DCP_ARM&&adm.blocked_after==7u,"J13U without the DCP session arm: refused before any arm is consumed");
+ in.dcp_session_arm=0x12345678u;check(agxw_unified_admit(&in,&adm)==AGXW_UNIFIED_MODE_NONE&&adm.refusal==AGXW_UNIFIED_REFUSE_DCP_ARM,"a DCP session arm the display core would not accept: refused");
+ in.dcp_session_arm=DCP_ARM;check(agxw_unified_admit(&in,&adm)==AGXW_UNIFIED_MODE_FULL_NO_PRODUCER&&adm.blocked_before==7u&&adm.blocked_after==0u&&adm.refusal==0u,"armed: full-no-producer, blocked 7 -> 0");
+ check(adm.reason[0]==AGXW_UNIFIED_REASON_PRIMARY_STANDARD_CPU&&adm.reason[1]==AGXW_UNIFIED_REASON_GPU_NO_PRODUCER&&adm.gpu_gate_version==AGXW_UNIFIED_NP_GATE_VERSION&&adm.reason[2]==AGXW_UNIFIED_REASON_CADENCE_NOMINAL_LIMIT,"one recorded reason per blocker: standard CPU primary, no GPU producer, nominal cadence as an accepted limit");
+ {uint32_t reason=0;check(agxw_unified_admit_primary(AGXW_UNIFIED_MODE_NONE,&reason)==0&&agxw_unified_admit_gpu_lease(AGXW_UNIFIED_MODE_NONE,&reason,&(uint32_t){1})==0&&agxw_unified_admit_cadence(AGXW_UNIFIED_MODE_NONE,&reason)==0,"no blocker is admitted outside the full-no-producer mode");}
+ {struct agxw_unified_admission_v2 v2;agxw_unified_admission_v2_fill(&adm,0,16u,&in,&v2);check(v2.magic==AGXW_UNIFIED_ADMISSION_V2_MAGIC&&v2.version==2u&&v2.bytes==sizeof(v2)&&v2.mode==AGXW_UNIFIED_MODE_FULL_NO_PRODUCER&&v2.blocked_before==7u&&v2.blocked_after==0u&&v2.reason[2]==AGXW_UNIFIED_REASON_CADENCE_NOMINAL_LIMIT&&v2.unified_arm_seen==AGXW_UNIFIED_ARM&&v2.dcp_session_arm_seen==DCP_ARM&&v2.gpu_gate_version==AGXW_UNIFIED_NP_GATE_VERSION,"V2 record: mode, masks before and after, one reason per blocker, the arm values read (not consumed)");{char p[1024];snprintf(p,sizeof(p),"%s/admission-v2.bin",argv[1]);FILE*f=fopen(p,"wb");assert(f&&sizeof(v2)==60u);fwrite(&v2,sizeof(v2),1,f);fclose(f);}}
  /* ---- Cadence (FP20-FP21). ---- */
- check(agxw_j813_cadence_matches(166667u,60000u)&&agxw_j813_cadence_matches(166666u,60000u)&&agxw_j813_cadence_matches(83333u,120000u)&&agxw_j813_cadence_matches(166834u,59940u),"nominal interval equals the mode refresh (60, 120, 59.94 Hz, one 100 ns step of rounding)");
- check(!agxw_j813_cadence_matches(166669u,60000u)&&!agxw_j813_cadence_matches(83333u,60000u)&&!agxw_j813_cadence_matches(0u,60000u)&&!agxw_j813_cadence_matches(166667u,0u),"a nominal interval that is not the mode's refresh is refused");
+ check(agxw_unified_cadence_matches(166667u,60000u)&&agxw_unified_cadence_matches(166666u,60000u)&&agxw_unified_cadence_matches(83333u,120000u)&&agxw_unified_cadence_matches(166834u,59940u),"nominal interval equals the mode refresh (60, 120, 59.94 Hz, one 100 ns step of rounding)");
+ check(!agxw_unified_cadence_matches(166669u,60000u)&&!agxw_unified_cadence_matches(83333u,60000u)&&!agxw_unified_cadence_matches(0u,60000u)&&!agxw_unified_cadence_matches(166667u,0u),"a nominal interval that is not the mode's refresh is refused");
  /* ---- Start: armed H1 (FP14, FP18, FP23). ---- */
  reset(&a);r=start(&a,&ns,&nc);check(r==0&&ns==1&&nc==1&&a.Started,"full start publishes 1 source and 1 child");
  check(strstr(events,"profile unified-arm pin marker pool gpu-boot params queues mailbox dcp-start caps poll")!=NULL&&!strstr(events,"prewarm"),"order: arm (pinned at consumption), marker, pool, GPU firmware, render init, mailbox, display, caps, poll; no prewarm in the no-producer state");
@@ -178,14 +178,14 @@ int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;ULONG ns,nc;int r;c
  /* ---- The gate: every kind refused with a recorded reason (FP15). ---- */
  {uint8_t render[8]={0},compute[8]={1,0},other[8]={7,0},priv[32]={0};NTSTATUS g;
   priv[0]=6;priv[28]=1;/* v6 with one primary-write range */
-  g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,1u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_RENDER]==1&&journal_count==1&&journal_reason==AGXW_G17_REASON_NO_PRODUCER&&(journal_where&AGXW_J813_NP_WHERE_STATE_SET),"render submit refused, counted, journaled with NO_PRODUCER and the recorded state");
-  g=AgxwJ813NoProducerRefuse(&a,compute,8u,NULL,0u,2u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_COMPUTE]==1&&journal_count==2,"compute submit refused, counted, journaled");
-  g=AgxwJ813NoProducerRefuse(&a,render,8u,(const struct agxw_submit_private*)(const void*)priv,32u,3u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_GPU_WRITE]==1&&a.J813NoProducerRefused[AGXW_J813_NP_RENDER]==2&&(journal_where&0x100u),"v6 primary-write declaration refused and counted as a GPU-write declaration");
-  g=AgxwJ813NoProducerRefuse(&a,other,8u,NULL,0u,4u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_OTHER]==1,"any other command refused");
-  g=AgxwJ813NoProducerRefuse(&a,NULL,0u,NULL,0u,5u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_OTHER]==2,"an empty command refused");
+  g=AgxwUnifiedNoProducerRefuse(&a,render,8u,NULL,0u,1u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_UNIFIED_NP_RENDER]==1&&journal_count==1&&journal_reason==AGXW_G17_REASON_NO_PRODUCER&&(journal_where&AGXW_UNIFIED_NP_WHERE_STATE_SET),"render submit refused, counted, journaled with NO_PRODUCER and the recorded state");
+  g=AgxwUnifiedNoProducerRefuse(&a,compute,8u,NULL,0u,2u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_UNIFIED_NP_COMPUTE]==1&&journal_count==2,"compute submit refused, counted, journaled");
+  g=AgxwUnifiedNoProducerRefuse(&a,render,8u,(const struct agxw_submit_private*)(const void*)priv,32u,3u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_UNIFIED_NP_GPU_WRITE]==1&&a.J813NoProducerRefused[AGXW_UNIFIED_NP_RENDER]==2&&(journal_where&0x100u),"v6 primary-write declaration refused and counted as a GPU-write declaration");
+  g=AgxwUnifiedNoProducerRefuse(&a,other,8u,NULL,0u,4u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_UNIFIED_NP_OTHER]==1,"any other command refused");
+  g=AgxwUnifiedNoProducerRefuse(&a,NULL,0u,NULL,0u,5u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_UNIFIED_NP_OTHER]==2,"an empty command refused");
   /* Fail safe: the owner decides, not the flag; a FALSE flag never opens the gate. */
-  a.J813NoGpuProducer=0;g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,6u);check(g==STATUS_NOT_SUPPORTED&&journal_count==6&&!(journal_where&AGXW_J813_NP_WHERE_STATE_SET),"unified owner with the state flag clear: still refused, journaled without the state bit");
-  a.J813NoGpuProducer=1;a.StartMode=AGXW_START_MODE_G17_RENDER;g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,7u);check(g==STATUS_SUCCESS&&journal_count==6,"not the unified owner: the gate passes work on unchanged (render-only adapters)");a.StartMode=AGXW_START_MODE_FULL;}
+  a.J813NoGpuProducer=0;g=AgxwUnifiedNoProducerRefuse(&a,render,8u,NULL,0u,6u);check(g==STATUS_NOT_SUPPORTED&&journal_count==6&&!(journal_where&AGXW_UNIFIED_NP_WHERE_STATE_SET),"unified owner with the state flag clear: still refused, journaled without the state bit");
+  a.J813NoGpuProducer=1;a.StartMode=AGXW_START_MODE_G17_RENDER;g=AgxwUnifiedNoProducerRefuse(&a,render,8u,NULL,0u,7u);check(g==STATUS_SUCCESS&&journal_count==6,"not the unified owner: the gate passes work on unchanged (render-only adapters)");a.StartMode=AGXW_START_MODE_FULL;}
  /* ---- Refusals before the arm: nothing consumed (FP3, FP24). ---- */
  reset(&a);fail_stage=1;r=start(&a,&ns,&nc);check(r!=0&&reg_unified&&reg_session&&reg_probe&&!strstr(events,"unified-arm"),"failure before the arm consumes nothing");save(argv[1],"before-arm",r);
  reset(&a);reg_unified=0;r=start(&a,&ns,&nc);check(r!=0&&reg_session&&reg_probe&&!strstr(events,"marker")&&!strstr(events,"pool")&&!pins,"unarmed start: refused at the arm, DCP arms intact, no marker, pool or pin");save(argv[1],"unarmed",r);

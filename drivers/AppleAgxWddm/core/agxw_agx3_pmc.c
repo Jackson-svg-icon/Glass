@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Original C. Layout and policy follow public Linux e50ba38
  * drivers/pmdomain/apple/pmc.c (T8142) and drivers/soc/apple/clpc.c. */
-#include "agxw_g17_pmc.h"
+#include "agxw_agx3_pmc.h"
 #include <string.h>
 
 #define RAIL_MASK(rail) (0xfu << (4u * (rail)))

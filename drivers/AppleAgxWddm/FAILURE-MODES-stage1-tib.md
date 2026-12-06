@@ -4,8 +4,8 @@ Written before the code (repo AGENTS.md). Driver 0.19.19.0, on top of
 0.19.18.0 (refusal evidence). Design: side-session note
 `j813-g17-step5-frame-params-design.md` sections 2, 3, 5 and 6; the cause is
 in `j813-g17-4b-translate-gap.md`. Scope: the command check in
-`core/agxw_g17_job.c` (`translate_to`, `check_command`) and its evidence in
-`core/agxw_g17_job.h`. Nothing else in the driver changes.
+`core/agxw_agx3_job.c` (`translate_to`, `check_command`) and its evidence in
+`core/agxw_agx3_job.h`. Nothing else in the driver changes.
 
 ## Why
 
@@ -29,7 +29,7 @@ further generation. The check refuses a command whose width, height, layers,
   takes `tib_blocks`. The TIB is on-chip; Linux allocates nothing for it
   either.
 - **It is encoded in three places, all in the fragment descriptor**
-  (`core/agxw_g17_render.c`):
+  (`core/agxw_agx3_render.c`):
   - register 0x10051 in the main fragment register list (:358);
   - +0x1f38 (:663);
   - +0x1fac = `tib << 33 | 0x300` (:674).
@@ -65,7 +65,7 @@ further generation. The check refuses a command whose width, height, layers,
    `TIB_BLOCKS` (5), mask bit 4, `retained[4]` = the job's current tib (0 at
    open), `command[4]` = the refused tib, `compared` = 0. The REFUSAL line
    (`agxw_g17_refusal_account`) then reads where[6:4] = 5 and detail =
-   retained | command << 32, with no change to `core/agxw_g17_refusal.c`.
+   retained | command << 32, with no change to `core/agxw_agx3_refusal.c`.
    From 0.19.19.0 on, mismatch 5 can only come from the cap, because tib is
    no longer compared.
 4. Each generation record names the tib it encoded (`tib_blocks`, which was

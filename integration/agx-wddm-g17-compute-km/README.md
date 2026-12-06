@@ -4,11 +4,11 @@
 kernel-mode wiring of compute can fail; this suite proves the rows it can
 offline. The pieces under test are production C:
 
-- `core/agxw_g17_job.c`: `agxw_g17_job_check_compute`,
+- `core/agxw_agx3_job.c`: `agxw_g17_job_check_compute`,
   `agxw_g17_job_submit_compute`, the compute phases of
   `agxw_g17_job_service`, `agxw_g17_job_compute_evidence`, over the compute
-  port `core/agxw_g17_compute.c`.
-- `core/agxw_g17_refusal.c` and the DDI journal ring (`agxw_g17_boot.c`).
+  port `core/agxw_agx3_compute.c`.
+- `core/agxw_agx3_refusal.c` and the DDI journal ring (`agxw_agx3_boot.c`).
 
 `km/AppleAgxWddmG17Render.c` cannot build on a host; its routing
 (`AgxwG17RenderSubmitLocked` from the header on, `AgxwG17rPublish`, the pending

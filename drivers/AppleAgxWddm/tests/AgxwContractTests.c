@@ -2002,7 +2002,7 @@ static void test_va_layouts(void)
               memcmp(&bad, &g14, sizeof(g14)) == 0,
           "G14 params give the G14 layout");
 
-    /* The J813 GET_PARAMS reply (agxw_g17_params.c): Linux's window. */
+    /* The J813 GET_PARAMS reply (agxw_agx3_params.c): Linux's window. */
     check(agxw_va_layout_from_params(17u, UINT64_C(0x4000),
                                      (UINT64_C(1) << 42) - UINT64_C(0x8000),
                                      UINT64_C(0x20000000), &j813) == 0,

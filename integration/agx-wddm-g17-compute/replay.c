@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* C engine of the G17 compute differential (run.py). Reads the same case file
  * as reference.rs and prints `id status hex` lines in the same format, from
- * drivers/AppleAgxWddm/core/agxw_g17_compute.c (and the translate/sksm units
+ * drivers/AppleAgxWddm/core/agxw_agx3_compute.c (and the translate/sksm units
  * it calls). Built under ASan/UBSan. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "agxw_g17_compute.h"
+#include "agxw_agx3_compute.h"
 
 /* ---- Reader / writer ------------------------------------------------------------------------ */
 

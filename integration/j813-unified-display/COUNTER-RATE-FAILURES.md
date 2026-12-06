@@ -3,7 +3,7 @@
 Written 2026-11-17 after boot 160. The armed start (0bba7fe, package 0.20.1.0)
 was admitted, then the GPU boot stopped in its first stage: AgxwG17BootTrace
 v3, stage 1 ADMIT, failed_stage 1, status -1, detail 0xC0F000003B9ACA00
-(core/agxw_g17_boot.c:699-701, counter_hz != 24 MHz). km/AppleAgxWddmG17.c:1164
+(core/agxw_agx3_boot.c:699-701, counter_hz != 24 MHz). km/AppleAgxWddmG17.c:1164
 read CNTFRQ_EL0 = 1,000,000,000.
 
 The counter really runs at 1 GHz:
@@ -24,7 +24,7 @@ CR1. The admit refuses a real 1 GHz counter (boot 160). Required: accept a
 CR2. Waits computed with 24 ticks/us on a 1 GHz counter: every boot wait
      would expire 41.7 times too early. Required: every deadline and every
      elapsed figure uses the admitted ticks per microsecond. Affected:
-     core/agxw_g17_boot.c:220 and :230; core/agxw_g17_job.c:1547, :1557,
+     core/agxw_agx3_boot.c:220 and :230; core/agxw_agx3_job.c:1547, :1557,
      :2347 and :2856.
 CR3. Overflow in a deadline product. Deadlines are 32-bit microseconds (boot)
      and 32-bit milliseconds (compute). At 1000 ticks/us the largest products
@@ -49,7 +49,7 @@ CR5. The figures are lost after the start. Required: the reported frequency,
      'G17K' v1, 40 bytes), beside AgxwG17BootTrace. The trace keeps its v3
      layout.
 CR6. A firmware-facing time value changes. The only one is the graph
-     build's boot_timestamp (core/agxw_g17_graph.c:133-134): the raw ops.counter
+     build's boot_timestamp (core/agxw_agx3_graph.c:133-134): the raw ops.counter
      value, which was 1 GHz units on boot 153 when the firmware reached
      RUNNING. Required: unchanged. Check: the replay's messages to the
      firmware stay byte-identical to the pinned transcript at 24 MHz, and the

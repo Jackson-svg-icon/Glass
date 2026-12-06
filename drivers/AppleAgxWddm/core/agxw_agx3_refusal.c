@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-/* 0.19.18.0 refusal evidence (agxw_g17_refusal.h). Pure, no allocation. */
-#include "agxw_g17_refusal.h"
+/* 0.19.18.0 refusal evidence (agxw_agx3_refusal.h). Pure, no allocation. */
+#include "agxw_agx3_refusal.h"
 
 #include <string.h>
 
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_translate.h"
 
 #define HEADER AGXW_G17_REFUSAL_HEADER_BYTES
 #define NO_FIELD AGXW_G17_REFUSAL_NO_FIELD

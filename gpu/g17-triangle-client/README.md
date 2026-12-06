@@ -75,7 +75,7 @@ Host-test inputs (read in place, never copied into the repo): `BUNDLE=`,
 `LINUX_RGBA=` (defaults under `/path/to/aurora-silicon/j813/
 j813-linux/artifacts/gpu/`), and `LINUX_TREE=` for `asahi_drm.h` at
 `e50ba38` (skipped, not failed, when absent). `make host-test TRANSLATE=1`
-also parses the payload with the helper-owned `agxw_g17_translate.c`
+also parses the payload with the helper-owned `agxw_agx3_translate.c`
 (opt-in because that file is being edited elsewhere).
 
 ## Run on the J813 guest
@@ -289,7 +289,7 @@ not the client:
   for the same reason.
 - The J813 profile (`core/agxw_profile.c:15-22`) makes
   `[0x10_0000_0000, 0x18_0000_0000)` driver-private, while Linux
-  (`m5-drm-render.c:281`, native VA) and `core/agxw_g17_job.c:36` start the
+  (`m5-drm-render.c:281`, native VA) and `core/agxw_agx3_job.c:36` start the
   kernel range at `0x10_0040_0000`; 18 of the 35 runs are in the first 4 MiB.
 - The existing submit path completes a packet without executing it when
   `WRITE_SET_COMPLETE` is absent and fallback pages exist

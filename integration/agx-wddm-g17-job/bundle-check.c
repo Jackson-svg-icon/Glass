@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Offline check of core/agxw_g17_bundle.c.
+ * Offline check of core/agxw_agx3_bundle.c.
  *  - synthetic bundles (generated here, no captured data): accept + every refusal
  *  - optional real inputs (local only, never committed): the private bundle and
  *    the Linux J813 hardware output RGBA for the oracle
  * usage: bundle-check [bundle.bin output.rgba]
  */
-#include "agxw_g17_bundle.h"
+#include "agxw_agx3_bundle.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

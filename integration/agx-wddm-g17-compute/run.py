@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Differential E2E: the C G17 compute port vs the public Linux Rust.
 
-The C (drivers/AppleAgxWddm/core/agxw_g17_compute.c) must equal, byte for
+The C (drivers/AppleAgxWddm/core/agxw_agx3_compute.c) must equal, byte for
 byte, the Linux e50ba38 m5 Rust with its compute payload parsed in the
 asahi_drm.h layout (the verbatim e50ba38 g18/uapi/command.rs parser) plus the
 G17 exact-prior refusal. Every case where that reference differs from the
@@ -81,8 +81,8 @@ DIVERGENCE = [
 # admits, only in these classes.
 ADMITS_ONLY_KMD = {"scs_0x80"}
 REFUSES_ONLY_KMD = {"m5_scs_prior_0x40_0x58"}
-SOURCE = CORE / "agxw_g17_compute.c"
-DEPS = [CORE / "agxw_g17_translate.c", CORE / "agxw_g17_sksm.c"]
+SOURCE = CORE / "agxw_agx3_compute.c"
+DEPS = [CORE / "agxw_agx3_translate.c", CORE / "agxw_agx3_sksm.c"]
 INCLUDES = ["-I", CORE, "-I", KMD]
 MIN_CASES = 7000
 FRAME_LIMIT = 4096
@@ -129,7 +129,7 @@ UNREACHABLE = {
         "0x24000 of 2^64 (kernel Rust panics on the unchecked add): not generated.",
 }
 
-# Each mutant is a plausible porting mistake in agxw_g17_compute.c; every one
+# Each mutant is a plausible porting mistake in agxw_agx3_compute.c; every one
 # must change at least one case.
 MUTANTS = [
     ("parse: G18 suffix behind bit 2 (m5)", "(get32(payload, 0) & AGXW_G17_COMPUTE_G18_RESOURCES)",
@@ -367,7 +367,7 @@ def main():
         run([cc] + SANITIZED + INCLUDES + [HERE / "replay.c", SOURCE] + DEPS + ["-o", out / "replay"],
             "c-build.log")
         engines["c"] = out / "replay"
-        obj = out / "agxw_g17_compute.o"
+        obj = out / "agxw_agx3_compute.o"
         run([cc] + STRICT + INCLUDES + ["-c", SOURCE, "-o", obj], "strict-compute.log")
         names = capture(["nm", "-u", obj]).split()
         if platform.system() == "Darwin":
@@ -386,7 +386,7 @@ def main():
                  "/X", "-imsvc", shim, "/I", CORE, "/I", KMD, "--", SOURCE], f"clang-cl-{target}.log")
         run([cc, "--target=aarch64-pc-windows-msvc", "-std=c11", "-ffreestanding", "-O2",
              "-fstack-usage", "-isystem", shim] + INCLUDES +
-            ["-c", SOURCE, "-o", out / "agxw_g17_compute.obj"], "stack-compute.log", cwd=out)
+            ["-c", SOURCE, "-o", out / "agxw_agx3_compute.obj"], "stack-compute.log", cwd=out)
         frames = {}
         for line in (out / "agxw_g17_compute.su").read_text().splitlines():
             where, size, kind = line.split("\t")
@@ -528,9 +528,9 @@ def main():
                     continue
                 mdir = out / "mutants" / f"{k:02d}"
                 mdir.mkdir(parents=True)
-                (mdir / "agxw_g17_compute.c").write_text(text.replace(old, new))
+                (mdir / "agxw_agx3_compute.c").write_text(text.replace(old, new))
                 rc = run([cc, "-std=c11", "-O1", "-w"] + INCLUDES + [HERE / "replay.c",
-                         mdir / "agxw_g17_compute.c"] + DEPS + ["-o", mdir / "replay"],
+                         mdir / "agxw_agx3_compute.c"] + DEPS + ["-o", mdir / "replay"],
                          f"mutants/{k:02d}/build.log", check=False)
                 if rc != 0:
                     mutants.append({"name": name, "killed": False, "why": "did not build"})
@@ -565,7 +565,7 @@ def main():
             (out / name).unlink()
         (out / "cases.json").write_text(json.dumps(meta))
         report["sources"] = {str(p.relative_to(ROOT)): sha(p.read_bytes()) for p in
-                             [SOURCE, CORE / "agxw_g17_compute.h"] + DEPS +
+                             [SOURCE, CORE / "agxw_agx3_compute.h"] + DEPS +
                              [HERE / "reference.rs", HERE / "replay.c", HERE / "cases.py", HERE / "run.py"]}
     except Exception as e:  # noqa: BLE001 - every failure goes into the receipt
         failures.append({"reason": f"harness error: {e}"})

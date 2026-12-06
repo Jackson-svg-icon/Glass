@@ -5,7 +5,7 @@
 drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md section N. All production C
 built on the host (clang, ASan/UBSan):
 
-1. e2e.c: the production job core (agxw_g17_job.c + agxw_g17_compute.c) on the
+1. e2e.c: the production job core (agxw_agx3_job.c + agxw_agx3_compute.c) on the
    production startup core against the job suite's firmware model, extended
    with queue 12 (integration/agx-wddm-g17-job/replay.c), the production
    refusal core and DDI journal, and the miniport's routing mirrored call for
@@ -14,7 +14,7 @@ built on the host (clang, ASan/UBSan):
 2. decode-ddi-journal.py --json --registry on every boot: the compute reasons,
    REFUSAL lines, TIB lines and the persisted compute record must decode to
    what the cases recorded in expect.txt.
-3. Mutants: plausible wiring mistakes in agxw_g17_job.c; each must fail a case.
+3. Mutants: plausible wiring mistakes in agxw_agx3_job.c; each must fail a case.
 
 Writes --output/result.json: the sha256 of every source, binary and artifact,
 every command, the case table, the decoder verdicts and the mutants.
@@ -42,7 +42,7 @@ PRIVATE = Path("/path/to/aurora-silicon/j813/j813-linux/artifacts/gpu")
 DEFAULT_BUNDLE = PRIVATE / "m5-25g76-graphics.bin"
 DEFAULT_RGBA = PRIVATE / "m5-drm-application-triangle-20260912.rgba"
 RGBA_SHA256 = "ce4e527e102b5e2f3f0585a6c045bc3eca14e5d225da0a8f3dc24b53f8c60a13"
-JOB_C = CORE / "agxw_g17_job.c"
+JOB_C = CORE / "agxw_agx3_job.c"
 CORE_SOURCES = [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle",
                                                     "translate", "compute", "refusal")] + \
     [CORE / "agxw_kernel_uat.c", UAT / "agx_uat.c"]
@@ -282,8 +282,8 @@ def main():
                     text = text.replace(old, new)
                 work = out / "mutants" / name
                 work.mkdir(parents=True)
-                (work / "agxw_g17_job.c").write_text(text)
-                sources = [work / "agxw_g17_job.c" if p == JOB_C else p for p in CORE_SOURCES]
+                (work / "agxw_agx3_job.c").write_text(text)
+                sources = [work / "agxw_agx3_job.c" if p == JOB_C else p for p in CORE_SOURCES]
                 built = run(mutant_flags + [HERE / "e2e.c"] + sources + ["-o", work / "e2e"],
                             f"mutant-{name}-build.log") == 0
                 mrc = run([work / "e2e", work] + inputs, f"mutant-{name}.log", timeout=900) if built else None

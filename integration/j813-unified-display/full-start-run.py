@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Stage E: the FULL unified start with no GPU producer (FULL-NO-PRODUCER-FAILURES.md).
 Actual bodies: AgxwG17BackendStart, AgxwG17ConsumeUnifiedArm, the no-producer
-gate AgxwJ813NoProducerRefuse, the admission core and the lifecycle; OS,
+gate AgxwUnifiedNoProducerRefuse, the admission core and the lifecycle; OS,
 registry arms, firmware and display effects modeled. Source checks cover the
 call sites the model does not run. Mutants must fail. Create-only artifact
 folder; result.json pins every input. Offline; no hardware claim.
@@ -43,7 +43,7 @@ def main():
               k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmUnifiedGpu.c', k / 'AppleAgxWddmUnified.c',
               k / 'AppleAgxWddmUnifiedRender.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
               c / 'agxw_unified_admission.h', c / 'agxw_unified_noprod.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
-              c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayDirectPlatform.c',
+              c / 'agxw_lifecycle.h', c / 'agxw_agx3_boot.h', d / 'AppleDisplayDirectPlatform.c',
               d / 'AppleDisplayDirectSessionCore.h']
     cores = sorted(p for p in c.glob('agxw_unified_*.c') if p.name != 'agxw_unified_resources.c')
     inputs += cores
@@ -53,13 +53,13 @@ def main():
     disp, hdr = (k / 'AppleAgxWddmDisplay.c').read_text(), (k / 'AppleAgxWddm.h').read_text()
     platform, session_h = (d / 'AppleDisplayDirectPlatform.c').read_text(), (d / 'AppleDisplayDirectSessionCore.h').read_text()
     (o / 'full-start-kmd.inc').write_text('\n'.join([fn(g17, 'AgxwG17ConsumeUnifiedArm'),
-                                                     fn(main_c, 'AgxwJ813StartFailedAfterArm'),
+                                                     fn(main_c, 'AgxwUnifiedStartFailedAfterArm'),
                                                      fn(main_c, 'AgxwG17BackendStart'),
-                                                     fn(j813, 'AgxwJ813NoProducerRefuse')]) + '\n')
+                                                     fn(j813, 'AgxwUnifiedNoProducerRefuse')]) + '\n')
 
     # The call sites and facts the model does not run (FP4, FP5, FP8, FP15-FP17, FP21).
     submit = body(render, 'AgxwG17RenderSubmitLocked')
-    gate_at = submit.index('AgxwJ813NoProducerRefuse(')
+    gate_at = submit.index('AgxwUnifiedNoProducerRefuse(')
     later = [n for n in ('AgxwG17rOpenJob(', 'AgxwG17rRebindJob(', 'agxw_g17_job_check_compute(',
                          'AgxwPrimaryWritesAcquireLocked(', 'AgxwG17rPublish(') if n in submit]
     admission_c = (c / 'agxw_unified_admission.c').read_text()
@@ -75,7 +75,7 @@ def main():
             fns = [x.group(1) for x in re.finditer(r'(?m)^(?:static\s+)?[A-Z][A-Z_]*\s+(Agxw\w+)\(', text[:m.start()])]
             job_calls.setdefault(name, set()).add(fns[-1] if fns else '?')
     allowed = {'AgxwG17rOpenJob', 'AgxwG17rRebindJob', 'AgxwG17rPublish', 'AgxwG17RenderSubmitLocked'}
-    preflight = body(j813, 'AgxwJ813UnifiedPreflight')
+    preflight = body(j813, 'AgxwUnifiedPreflight')
     start_flip = body(disp, 'AgxwStartDisplayFlip')
     backend = fn(main_c, 'AgxwG17BackendStart')
     # Q2: every assignment to J813NoGpuProducer in km/*.c, by file (one expected: the preflight).
@@ -85,7 +85,7 @@ def main():
         'the gate runs before any job open, rebind, compute check, write set or publish':
             all(gate_at < submit.index(n) for n in later) and len(later) >= 3,
         'the gate is the first thing AgxwG17RenderSubmitLocked does after its argument checks':
-            re.search(r'return STATUS_INVALID_DEVICE_STATE;\s*(?:/\*.*?\*/\s*)*(?:status\s*=\s*)?AgxwJ813NoProducerRefuse\(',
+            re.search(r'return STATUS_INVALID_DEVICE_STATE;\s*(?:/\*.*?\*/\s*)*(?:status\s*=\s*)?AgxwUnifiedNoProducerRefuse\(',
                       submit[:gate_at + 40], re.S) is not None and
             submit.index('return STATUS_INVALID_DEVICE_STATE;') < gate_at and
             submit.count('return', 0, gate_at) == submit[:gate_at].count('return STATUS_INVALID_DEVICE_STATE;'),
@@ -106,7 +106,7 @@ def main():
             'J813ConsumeArm(PhysicalDeviceObject, L"DcpSessionArm"' in platform and
             'J813ConsumeArm(PhysicalDeviceObject, L"DcpProbeArm"' in platform,
         'J813 flip start refuses a nominal interval that is not the mode refresh':
-            'agxw_j813_cadence_matches(' in start_flip,
+            'agxw_unified_cadence_matches(' in start_flip,
         'GetScanLine still refuses for J813 (no fabricated raster)': 'STATUS_NOT_SUPPORTED' in body(disp, 'AgxwGetScanLine')
             if re.search(r'\bAgxwGetScanLine\(', disp) else True,
         'no prewarm in the unified start': 'AgxwG17SessionStartPrewarm(adapter);' in backend and
@@ -151,7 +151,7 @@ def main():
     mutants = []
     for name, file, old, new, witness in [
         ('gate-off', 'full-start-kmd.inc', 'GATE', 'GATE', 'render submit refused'),
-        ('dcp-arms-kept', 'full-start-kmd.inc', 'AgxwJ813StartFailedAfterArm(adapter, Unified);',
+        ('dcp-arms-kept', 'full-start-kmd.inc', 'AgxwUnifiedStartFailedAfterArm(adapter, Unified);',
          '(void)0;', 'leaves none of the three arms set'),
         ('prewarm-on', 'full-start-kmd.inc', 'if (!Unified)\n        AgxwG17SessionStartPrewarm(adapter);',
          'AgxwG17SessionStartPrewarm(adapter);', 'no prewarm')]:
@@ -162,7 +162,7 @@ def main():
         text = (m / file).read_text()
         if name == 'gate-off':
             # The gate's deciding condition (fail-safe form, 57de19d): the owner test.
-            needle = 'if (!AgxwIsJ813UnifiedOwner(Adapter))\n        return STATUS_SUCCESS;'
+            needle = 'if (!AgxwIsUnifiedOwner(Adapter))\n        return STATUS_SUCCESS;'
             assert text.count(needle) == 1, name
             text = text.replace(needle, 'if (1)\n        return STATUS_SUCCESS;')
         else:

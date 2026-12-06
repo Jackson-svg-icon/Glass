@@ -5,14 +5,14 @@
  * J516c (T6031, M3 Max, G15C, macOS 27.2 / 26B123 / RTKit-3514.41.1)
  * render & compute job engine, WDK-free and polled.
  *
- * Dispatched from core/agxw_g17_job.c when boot->config.is_g15c != 0.
+ * Dispatched from core/agxw_agx3_job.c when boot->config.is_g15c != 0.
  * Implements the exact 26B123 single-ASC HAL200 work/microsequence/QueueInfo/
  * PB/UMA ABI verified against live J516c gfx-text.elf and T6031 G15C 4-cluster
  * hardware register sets (0x10061/0x10069/0x10071 USC_EXEC_BASE = 0x100_0000_0000).
  */
 #include <stddef.h>
 #include <stdint.h>
-#include "agxw_g17_job.h"
+#include "agxw_agx3_job.h"
 
 #if defined(__cplusplus)
 extern "C" {

@@ -11,7 +11,7 @@
 #include "AppleAgxWddm.h"
 
 #include "agx_publication_coordinator.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_scheduler_notification.h"
 
 /* KeSetTimer's relative DueTime unit is 100ns, so one millisecond is 10000.
@@ -147,7 +147,7 @@ static BOOLEAN AgxwCompletionHasHardwareOrFenceWork(
              InterlockedCompareExchange(
                  &Adapter->ApplicationRingTail, 0, 0)) ||
             /* G17 render: no interrupt; this poll is the only pump. */
-            (AgxwUsesG17Backend(Adapter) &&
+            (AgxwUsesAgx3Backend(Adapter) &&
              (AgxwG17RenderWorkOutstanding(Adapter) ||
               AgxwG17IrqRingHasPending(Adapter))));
 }
@@ -1313,7 +1313,7 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
          AGXW_MAILBOX_WORK_CLOSED) != 0 ||
         !AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         if (AgxwG17IrqActive(Adapter)) {
             BOOLEAN need_timer_fast =
                 ForceFast || AgxwG17RenderNeedsTimerFastPoll(Adapter) ||
@@ -1426,7 +1426,7 @@ static VOID AgxwCompletionG17WakeDpc(
     if (adapter == NULL || adapter->Stopping || adapter->PnpRetainedStop ||
         !adapter->Started)
         return;
-    if (AgxwUsesG17Backend(adapter) && AgxwG17IrqRingHasPending(adapter))
+    if (AgxwUsesAgx3Backend(adapter) && AgxwG17IrqRingHasPending(adapter))
         (void)AgxwCompletionWakeFromG17Irq(adapter);
 }
 
@@ -1504,7 +1504,7 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
             Adapter->ApplicationRingHead != Adapter->ApplicationRingTail ||
             InterlockedCompareExchange(
                 &Adapter->FenceDependencyPendingCount, 0, 0) > 0 ||
-            (AgxwUsesG17Backend(Adapter) &&
+            (AgxwUsesAgx3Backend(Adapter) &&
              (AgxwG17RenderWorkOutstanding(Adapter) ||
               AgxwG17IrqRingHasPending(Adapter))));
 }
@@ -1716,7 +1716,7 @@ static void AgxwSchedulerWorkerService(void *Context)
         return;
     /* On G17, service hardware completions FIRST to minimize IrqToSvc latency
      * before pumping optional preemption/fence-dependency queues. */
-    if (AgxwUsesG17Backend(context->Adapter)) {
+    if (AgxwUsesAgx3Backend(context->Adapter)) {
         AgxwG17RenderService(context->Adapter);
         (void)AgxwSubmitFenceDependencyPump(context->Adapter);
         (void)AgxwSubmitPreemptHeldPump(context->Adapter);
@@ -1847,7 +1847,7 @@ static VOID AgxwCompletionHardwarePollExecutePass(PAGXW_ADAPTER adapter)
 
 static BOOLEAN AgxwCompletionSkipInitialPassForTaWatch(PAGXW_ADAPTER Adapter)
 {
-    if (Adapter == NULL || !AgxwUsesG17Backend(Adapter) ||
+    if (Adapter == NULL || !AgxwUsesAgx3Backend(Adapter) ||
         Adapter->Stopping || Adapter->PnpRetainedStop || !Adapter->Started)
         return FALSE;
     if (!AgxwG17RenderHasTaWatch(Adapter) ||
@@ -1910,7 +1910,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                  * then yield to the 250 us EX_TIMER_HIGH_RESOLUTION timer so
                  * this priority-16 thread never starves DWM or input. */
                 if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) == 0 &&
-                    AgxwUsesG17Backend(adapter) &&
+                    AgxwUsesAgx3Backend(adapter) &&
                     !adapter->Stopping && !adapter->PnpRetainedStop &&
                     adapter->Started &&
                     AgxwG17RenderHasTaWatch(adapter)) {
@@ -2111,7 +2111,7 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
      * even though every page-table store has completed. */
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started ||
-        (AgxwUsesG17Backend(Adapter) && AgxwCompletionThreadRunning(Adapter)) ||
+        (AgxwUsesAgx3Backend(Adapter) && AgxwCompletionThreadRunning(Adapter)) ||
         InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
         return;
@@ -2203,7 +2203,7 @@ static VOID AgxwCompletionHardwarePollTimer(
      * fences are outstanding, no IRQ messages are queued, idle service is not
      * yet due, and no legacy/fence/G14 work is pending; simply re-arm the
      * 250 ms idle watchdog timer. */
-    if (AgxwUsesG17Backend(adapter) && AgxwG17IrqActive(adapter) &&
+    if (AgxwUsesAgx3Backend(adapter) && AgxwG17IrqActive(adapter) &&
         !AgxwG17RenderFencesOutstanding(adapter) &&
         !AgxwG17IrqRingHasPending(adapter) &&
         !AgxwG17RenderIdlePollDue(adapter) &&
@@ -3902,7 +3902,7 @@ static BOOLEAN AgxwLegacyDrainReleaseCheckWake(PAGXW_ADAPTER Adapter)
 
 static BOOLEAN AgxwCompletionWakeLegacyAndRelease(PAGXW_ADAPTER Adapter)
 {
-    if (AgxwUsesG17Backend(Adapter) &&
+    if (AgxwUsesAgx3Backend(Adapter) &&
         AgxwCompletionThreadRunning(Adapter)) {
         AGXW_POLL_WORK_CLAIM claim =
             AgxwCompletionClaimHardwarePollWorker(Adapter);
@@ -4051,7 +4051,7 @@ static VOID AgxwLegacyDrainRelease(PAGXW_ADAPTER Adapter)
             }
             if (ReadULongAcquire(&Adapter->LegacySchedulerCount) == 0u)
                 continue;
-            if (AgxwUsesG17Backend(Adapter) &&
+            if (AgxwUsesAgx3Backend(Adapter) &&
                 AgxwCompletionThreadRunning(Adapter)) {
                 AGXW_POLL_WORK_CLAIM claim =
                     AgxwCompletionClaimHardwarePollWorker(Adapter);
@@ -4124,13 +4124,13 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
          * paging/present fence newer than a G17 fence still queued or running
          * would tell VidSch that render finished; hold it until the G17 fence
          * is reported (the G17 notify kicks this drain again). */
-        if (AgxwUsesG17Backend(Adapter) &&
+        if (AgxwUsesAgx3Backend(Adapter) &&
             AgxwG17RenderHoldsFence(Adapter, (UINT)(uint32_t)packed))
             break;
         for (sync_try = 0u; ; sync_try++) {
             notify_status = AgxwLegacyNotificationTry(Adapter, packed);
             if (notify_status != STATUS_DEVICE_BUSY || sync_try >= 24u ||
-                !AgxwUsesG17Backend(Adapter) ||
+                !AgxwUsesAgx3Backend(Adapter) ||
                 Adapter->Stopping || Adapter->PnpRetainedStop ||
                 !Adapter->Started)
                 break;
@@ -4398,7 +4398,7 @@ static ULONG AgxwImmediateFenceQueueDepth(PAGXW_ADAPTER Adapter)
 static BOOLEAN AgxwPreemptCanAcknowledge(PAGXW_ADAPTER Adapter)
 {
     return Adapter != NULL &&
-           !(AgxwUsesG17Backend(Adapter) && AgxwG17RenderFencesOutstanding(Adapter)) &&
+           !(AgxwUsesAgx3Backend(Adapter) && AgxwG17RenderFencesOutstanding(Adapter)) &&
            AgxwSubmitPreemptAdmissionReferenceCount(Adapter) == 0u &&
            InterlockedCompareExchange(
                &Adapter->PreemptTransactionBoundaryReady, 0, 0) != 0 &&

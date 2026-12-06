@@ -675,7 +675,7 @@ invisible to you. It is not part of the WDDM VA space at all.
 
 **J813 (M5, G17G).** The 42-bit layout of Linux e50ba38's M5 backend
 (`m5/drm.rs` `user_range`, `file.rs`), published by the G17 GET_PARAMS
-(`core/agxw_g17_params.c`):
+(`core/agxw_agx3_params.c`):
 
 ```
 0x0000_0000_0000_0000 .. 0x0000_0000_0000_3FFF   RESERVED, do not use (see below)
@@ -1378,7 +1378,7 @@ from the same `agxkmd_t6020_params` core that serves the ioctl today.
 On a J813 G17 render adapter the payload is the 616-byte
 `drm_asahi_params_global` of Mesa cd05d39 / Linux e50ba38 (the 592-byte block
 plus `usc_generation`, `gpu_hal_generation`, `memory_limit`,
-`client_memory_limit`; `core/agxw_g17_params.h`), the identity announces
+`client_memory_limit`; `core/agxw_agx3_params.h`), the identity announces
 `params_blob_size = 616`, and `payload_size` must equal it. Values and the
 Windows-vs-Linux differences: `integration/agx-wddm-g17-params`.
 

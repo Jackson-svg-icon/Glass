@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Offline replay of the production J813 G17 startup core
- * (drivers/AppleAgxWddm/core/agxw_g17_boot.c) against a model of the J813
+ * (drivers/AppleAgxWddm/core/agxw_agx3_boot.c) against a model of the J813
  * SGX/PMGR registers, both ASCWrap v6 mailboxes and both 25G76 firmware
  * roles. The model enforces the public Linux ordering and protocol
  * (FAILURE-MODEL.md) and injects one failure per case. It walks the real
@@ -13,7 +13,7 @@
  * includes this file gets the model and run_case() without the startup cases
  * and main(), plus the `ext` hooks below (all NULL here).
  */
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -68,7 +68,7 @@ static struct {
     unsigned twin_journal;
     ULONG twin_journal_twins, twin_journal_in_use;
     ULONG64 twin_journal_pid;
-    BOOLEAN g14;                            /* AgxwUsesG17Backend answers FALSE */
+    BOOLEAN g14;                            /* AgxwUsesAgx3Backend answers FALSE */
     unsigned g17_flush_notes, tlbi;         /* FLUSH_TLB: G17 notes, per-ASID invalidations */
     /* Item 50: active-published TTBAT slot and native ASID invalidations (Boot 183). */
     unsigned g17_asid_flushes;
@@ -298,7 +298,7 @@ BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
     return model_allocation_index(Handle) >= 0;
 }
 
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !model.g14; }
+BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !model.g14; }
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter) { (void)Adapter; return FALSE; }
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter, ULONG Kind) { (void)Adapter; (void)Kind; }
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter) { (void)Adapter; }
@@ -403,7 +403,7 @@ static HANDLE AgxwPagingProcessFromSystemContextLocked(PAGXW_ADAPTER Adapter, PV
 { (void)Adapter; (void)Context; return model.paging_process; }
 
 /* What SetRootPageTable and FLUSH_TLB reach in other files (Context.c,
- * G17Render.c, Uat.c), and the two G17 journal encoders (core/agxw_g17_boot.c,
+ * G17Render.c, Uat.c), and the two G17 journal encoders (core/agxw_agx3_boot.c,
  * the same bit layout, not linked: that core needs the whole G17 graph). */
 BOOLEAN AgxwResolveSetRootContextLocked(HANDLE hContext, PAGXW_ADAPTER Adapter, uint32_t *VmId,
                                         UINT *ContextKind, PAGXW_DEVICE *Device, UINT *Detail)

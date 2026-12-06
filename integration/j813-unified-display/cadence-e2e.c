@@ -338,7 +338,7 @@ static void fp21_cases(int only_wrong)
             check(refused_by_j813 > 0, "120 Hz selections exist and the J813 timing refuses them (60 Hz only)");
             check(delta == 20000u && 3u * delta == (uint64_t)hz_seen * 1000u,
                   "|166667 x 60000 - 10^10| = 20000: one third of a 100 ns step from exact (allowed: one step)");
-            check(agxw_j813_cadence_matches(166667u, 60000u) && !agxw_j813_cadence_matches(166668u, 60000u),
+            check(agxw_unified_cadence_matches(166667u, 60000u) && !agxw_unified_cadence_matches(166668u, 60000u),
                   "the real pair passes; the next integer up (1.33 steps) would not");
             snprintf(x, sizeof(x), "\"refresh_hz\":%u,\"refresh_millihz\":%u,\"period_100ns\":%u,\"delta_scaled\":%llu,"
                      "\"allowed_scaled\":%u,\"steps_from_exact\":\"1/3\",\"starts_run\":%u,\"selections_refused_by_j813_timing\":%u,"
@@ -364,7 +364,7 @@ static void fp21_cases(int only_wrong)
                 rates++;
                 s = (uint64_t)p * (uint64_t)(hz * 1000u);
                 dlt = s > UINT64_C(10000000000) ? s - UINT64_C(10000000000) : UINT64_C(10000000000) - s;
-                if (2u * dlt > (uint64_t)hz * 1000u || !agxw_j813_cadence_matches(p, hz * 1000u)) bad++;
+                if (2u * dlt > (uint64_t)hz * 1000u || !agxw_unified_cadence_matches(p, hz * 1000u)) bad++;
             }
             check(rates == 1000u && bad == 0, "1..1000 Hz: the core's period is within half a step of 10^10/mHz and passes");
             snprintf(x, sizeof(x), "\"rates\":%u,\"outside_half_step\":%u,", rates, bad);

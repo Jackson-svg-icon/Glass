@@ -1,6 +1,6 @@
 # J813 PMC memory/fabric floor for G17 work: failure model
 
-Written before `core/agxw_g17_pmc.c`. Reference: public Linux e50ba38
+Written before `core/agxw_agx3_pmc.c`. Reference: public Linux e50ba38
 `drivers/pmdomain/apple/pmc.c` (T8142 layout), `drivers/soc/apple/clpc.c`
 (T8142 table, GPU input), `arch/arm64/boot/dts/apple/t8142-j813.dts` (PMC
 node), `drivers/gpu/drm/asahi/m5/drm.rs` (M5ClpcInput).

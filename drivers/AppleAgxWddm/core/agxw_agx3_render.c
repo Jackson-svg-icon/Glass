@@ -4,7 +4,7 @@
  * using the MIT option of their GPL-2.0-only OR MIT license (render.rs is
  * MIT). Register order, values and record offsets are the public Linux ones;
  * comments name the Rust function each block ports. */
-#include "agxw_g17_render.h"
+#include "agxw_agx3_render.h"
 #include <string.h>
 
 #define TILE_WIDTH UINT64_C(32)

@@ -626,7 +626,7 @@ static LONG fno_producer_refused(void)
 {
     LONG n = 0;
 
-    for (unsigned k = 0; k < AGXW_J813_NP_KINDS; k++)
+    for (unsigned k = 0; k < AGXW_UNIFIED_NP_KINDS; k++)
         n += FA.J813NoProducerRefused[k];
     return n;
 }

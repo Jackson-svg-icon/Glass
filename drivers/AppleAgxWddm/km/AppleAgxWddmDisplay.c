@@ -344,7 +344,7 @@ static BOOLEAN AgxwDisplayFlipDropHasCookie(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG Flags)
 {
     return (Flags & AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
-        (AgxwIsJ813UnifiedOwner(Adapter) &&
+        (AgxwIsUnifiedOwner(Adapter) &&
          (Flags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u);
 }
 
@@ -637,10 +637,10 @@ typedef struct _AGXW_DISPLAY_SNAPSHOT_TELEMETRY {
     volatile LONG Stopping;
     BOOLEAN HaveV1;
     BOOLEAN HaveV2;
-    struct agxw_j813_snapshot_copy_v1 V1;
-    struct agxw_j813_refill_origin_v1 Origin1;
-    struct agxw_j813_refill_origin_v2 Origin2;
-    struct agxw_j813_snapshot_copy_v2 V2;
+    struct agxw_unified_snapshot_copy_v1 V1;
+    struct agxw_unified_refill_origin_v1 Origin1;
+    struct agxw_unified_refill_origin_v2 Origin2;
+    struct agxw_unified_snapshot_copy_v2 V2;
 } AGXW_DISPLAY_SNAPSHOT_TELEMETRY, *PAGXW_DISPLAY_SNAPSHOT_TELEMETRY;
 
 static VOID AgxwDisplaySnapshotTelemetryWorker(_In_ PVOID Context)
@@ -653,10 +653,10 @@ static VOID AgxwDisplaySnapshotTelemetryWorker(_In_ PVOID Context)
     for (;;) {
         BOOLEAN do_v1 = FALSE;
         BOOLEAN do_v2 = FALSE;
-        struct agxw_j813_snapshot_copy_v1 v1;
-        struct agxw_j813_refill_origin_v1 o1;
-        struct agxw_j813_refill_origin_v2 o2;
-        struct agxw_j813_snapshot_copy_v2 v2;
+        struct agxw_unified_snapshot_copy_v1 v1;
+        struct agxw_unified_refill_origin_v1 o1;
+        struct agxw_unified_refill_origin_v2 o2;
+        struct agxw_unified_snapshot_copy_v2 v2;
         KIRQL old_irql;
 
         KeAcquireSpinLock(&tel->Lock, &old_irql);
@@ -1190,7 +1190,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayVsyncRundownCompleted, 0, 0) != 0) {
         return STATUS_DEVICE_NOT_READY;
     }
-    j813 = AgxwIsJ813UnifiedOwner(Adapter);
+    j813 = AgxwIsUnifiedOwner(Adapter);
     if (Adapter->Display.ActiveVsyncPeriod100ns == 0u ||
         Adapter->Display.ActiveRefreshMilliHz == 0u ||
         Adapter->Display.ActiveRefreshHz == 0u) {
@@ -1209,7 +1209,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
      * 5.4 steps longer than 166667, about one extra tick every 8.6 minutes.
      * That is part of the accepted
      * limit; a tick advances nothing (the displayed cookie moves on D590). */
-    if (j813 && !agxw_j813_cadence_matches(
+    if (j813 && !agxw_unified_cadence_matches(
                     Adapter->Display.ActiveVsyncPeriod100ns,
                     Adapter->Display.ActiveRefreshMilliHz)) {
         (VOID)InterlockedExchange(&Adapter->DisplayFlipLastStatus,
@@ -1344,7 +1344,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     /* Fix (b): the unified owner scans its standard primaries only through
      * the two snapshot slots, each mapped here once, before publication. */
-    if (AgxwIsJ813UnifiedOwner(Adapter)) {
+    if (AgxwIsUnifiedOwner(Adapter)) {
         status = AgxwDisplayMapSnapshotSlots(Adapter, surface_bytes);
         if (!NT_SUCCESS(status)) {
             goto DirectFailure;
@@ -2797,7 +2797,7 @@ NTSTATUS AgxwGetScanLine(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (AgxwIsJ813UnifiedOwner(adapter))
+    if (AgxwIsUnifiedOwner(adapter))
         return STATUS_NOT_SUPPORTED;
 
     /*
@@ -3153,10 +3153,10 @@ static VOID AgxwDisplayMapScanoutResult(
 
 static VOID AgxwDisplayStageSnapshotTelemetry(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _In_opt_ const struct agxw_j813_snapshot_copy_v1 *V1,
-    _In_opt_ const struct agxw_j813_refill_origin_v1 *Origin1,
-    _In_opt_ const struct agxw_j813_refill_origin_v2 *Origin2,
-    _In_opt_ const struct agxw_j813_snapshot_copy_v2 *V2)
+    _In_opt_ const struct agxw_unified_snapshot_copy_v1 *V1,
+    _In_opt_ const struct agxw_unified_refill_origin_v1 *Origin1,
+    _In_opt_ const struct agxw_unified_refill_origin_v2 *Origin2,
+    _In_opt_ const struct agxw_unified_snapshot_copy_v2 *V2)
 {
     PAGXW_DISPLAY_SNAPSHOT_TELEMETRY tel =
         (PAGXW_DISPLAY_SNAPSHOT_TELEMETRY)Adapter->DisplaySnapshotTelemetry;
@@ -3194,20 +3194,20 @@ static VOID AgxwDisplayStageSnapshotTelemetry(
 static VOID AgxwDisplayFlushSnapshotV2(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Force)
 {
-    struct agxw_j813_snapshot_copy_v2 record;
+    struct agxw_unified_snapshot_copy_v2 record;
     LONG64 now = (LONG64)KeQueryInterruptTime();
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (!Force && Adapter->DisplaySnapshotV2FlushedAt != 0 &&
          now - Adapter->DisplaySnapshotV2FlushedAt <
-             (LONG64)AGXW_J813_SNAPSHOT_COPY_FLUSH_100NS))
+             (LONG64)AGXW_UNIFIED_SNAPSHOT_COPY_FLUSH_100NS))
         return;
     Adapter->DisplaySnapshotV2FlushedAt = now != 0 ? now : 1;
     /* The counters, read whole (each is interlocked; the record is a
      * snapshot, not a transaction). */
     record = Adapter->DisplaySnapshotV2;
-    record.magic = AGXW_J813_SNAPSHOT_COPY_V2_MAGIC;
-    record.version = AGXW_J813_SNAPSHOT_COPY_V2_VERSION;
+    record.magic = AGXW_UNIFIED_SNAPSHOT_COPY_V2_MAGIC;
+    record.version = AGXW_UNIFIED_SNAPSHOT_COPY_V2_VERSION;
     record.bytes = (uint32_t)sizeof(record);
     record.flushes = ++Adapter->DisplaySnapshotV2.flushes;
     AgxwDisplayStageSnapshotTelemetry(Adapter, NULL, NULL, NULL, &record);
@@ -3223,11 +3223,11 @@ static VOID AgxwDisplayAccountSnapshotCopy(
     _In_ LONG64 LockWaitTicks, _In_ LONG64 CopyTicks, _In_ LONG64 Frequency,
     _In_ SIZE_T Bytes)
 {
-    struct agxw_j813_snapshot_copy_v1 record;
-    struct agxw_j813_refill_origin_v1 origin;
-    struct agxw_j813_refill_origin_v2 origin2;
-    struct agxw_j813_snapshot_copy_v2 v2;
-    const struct agxw_j813_snapshot_copy_v2 *s = &Adapter->DisplaySnapshotV2;
+    struct agxw_unified_snapshot_copy_v1 record;
+    struct agxw_unified_refill_origin_v1 origin;
+    struct agxw_unified_refill_origin_v2 origin2;
+    struct agxw_unified_snapshot_copy_v2 v2;
+    const struct agxw_unified_snapshot_copy_v2 *s = &Adapter->DisplaySnapshotV2;
     uint64_t wait_us = 0u;
     uint64_t copy_us = 0u;
     LONG64 now;
@@ -3250,7 +3250,7 @@ static VOID AgxwDisplayAccountSnapshotCopy(
 
     RtlZeroMemory(&origin2, sizeof(origin2));
     origin2.magic = origin.magic;
-    origin2.version = AGXW_J813_REFILL_ORIGIN_V2_VERSION;
+    origin2.version = AGXW_UNIFIED_REFILL_ORIGIN_V2_VERSION;
     origin2.bytes = (uint32_t)sizeof(origin2);
     origin2.set_address_copies = origin.set_address_copies;
     origin2.blt_represent_copies = origin.blt_represent_copies;
@@ -3270,8 +3270,8 @@ static VOID AgxwDisplayAccountSnapshotCopy(
     Adapter->DisplaySnapshotV2FlushedAt = now != 0 ? now : 1;
     Adapter->DisplaySnapshotV2.v1 = record;
     v2 = Adapter->DisplaySnapshotV2;
-    v2.magic = AGXW_J813_SNAPSHOT_COPY_V2_MAGIC;
-    v2.version = AGXW_J813_SNAPSHOT_COPY_V2_VERSION;
+    v2.magic = AGXW_UNIFIED_SNAPSHOT_COPY_V2_MAGIC;
+    v2.version = AGXW_UNIFIED_SNAPSHOT_COPY_V2_VERSION;
     v2.bytes = (uint32_t)sizeof(v2);
     v2.flushes = ++Adapter->DisplaySnapshotV2.flushes;
 
@@ -3717,7 +3717,7 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             if (((ULONG)InterlockedCompareExchange(
                      &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
                  AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
-                (AgxwIsJ813UnifiedOwner(Adapter) &&
+                (AgxwIsUnifiedOwner(Adapter) &&
                  ((ULONG)InterlockedCompareExchange(
                       &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
                   AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u)) {
@@ -4437,7 +4437,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                  * host-tested); the expiry is decided below, unlocked. */
                 uint32_t cause = AGXW_DISPLAY_CWRC_NONE;
                 uint32_t action = agxw_display_flip_before_refill(
-                    standard_state, AgxwJ813ProducerMode(adapter) ? 1 : 0, 0, &cause);
+                    standard_state, AgxwUnifiedProducerMode(adapter) ? 1 : 0, 0, &cause);
 
                 if (action == AGXW_DISPLAY_FLIP_RETAIN)
                     cwrc = (enum agxw_display_cwrc_cause)cause;
@@ -4562,7 +4562,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
             uint32_t cause = AGXW_DISPLAY_CWRC_NONE;
 
             if (agxw_display_flip_before_refill(
-                    standard_state, AgxwJ813ProducerMode(adapter) ? 1 : 0,
+                    standard_state, AgxwUnifiedProducerMode(adapter) ? 1 : 0,
                     AgxwDisplayParkExpired(adapter, generation, AGXW_DISPLAY_PARK_GPU_WRITE)
                         ? 1 : 0,
                     &cause) == AGXW_DISPLAY_FLIP_RETAIN) {
@@ -5685,7 +5685,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
     /* Ruling 8, as for the blt re-present: a plane-off is not an address set,
      * and on the unified owner it must not inherit a stale marker that would
      * latch its zero PrimaryAddress. */
-    if (AgxwIsJ813UnifiedOwner(Adapter))
+    if (AgxwIsUnifiedOwner(Adapter))
         Adapter->DisplayFlipSlotSetAddressFlags[
             (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
     slot_state = AgxwDisplayMpoStateForSlot(Adapter, slot);
@@ -6058,7 +6058,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
      * those of whichever address set last used the slot index (the release
      * does not clear them), and a stale FlipOnNextVSync latched the blt's
      * address. Other owners keep their blt latching as it is. */
-    if (AgxwIsJ813UnifiedOwner(Adapter))
+    if (AgxwIsUnifiedOwner(Adapter))
         Adapter->DisplayFlipSlotSetAddressFlags[
             (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
     {

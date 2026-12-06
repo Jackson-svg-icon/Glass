@@ -30,8 +30,8 @@ REFERENCE_SHA = {
     "submission.rs": "53223fb17075d20d1b67f1630cc95fe8cf228d61e9be5d41401b89f737f60be8",
     "completion.rs": "4db22874f842c04d983c56331819d3cfd850f649e1146ff3119206ce0c6a6d60",
 }
-ENCODERS = [CORE / "agxw_g17_render.c", CORE / "agxw_g17_sksm.c"]
-HEADERS = [CORE / "agxw_g17_render.h", CORE / "agxw_g17_sksm.h"]
+ENCODERS = [CORE / "agxw_agx3_render.c", CORE / "agxw_agx3_sksm.c"]
+HEADERS = [CORE / "agxw_agx3_render.h", CORE / "agxw_agx3_sksm.h"]
 MIN_CASES = 9000
 MIN_VALID_PER_OP = 200
 SANITIZED = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-fsanitize=address,undefined",
@@ -446,7 +446,7 @@ def main():
         # 8. Mutation testing: every plausible porting mistake must be caught.
         mutants = []
         if not args.no_mutants:
-            sources = {"render": CORE / "agxw_g17_render.c", "sksm": CORE / "agxw_g17_sksm.c"}
+            sources = {"render": CORE / "agxw_agx3_render.c", "sksm": CORE / "agxw_agx3_sksm.c"}
             for name, target, old, new in MUTANTS:
                 work = out / "mutants" / name
                 work.mkdir(parents=True)
@@ -456,7 +456,7 @@ def main():
                 assert text.count(old) == 1, f"mutant {name}: anchor not unique"
                 (work / sources[target].name).write_text(text.replace(old, new))
                 built = run([cc, "-std=c11", "-O1", "-w", "-I", work, HERE / "replay.c",
-                             work / "agxw_g17_render.c", work / "agxw_g17_sksm.c", "-o",
+                             work / "agxw_agx3_render.c", work / "agxw_agx3_sksm.c", "-o",
                              work / "replay"], f"mutant-{name}-build.log", check=False) == 0
                 rc = run([work / "replay", case_file, work / "results.txt"],
                          f"mutant-{name}.log", check=False) if built else None

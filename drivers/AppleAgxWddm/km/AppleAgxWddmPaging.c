@@ -17,8 +17,8 @@
  */
 
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
-#include "agxw_g17_compute.h"
+#include "agxw_agx3_boot.h"
+#include "agxw_agx3_compute.h"
 
 /* Guard both the primary and optional secondary KMD driver ranges (J516c G15C
  * CLIENT_APERTURE [0x70_0000_0000, 0x71_0000_0000)); a 32 MiB leaf table can
@@ -1892,12 +1892,12 @@ static ULONG AgxwTwinEntriesResolveLocked(
                  (frame << NTASI_AGX_UAT_PAGE_BITS) - dma_twin < (uint64_t)AGXW_WDDM_LARGE_PAGE_SIZE)
             keep = TRUE;
         else if (Level == 0u &&
-                 (!AgxwUsesG17Backend(Adapter) || AgxwG17LocalPoolReady(Adapter)) &&
+                 (!AgxwUsesAgx3Backend(Adapter) || AgxwG17LocalPoolReady(Adapter)) &&
                  Adapter->BackingPoolPartition.vidmm_local_size != 0u &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) >= Adapter->BackingPoolPartition.vidmm_local_base &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) - Adapter->BackingPoolPartition.vidmm_local_base <
                      Adapter->BackingPoolPartition.vidmm_local_size &&
-                 (!AgxwUsesG17Backend(Adapter) || !AuthorityRequired ||
+                 (!AgxwUsesAgx3Backend(Adapter) || !AuthorityRequired ||
                   (Authority != NULL && (uint64_t)Authority[index] == value)))
             keep = TRUE;
         if (!keep) {
@@ -3382,7 +3382,7 @@ static BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter)
      * through its normal path while those structures exist. The legacy
      * backend keeps the gate: its flush writes registers the stop powers
      * down. */
-    if (Adapter != NULL && Adapter->Stopping && AgxwUsesG17Backend(Adapter))
+    if (Adapter != NULL && Adapter->Stopping && AgxwUsesAgx3Backend(Adapter))
         return Adapter->HardwarePrepared && Adapter->Uat != NULL;
     /* G17 render: no G14 hardware graph or kernel UAT root exists; the G17
      * firmware session owns TTBAT (AgxwG17RenderSetRootLocked). */
@@ -3390,7 +3390,7 @@ static BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter)
            Adapter->HardwarePrepared &&
            ((Adapter->HardwareState.started != 0u && Adapter->Uat != NULL &&
              Adapter->UserUat.kernel_root_configured != 0u) ||
-            (AgxwUsesG17Backend(Adapter) && Adapter->Uat != NULL));
+            (AgxwUsesAgx3Backend(Adapter) && Adapter->Uat != NULL));
 }
 
 static BOOLEAN AgxwPagingRootAddressValid(
@@ -4219,7 +4219,7 @@ static ULONG AgxwRevokeFramesLocked(
             marked[marked_count++] = shadow->OwnerProcess;
         /* Boot 2 (M3, case A): the revoke's own mark refuses the walked
          * process's submits; it is counted as a walked change. */
-        if (AgxwUsesG17Backend(Adapter) && shadow->OwnerProcess != NULL &&
+        if (AgxwUsesAgx3Backend(Adapter) && shadow->OwnerProcess != NULL &&
             AgxwG17RenderProcessWalkedLocked(Adapter, shadow->OwnerProcess))
             AgxwPagingWalkedChangeLocked(Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_REVOKE);
         AgxwG17RenderNoteDroppedLocked(
@@ -4267,7 +4267,7 @@ static ULONG AgxwRevokeApertureRangeLocked(
      * UPDATE) with its FLUSH_TLB not yet sent; every unmap of mapped pages
      * returns only after the invalidate. */
     KeMemoryBarrier();
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         /* After the GPU off nothing is left to invalidate, and nothing of
          * the GPU's is touched. */
         if (!AgxwPagingGpuDeadLocked(Adapter))
@@ -4315,7 +4315,7 @@ static VOID AgxwPagingChangeEndLocked(
     AGXW_UNUSED(Operation);
     AGXW_UNUSED(Level);
     AGXW_UNUSED(Va);
-    if (Changed == 0u || !AgxwUsesG17Backend(Adapter))
+    if (Changed == 0u || !AgxwUsesAgx3Backend(Adapter))
         return;
     AgxwBumpUatMutationGenerationLocked(Adapter);
     AgxwG17RenderNotePteChangeLocked(Adapter, Process);
@@ -4354,7 +4354,7 @@ static BOOLEAN AgxwPagingWalkedBusyLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
 {
     PAGXW_PROCESS process;
 
-    if (!AgxwUsesG17Backend(Adapter) || AgxwPagingGpuDeadLocked(Adapter))
+    if (!AgxwUsesAgx3Backend(Adapter) || AgxwPagingGpuDeadLocked(Adapter))
         return FALSE;
     if (!AnyProcess)
         return Process != NULL && AgxwG17RenderProcessWalkedLocked(Adapter, Process) &&
@@ -4383,7 +4383,7 @@ static BOOLEAN AgxwRangeWalkedInflightLocked(PAGXW_ADAPTER Adapter, SIZE_T First
     SIZE_T page;
     ULONG index;
 
-    if (!AgxwUsesG17Backend(Adapter) || AgxwPagingGpuDeadLocked(Adapter) || frames == NULL ||
+    if (!AgxwUsesAgx3Backend(Adapter) || AgxwPagingGpuDeadLocked(Adapter) || frames == NULL ||
         Adapter->AperturePagePfns == NULL || Adapter->PageTableShadows == NULL)
         return FALSE;
     for (page = First; page < First + Count; page++) {
@@ -4631,8 +4631,8 @@ static NTSTATUS AgxwUnmapApertureSegment(
  * timeout, the longest a job may run before the driver's service faults it:
  * a compute job's install (AGXW_G17_COMPUTE_INSTALL_BUDGET_MS, 1 s) and then
  * its dispatch (AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS, 10 s), each from its
- * doorbell (core/agxw_g17_compute.h); a render generation after the boot's
- * first has 10 s from publication (core/agxw_g17_job.c NEXT_WAIT_US). Polled
+ * doorbell (core/agxw_agx3_compute.h); a render generation after the boot's
+ * first has 10 s from publication (core/agxw_agx3_job.c NEXT_WAIT_US). Polled
  * every 10 ms, outside DeviceLock. */
 #define AGXW_PAGING_OWNER_WAIT_MS 11000u
 #define AGXW_PAGING_OWNER_POLL_MS 10u
@@ -4698,7 +4698,7 @@ static NTSTATUS AgxwPagingWalkedIdleWaitLocked(
                 (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaitOffs);
             break;
         }
-        if (AgxwUsesG17Backend(Adapter)) {
+        if (AgxwUsesAgx3Backend(Adapter)) {
             AgxwG17RenderPrepareIdleWaitLocked(Adapter);
             AgxwPagingUnlock(Adapter);
             *LockHeld = FALSE;
@@ -5009,7 +5009,7 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                  * makes the forced attempt refuse (detail 217) before
                  * anything changes: fatal by design. */
                 if (!AgxwApertureCpuUsersRemainLocked(Adapter, Args)) {
-                    if (AgxwUsesG17Backend(Adapter)) {
+                    if (AgxwUsesAgx3Backend(Adapter)) {
                         status = AgxwPagingGpuOffLocked(Adapter, (UINT)Args->Operation);
                         if (!NT_SUCCESS(status))
                             break;
@@ -5047,7 +5047,7 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                 break; /* not removed, or not confirmed: the refusal stands */
             interval.QuadPart = -10000; /* 1 ms */
         }
-        if (walked_wait && AgxwUsesG17Backend(Adapter)) {
+        if (walked_wait && AgxwUsesAgx3Backend(Adapter)) {
             AgxwG17RenderPrepareIdleWaitLocked(Adapter);
             AgxwPagingUnlock(Adapter);
             *LockHeld = FALSE;
@@ -6545,7 +6545,7 @@ static NTSTATUS AgxwPrepareSinglePageLeafEntries(
             Adapter, AGXW_UPDATE_DETAIL_SP_NOT_REPEATING,
             STATUS_INVALID_PARAMETER);
     case AGXW_SINGLE_PAGE_ERR_NOT_CONTIGUOUS:
-        if (groups[0].valid && AgxwUsesG17Backend(Adapter) &&
+        if (groups[0].valid && AgxwUsesAgx3Backend(Adapter) &&
             Update->hAllocation != NULL && TransactionOut != NULL) {
             uint64_t shadow_pte = 0u;
             uint64_t shadow_pa = 0u;
@@ -7113,7 +7113,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * ordinary refusal. Before the commit every touched group must already be
      * invalid in the AGX twin (PARTIAL_LIVE otherwise), so a live neighbouring
      * mapping is never zeroed. */
-    if (AgxwUsesG17Backend(Adapter) && !initial_table_leaf && !use64k &&
+    if (AgxwUsesAgx3Backend(Adapter) && !initial_table_leaf && !use64k &&
         !partial_initial_clear && Update->PageTableLevel == 0u &&
         Update->hAllocation == NULL &&
         ((Update->StartIndex % group_size) != 0u ||
@@ -7155,7 +7155,7 @@ static NTSTATUS AgxwUpdatePageTable(
 
     if (Update->PageTableLevel == 0u) {
         /* G17 render: J813 user pages reach 2^42 (USC window at 2^40). */
-        if ((AgxwUsesG17Backend(Adapter)
+        if ((AgxwUsesAgx3Backend(Adapter)
                  ? agxw_leaf_update_va_validate_bits(
                        Update->FirstPteVirtualAddress,
                        Update->NumPageTableEntries, logical_page_size,
@@ -7279,7 +7279,7 @@ static NTSTATUS AgxwUpdatePageTable(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
-    if (AgxwUsesG17Backend(Adapter) && Update->hProcess != NULL && Update->PageTableLevel == 0u &&
+    if (AgxwUsesAgx3Backend(Adapter) && Update->hProcess != NULL && Update->PageTableLevel == 0u &&
         (flags & 6u) == 2u && base_known && output_count < agxw_page_table_entry_count(0u))
         leaf_initial_unit = use64k ? 2u : 1u;
     table_transaction->LeafInitialUnit = leaf_initial_unit;
@@ -7391,7 +7391,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * valid entry skipped means VidMm did place a page there: that client
      * access faults instead of overwriting driver memory, and is journaled.
      * Computed here, before the no-fail commit. */
-    if (AgxwUsesG17Backend(Adapter) && Update->PageTableLevel == 0u &&
+    if (AgxwUsesAgx3Backend(Adapter) && Update->PageTableLevel == 0u &&
         output_count != 0u && !initial_table_leaf &&
         AgxwG17RenderGuardedProcessLocked(Adapter, Update->hProcess)) {
         const struct agxw_hardware_profile *profile =
@@ -7607,7 +7607,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * Skipping per-page DirectBinding table updates/rehashes on G17 avoids
      * millions of hash probes and multi-MB rehashes under exclusive DeviceLock
      * during WinUI 3 / DComp resize churn. */
-    if (!AgxwUsesG17Backend(Adapter) && Update->PageTableLevel == 0u &&
+    if (!AgxwUsesAgx3Backend(Adapter) && Update->PageTableLevel == 0u &&
         Update->hProcess != NULL && output_count != 0u) {
         uint64_t first_binding_va =
             (uint64_t)Update->FirstPteVirtualAddress &
@@ -7697,7 +7697,7 @@ static NTSTATUS AgxwUpdatePageTable(
     }
     /* G17 render (security fix 1c): a non-leaf write may have replaced a PDE
      * above driver leaves; re-assert them now, while the space is idle. */
-    if (AgxwUsesG17Backend(Adapter) && Update->PageTableLevel != 0u &&
+    if (AgxwUsesAgx3Backend(Adapter) && Update->PageTableLevel != 0u &&
         Update->hProcess != NULL)
         AgxwG17RenderPageTableChangedLocked(
             Adapter, Update->hProcess, Update->PageTableLevel);
@@ -7718,7 +7718,7 @@ static BOOLEAN AgxwUpdateDroppableLocked(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     NTSTATUS Status, LONG Detail)
 {
-    if (!AgxwUsesG17Backend(Adapter) || Update == NULL ||
+    if (!AgxwUsesAgx3Backend(Adapter) || Update == NULL ||
         Update->PageTableLevel != 0u || Update->hProcess == NULL ||
         Update->PageTableAddress.CpuVirtual == NULL ||
         (((ULONG_PTR)Update->PageTableAddress.CpuVirtual) &
@@ -7826,7 +7826,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
-    if (AgxwUsesG17Backend(Adapter) && Update->hProcess != NULL && level == 0u &&
+    if (AgxwUsesAgx3Backend(Adapter) && Update->hProcess != NULL && level == 0u &&
         (flags & 6u) == 2u && base_known && count < entries)
         table_transaction->LeafInitialUnit = use64k ? 2u : 1u;
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
@@ -7910,7 +7910,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     if (skip_count != 0u && !*HardwareSkipped)
         AgxwG17RenderNoteLeafSkip(
             Adapter, Update->hProcess, skip_count, 0u, va);
-    if (!AgxwUsesG17Backend(Adapter))
+    if (!AgxwUsesAgx3Backend(Adapter))
         AgxwDirectBindingRemoveRangeLocked(
             Adapter, Update->hProcess,
             (va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u)), (SIZE_T)count);
@@ -8102,7 +8102,7 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
     UINT flags;
     ULONG cls;
 
-    if (!AgxwUsesG17Backend(Adapter) || Update == NULL || NT_SUCCESS(InternalStatus) ||
+    if (!AgxwUsesAgx3Backend(Adapter) || Update == NULL || NT_SUCCESS(InternalStatus) ||
         InternalStatus == STATUS_DEVICE_BUSY || InternalStatus == STATUS_DEVICE_NOT_READY ||
         detail == AGXW_UPDATE_DETAIL_HEADER || detail == AGXW_UPDATE_DETAIL_PROCESS ||
         detail == AGXW_UPDATE_DETAIL_FLAGS || detail == AGXW_UPDATE_DETAIL_64K_LEVEL ||
@@ -8217,7 +8217,7 @@ static NTSTATUS AgxwUpdatePageTablePastBoundLocked(
 {
     NTSTATUS status;
 
-    if (!AgxwUsesG17Backend(Adapter))
+    if (!AgxwUsesAgx3Backend(Adapter))
         return Refusal;
     status = AgxwPagingGpuOffLocked(Adapter, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE);
     if (!NT_SUCCESS(status))
@@ -8624,7 +8624,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
 {
     const uint64_t page_size = NTASI_AGX_UAT_PAGE_SIZE;
     const uint64_t capacity = (uint64_t)(Adapter->AperturePageCount / 2u);
-    const BOOLEAN g17 = AgxwUsesG17Backend(Adapter);
+    const BOOLEAN g17 = AgxwUsesAgx3Backend(Adapter);
     struct agxw_allocation_plan plan;
     AGXW_VIRTUAL_OP op;
     uint64_t pages;
@@ -9017,7 +9017,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
              * tables may leave a client's table stale; COPY is the reader of
              * those leaves that is not the VIRTUAL plan, so the GPU off is
              * taken here, counted on its own. */
-            if ((source == NULL || destination == NULL) && AgxwUsesG17Backend(Adapter) &&
+            if ((source == NULL || destination == NULL) && AgxwUsesAgx3Backend(Adapter) &&
                 InterlockedCompareExchange(&Adapter->PagingSystemNotEstablished, 0, 0) != 0 &&
                 !AgxwPagingGpuDeadLocked(Adapter)) {
                 NTSTATUS off = AgxwPagingGpuOffLocked(
@@ -9070,7 +9070,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             /* UPDATE's driver-range guard, by UPDATE's own helper: in a
              * guarded process the entries inside the driver range are not
              * written; an unplaceable span writes none (C54). */
-            if (AgxwUsesG17Backend(Adapter) && AgxwG17RenderGuardedProcessLocked(Adapter, owner)) {
+            if (AgxwUsesAgx3Backend(Adapter) && AgxwG17RenderGuardedProcessLocked(Adapter, owner)) {
                 const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
 
                 if (AgxwLeafUpdateProfileDriverSpan(
@@ -9135,7 +9135,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             /* The destination's direct-binding records go (C56): what they
              * name is no longer what those entries map, and COPY has no
              * allocation to record a new binding for. */
-            if (!AgxwUsesG17Backend(Adapter) && source->TableLevel == 0u)
+            if (!AgxwUsesAgx3Backend(Adapter) && source->TableLevel == 0u)
                 AgxwDirectBindingRemoveRangeLocked(Adapter, owner, first_va, (SIZE_T)count);
             /* The queue mapper reconciles the span (a directory's is
              * unprovable), and a directory write re-asserts the driver
@@ -9143,7 +9143,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             AgxwNoteUserUatProcessPageTableMutationLocked(
                 Adapter, owner, source->TableLevel == 0u ? first_va : 0u,
                 source->TableLevel == 0u ? count * NTASI_AGX_UAT_PAGE_SIZE : 0u);
-            if (AgxwUsesG17Backend(Adapter) && source->TableLevel != 0u)
+            if (AgxwUsesAgx3Backend(Adapter) && source->TableLevel != 0u)
                 AgxwG17RenderPageTableChangedLocked(Adapter, owner, source->TableLevel);
         }
         (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyEntries, (LONG)(count - skip_count));
@@ -9214,7 +9214,7 @@ static NTSTATUS AgxwFlushTlb(
     if (Flush == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (AgxwUsesG17Backend(Adapter)) {
+    if (AgxwUsesAgx3Backend(Adapter)) {
         /* Avoid redundant global TLBI VMALLE1OS when RootPageTableAddress
          * matches a known published VM whose ASID was already flushed by
          * AgxwPagingChangeEndLocked since the last valid PTE change. Fall back
@@ -9623,7 +9623,7 @@ static BOOLEAN AgxwUpdatePageTableCanSkipWalkedWaitLocked(
     PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
     uint32_t index;
 
-    if (!AgxwUsesG17Backend(Adapter) || Update == NULL ||
+    if (!AgxwUsesAgx3Backend(Adapter) || Update == NULL ||
         Update->PageTableLevel != 0u || Update->hProcess == NULL ||
         Update->PageTableAddress.CpuVirtual == NULL ||
         (((ULONG_PTR)Update->PageTableAddress.CpuVirtual) &
@@ -10011,7 +10011,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                             status);
                 }
             } else if (status == STATUS_IO_TIMEOUT &&
-                       AgxwUsesG17Backend(adapter)) {
+                       AgxwUsesAgx3Backend(adapter)) {
                 /* Part 4: the gate held past its bound by GPU work (class
                  * A): the GPU off, then the UPDATE, not a failure. */
                 AgxwPagingLock(adapter);
@@ -10091,7 +10091,7 @@ NTSTATUS AgxwBuildPagingBuffer(
             AgxwPagingDeviceFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        if (paging_process == NULL && !AgxwUsesG17Backend(adapter)) {
+        if (paging_process == NULL && !AgxwUsesAgx3Backend(adapter)) {
             (VOID)InterlockedExchange(
                 &adapter->PagingFailureDetail,
                 AGXW_PAGING_DETAIL_VIRTUAL_TRANSFER_NO_DEVICE +
@@ -10107,9 +10107,9 @@ NTSTATUS AgxwBuildPagingBuffer(
                 has_plan && virtual_plan.native_local != 0u &&
                 (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) != 0u;
             BOOLEAN use_aperture =
-                (AgxwUsesG17Backend(adapter) &&
+                (AgxwUsesAgx3Backend(adapter) &&
                  (!AgxwG17LocalPoolReady(adapter) || !is_local || paging_process == NULL)) ||
-                (!AgxwUsesG17Backend(adapter) && has_plan && !is_local);
+                (!AgxwUsesAgx3Backend(adapter) && has_plan && !is_local);
 
             /* Part 3 / Option A: aperture allocations (and all 16-resource G17
              * allocations) use the two-phase aperture op; G17 Local Segment 2
@@ -10125,7 +10125,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                  * validates all pages before copying any byte, so fall back
                  * cleanly to the G17 aperture path when the pages are not in
                  * Local Segment 2. */
-                if (AgxwUsesG17Backend(adapter) &&
+                if (AgxwUsesAgx3Backend(adapter) &&
                     (status == STATUS_INVALID_ADDRESS ||
                      status == STATUS_NOT_FOUND ||
                      status == STATUS_INVALID_DEVICE_STATE)) {
@@ -10152,7 +10152,7 @@ NTSTATUS AgxwBuildPagingBuffer(
             AgxwPagingProcessFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        if (paging_process == NULL && !AgxwUsesG17Backend(adapter)) {
+        if (paging_process == NULL && !AgxwUsesAgx3Backend(adapter)) {
             (VOID)InterlockedExchange(
                 &adapter->PagingFailureDetail,
                 AGXW_PAGING_DETAIL_VIRTUAL_FILL_NO_PROCESS +
@@ -10168,9 +10168,9 @@ NTSTATUS AgxwBuildPagingBuffer(
                 has_plan && virtual_plan.native_local != 0u &&
                 (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) != 0u;
             BOOLEAN use_aperture =
-                (AgxwUsesG17Backend(adapter) &&
+                (AgxwUsesAgx3Backend(adapter) &&
                  (!AgxwG17LocalPoolReady(adapter) || !is_local || paging_process == NULL)) ||
-                (!AgxwUsesG17Backend(adapter) && has_plan && !is_local);
+                (!AgxwUsesAgx3Backend(adapter) && has_plan && !is_local);
 
             /* Part 3 / Option A: aperture allocations use the aperture op; G17
              * Local Segment 2 allocations use the real local VIRTUAL_FILL. */
@@ -10183,7 +10183,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                  * STATUS_INVALID_ADDRESS on Op 9). FillVirtualLocked validates
                  * all pages before writing any byte, so fall back cleanly to
                  * the G17 aperture path when the pages live in Aperture. */
-                if (AgxwUsesG17Backend(adapter) &&
+                if (AgxwUsesAgx3Backend(adapter) &&
                     (status == STATUS_INVALID_ADDRESS ||
                      status == STATUS_NOT_FOUND ||
                      status == STATUS_INVALID_DEVICE_STATE)) {

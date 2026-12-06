@@ -171,7 +171,7 @@ FP27. Sources/children not 1/1, or AgxwStartDisplayFlip fails (including
      Corrected 2026-11-17: the earlier text said dxgkrnl does not call
      StopDevice for a failed start. PnP does remove a device whose start
      failed, and AgxwRemoveDevice called AgxwStopDevice first, which for the
-     unified owner ran AgxwJ813StopUnified: flip quiesce, the G17 firmware
+     unified owner ran AgxwStopUnified: flip quiesce, the G17 firmware
      stop, and the display core's never-proven stop path.
      Now M1 (618962c, 546f371, 70040a1, power branch): once the unified arm
      was consumed and the lifecycle never published, Remove keeps every

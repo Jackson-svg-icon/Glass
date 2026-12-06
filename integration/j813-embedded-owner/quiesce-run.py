@@ -16,7 +16,7 @@ def main():
  # takeover flag, and keep nominal timing separate from exact retirement.
  assert 'if (!j813 && !Adapter->Display.DcpTakeoverActive)' in dt
  assert 'AgxwDisplayCapsMatchBackend(&Adapter->DisplayScanoutCaps, j813,' in dt
- assert 'if (AgxwIsJ813UnifiedOwner(adapter))\n        return STATUS_NOT_SUPPORTED;' in dt
+ assert 'if (AgxwIsUnifiedOwner(adapter))\n        return STATUS_NOT_SUPPORTED;' in dt
  (out/'quiesce-platform.inc').write_text('\n\n'.join(v.extract(platform.read_text(),n) for n in names)+'\n')
  cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
  cmd=[str(cc),'-std=c11','-Wall','-Wextra','-Werror','-Wconversion','-fsanitize=address,undefined','-g','-I'+str(D/'tests'),'-I'+str(out),*src,str(H/'quiesce-e2e.c'),'-o',str(out/'e2e')]

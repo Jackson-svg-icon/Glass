@@ -17,7 +17,7 @@ static const struct agxw_hardware_profile profiles[] = {
      0,
      AGXW_VM_USER_START},
     /* The client's window is Linux's (m5/drm.rs user_range: UAT_PGSZ to
-     * 2^42 - 2 pages). Driver objects (agxw_g17_job.h) live in
+     * 2^42 - 2 pages). Driver objects (agxw_agx3_job.h) live in
      * [0x10_0040_0000, 0x18_0000_0000) inside each device VM, the contract's
      * fixed J813 driver range; the client's own pages may sit below that (the
      * zero and scratch pages at 4 GiB, the M5 VDM stream at 0x10_0001_8000)

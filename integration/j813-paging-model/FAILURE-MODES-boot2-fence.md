@@ -35,16 +35,16 @@ The loss sites at 118ba1ad:
 | S10 | AgxwG17RenderNoteDroppedLocked, 2500-2508 | a dropped update under running work: FAULTED, Drop, Lose |
 
 Only S5, S6 and S7 call `agxw_g17_boot_fault`. That is `cpu_stop_all`, a write to each role's
-CPU_CONTROL with nothing read back (core/agxw_g17_boot.c:739, "Not a quiescence proof"). S5 and S6
+CPU_CONTROL with nothing read back (core/agxw_agx3_boot.c:739, "Not a quiescence proof"). S5 and S6
 call it before the drop; S7 calls it after. None of the ten confirms anything.
 
 What "confirmed stopped" means here. This is the GPU off already used for class A users past their
 bound (Paging.c:6694-6741, AgxwG17SessionGpuOffLocked at G17.c:1494, core agxw_g17_boot_gpu_off):
 - The firmware stopped on both roles, confirmed by the retained stop's readback. On each role,
   CPU_CONTROL (+0x44) must have bits 0x30 clear and CPU_STATUS (+0x48) & 0x23 must equal 0x22. It is
-  polled every 1 ms for up to 2.5 s on the counter (core/agxw_g17_boot.c:1882-1927).
+  polled every 1 ms for up to 2.5 s on the counter (core/agxw_agx3_boot.c:1882-1927).
 - Then GFX, then GPX, power-gated, each confirmed by PS_ACTUAL. Each is polled in 1 us stalls up to
-  its bound (core/agxw_g17_boot.c:1940-1962).
+  its bound (core/agxw_agx3_boot.c:1940-1962).
 - The adapter is then dead until reboot (G17GpuOff, p->dead). No register window is touched again.
 
 A stopped firmware alone does not prove the GPU idle, because work already kicked to the hardware can
@@ -72,7 +72,7 @@ The failure modes:
   deliberately, with the step and the last values read. Cases l11 (firmware stuck) and l12 (GFX
   stuck).
 - **L7. A boot the job core already faulted is taken as stopped.** A firmware crash or a job fault
-  inside agxw_g17_job_* calls agxw_g17_boot_fault itself (core/agxw_g17_job.c:1927), but that is a
+  inside agxw_g17_job_* calls agxw_g17_boot_fault itself (core/agxw_agx3_job.c:1927), but that is a
   request only. The off must still read the stop back; stop_confirm accepts a faulted session for
   the off. Case l3b.
 - **L8. A session whose firmware never started.** Nothing can run, so nothing is stopped and the
@@ -120,7 +120,7 @@ KeBugCheckEx is already imported (AppleAgxWddm.c:4357).
 The program is a new one, `lost`. It is built by run.py from the REAL code of
 km/AppleAgxWddmG17Render.c (the ten sites, the loss helpers, the service, NotifyHeads and the reset)
 and of AgxwG17SessionGpuOffLocked (km/AppleAgxWddmG17.c), copied unchanged. It is linked with the real
-core/agxw_g17_boot.c (the stop, its readback and the power-off), core/agxw_vm.c (the fence ring) and
+core/agxw_agx3_boot.c (the stop, its readback and the power-off), core/agxw_vm.c (the fence ring) and
 their dependencies. The model, in fence-cases-boot2.c, stands in for:
 - the register file (both roles' CPU_CONTROL and CPU_STATUS, the GFX and GPX PS words, as in
   gpu-off-cases.c);

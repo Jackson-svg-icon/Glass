@@ -3,7 +3,7 @@
  *   s0-1ghz   the kernel after its S0 fix, counter at 1 GHz: the escape answers the counter in nanoseconds;
  *   24mhz     today's kernel on a 24 MHz counter: ticks x 125 / 3 nanoseconds (ntasi_agx_t6020_ticks_to_ns);
  *   fail-1ghz today's kernel on the J813's 1 GHz counter: STATUS_DEVICE_CONFIGURATION_ERROR (Escape.c:268-272).
- * The device declares command_timestamp_frequency_hz = 1e9 (core/agxw_g17_params.c:22, :121), as the KMD does.
+ * The device declares command_timestamp_frequency_hz = 1e9 (core/agxw_agx3_params.c:22, :121), as the KMD does.
  * Prints what each consumer returns; checks the exact values. */
 static int scenario;
 static const uint64_t ticks_1ghz = UINT64_C(123456789012);   /* ~123 s of a 1 GHz counter */

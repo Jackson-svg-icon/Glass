@@ -3,7 +3,7 @@
  * Offline E2E for the 0.19.18.0 refusal evidence
  * (drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md).
  *
- * The production job core (agxw_g17_job.c) runs on the production startup
+ * The production job core (agxw_agx3_job.c) runs on the production startup
  * core against the job suite's firmware model (integration/agx-wddm-g17-job,
  * reused through AGXW_G17_JOB_MODEL_ONLY). A device VM is opened from the
  * translated M5 triangle payload and generation 1 retires, so every later
@@ -21,7 +21,7 @@
  */
 #define AGXW_G17_JOB_MODEL_ONLY 1
 #include "../agx-wddm-g17-job/replay.c"
-#include "agxw_g17_refusal.h"
+#include "agxw_agx3_refusal.h"
 
 #include <sys/stat.h>
 

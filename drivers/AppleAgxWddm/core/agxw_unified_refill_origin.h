@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AGXW_J813_REFILL_ORIGIN_H
-#define AGXW_J813_REFILL_ORIGIN_H
+#ifndef AGXW_UNIFIED_REFILL_ORIGIN_H
+#define AGXW_UNIFIED_REFILL_ORIGIN_H
 /*
  * 0.20.3.0 origin counter (design r2 A7 and E; the layout is the
  * coordinator's ruling of 2026-11-19, design errata 2 item 3): where the
@@ -22,10 +22,10 @@
 extern "C" {
 #endif
 
-#define AGXW_J813_REFILL_ORIGIN_MAGIC UINT32_C(0x4f33314a) /* 'J13O' */
-#define AGXW_J813_REFILL_ORIGIN_VERSION 1u
+#define AGXW_UNIFIED_REFILL_ORIGIN_MAGIC UINT32_C(0x4f33314a) /* 'J13O' */
+#define AGXW_UNIFIED_REFILL_ORIGIN_VERSION 1u
 
-struct agxw_j813_refill_origin_v1 {
+struct agxw_unified_refill_origin_v1 {
     uint32_t magic;
     uint32_t version;
     uint32_t bytes;                /* 56 */
@@ -39,7 +39,7 @@ struct agxw_j813_refill_origin_v1 {
     uint64_t flushes;              /* registry writes of this value, this one included */
 };
 
-_Static_assert(sizeof(struct agxw_j813_refill_origin_v1) == 56u,
+_Static_assert(sizeof(struct agxw_unified_refill_origin_v1) == 56u,
                "AgxwRefillOriginV1 is 56 bytes (decode-refill-origin-v1.py '<4I5Q')");
 
 /*
@@ -51,9 +51,9 @@ _Static_assert(sizeof(struct agxw_j813_refill_origin_v1) == 56u,
  * written, then the flips completed with the retained picture instead of a
  * refill (every cause, AgxwSnapshotCopyV2's cwrc_* counts summed).
  */
-#define AGXW_J813_REFILL_ORIGIN_V2_VERSION 2u
-struct agxw_j813_refill_origin_v2 {
-    uint32_t magic;   /* AGXW_J813_REFILL_ORIGIN_MAGIC */
+#define AGXW_UNIFIED_REFILL_ORIGIN_V2_VERSION 2u
+struct agxw_unified_refill_origin_v2 {
+    uint32_t magic;   /* AGXW_UNIFIED_REFILL_ORIGIN_MAGIC */
     uint32_t version; /* 2 */
     uint32_t bytes;   /* 64 */
     uint32_t reserved;
@@ -65,7 +65,7 @@ struct agxw_j813_refill_origin_v2 {
     uint64_t retained_completions;  /* completed with the retained picture, any cause */
 };
 
-_Static_assert(sizeof(struct agxw_j813_refill_origin_v2) == 64u,
+_Static_assert(sizeof(struct agxw_unified_refill_origin_v2) == 64u,
                "AgxwRefillOriginV2 is 64 bytes ('<4I6Q')");
 
 #if defined(__cplusplus)

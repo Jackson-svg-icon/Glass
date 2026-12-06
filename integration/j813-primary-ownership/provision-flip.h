@@ -9,7 +9,7 @@ static bool flip_busy,flip_ref_allowed=true;
 static unsigned flip_services;
 static PAGXW_DISPLAY_FLIP_SLOT AgxwDisplayReserveFlipSlot(PAGXW_ADAPTER a){if(flip_busy)return NULL;flip_busy=true;a->DisplayFlipSlots=&flip_slot;return &flip_slot;}
 /* The modelled adapter is the J813 unified owner exactly when it holds the primary-write contract. */
-static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a){return a->G17PrimaryWriteContract;}
+static BOOLEAN AgxwIsUnifiedOwner(PAGXW_ADAPTER a){return a->G17PrimaryWriteContract;}
 static void AgxwDisplayReleaseFlipSlot(PAGXW_DISPLAY_FLIP_SLOT s){assert(s==&flip_slot);flip_busy=false;}
 static PAGXW_DISPLAY_MPO_STATE AgxwDisplayMpoStateForSlot(PAGXW_ADAPTER a,PAGXW_DISPLAY_FLIP_SLOT s){(void)a;(void)s;return NULL;}
 static bool AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER a){(void)a;flip_services++;return true;}

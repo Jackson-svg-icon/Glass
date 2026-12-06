@@ -38,10 +38,10 @@
  * dxgkrnl may call ResetFromTimeout synchronously from DxgkCbNotifyInterrupt.
  */
 #include "AppleAgxWddm.h"
-#include "agxw_g17_boot.h"
-#include "agxw_g17_job.h"
-#include "agxw_g17_refusal.h"
-#include "agxw_g17_translate.h"
+#include "agxw_agx3_boot.h"
+#include "agxw_agx3_job.h"
+#include "agxw_agx3_refusal.h"
+#include "agxw_agx3_translate.h"
 
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
@@ -56,7 +56,7 @@
  * destroyed devices, still serviced by the poll until reboot (fix 2). */
 #define AGXW_G17R_RETAINED 64u
 #define AGXW_G17R_SLOTS (AGXW_VM_CONTEXT_COUNT + AGXW_G17R_RETAINED)
-/* Driver objects per job (agxw_g17_job.h user objects) and the largest one. */
+/* Driver objects per job (agxw_agx3_job.h user objects) and the largest one. */
 #define AGXW_G17R_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
 #define AGXW_G17R_OBJECT_PAGES 256u
 /* DestroyDevice waits this long, servicing, for a VM's work to go idle (fix 3). */
@@ -77,7 +77,7 @@
 #define AGXW_G17R_SKIP_JOURNAL 8
 #define AGXW_G17R_WHERE(vm, ctx, cid) \
     ((ULONG)((vm) & 0xffu) | ((ULONG)((ctx) & 0xffu) << 8) | ((ULONG)((cid) & 0xffffu) << 16))
-/* Must equal prot_user_rw in core/agxw_g17_job.c: every driver object of a
+/* Must equal prot_user_rw in core/agxw_agx3_job.c: every driver object of a
  * device VM is mapped through user_object() with that protection. */
 static const struct ntasi_agx_uat_prot AgxwG17rObjectProt = {1, 2, 1, 0, 2, 0, 1};
 
@@ -113,17 +113,17 @@ _Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == AGXW_G17_REFUSAL_HEAD
 _Static_assert(AGXW_G17_REFUSAL_HEADER_BYTES + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES,
                "a command that reaches a job fits the refusal record");
 
-/* Stage E: the layouts agxw_j813_np_classify (core/agxw_unified_noprod.c)
+/* Stage E: the layouts agxw_unified_np_classify (core/agxw_unified_noprod.c)
  * reads as bytes, tied to the real structs. */
 _Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == 8u &&
                    offsetof(struct ntasi_kmd_uapi_cmd_header, cmd_type) == 0u,
-               "agxw_j813_np_classify reads cmd_type as the first u16 of 8 bytes");
+               "agxw_unified_np_classify reads cmd_type as the first u16 of 8 bytes");
 _Static_assert(NTASI_KMD_UAPI_CMD_RENDER == 0 && NTASI_KMD_UAPI_CMD_COMPUTE == 1,
-               "agxw_j813_np_classify command types");
+               "agxw_unified_np_classify command types");
 _Static_assert(AGXW_SUBMIT_PRIVATE_VERSION_V6 == 6u &&
                    sizeof(struct agxw_submit_private_v6) == 32u &&
                    offsetof(struct agxw_submit_private_v6, primary_write_range_count) == 28u,
-               "agxw_j813_np_classify v6 write declaration layout");
+               "agxw_unified_np_classify v6 write declaration layout");
 
 typedef struct _AGXW_G17R_INFLIGHT_SLOT {
     UINT Fence;
@@ -589,7 +589,7 @@ static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER Adapter)
     PVOID *slot;
     AGXW_G17R_STATE *st;
 
-    if (!AgxwUsesG17Backend(Adapter))
+    if (!AgxwUsesAgx3Backend(Adapter))
         return NULL;
     slot = AgxwG17SessionRenderSlot(Adapter);
     st = slot != NULL ? (AGXW_G17R_STATE *)*slot : NULL;
@@ -714,7 +714,7 @@ VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG
 }
 
 /* First-draw experiment: TRUE exactly once per session, for the first submit
- * AgxwJ813NoProducerRefuse lets through under the lift. */
+ * AgxwUnifiedNoProducerRefuse lets through under the lift. */
 _Use_decl_annotations_
 BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter)
 {
@@ -726,7 +726,7 @@ BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter)
 /* First-draw experiment: a submit refused for its private version. Every one
  * is counted; only counts 1, 2, 4, 8, ... are journalled (at most 32 entries
  * for any number of refusals), so the ring and its urgent flush are never
- * flooded. where = AGXW_J813_FD_WHERE_VERSION | Site, detail = count << 32 |
+ * flooded. where = AGXW_UNIFIED_FD_WHERE_VERSION | Site, detail = count << 32 |
  * Version. */
 _Use_decl_annotations_
 VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version)
@@ -740,7 +740,7 @@ VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULON
     if (count == 0u || (count & (count - 1u)) != 0u)
         return;
     AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, Status,
-                   AGXW_J813_FD_WHERE_VERSION | Site, ((ULONGLONG)count << 32) | Version);
+                   AGXW_UNIFIED_FD_WHERE_VERSION | Site, ((ULONGLONG)count << 32) | Version);
 }
 
 /* C1 (FAILURE-MODES-user-present-path.md P5, P6): one DxgkDdiPresent call of
@@ -1241,7 +1241,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     values[6] = (ULONG)InterlockedCompareExchange(&adapter->RefusedFenceOverflow, 0, 0);
     values[7] = (ULONG)InterlockedCompareExchange(&adapter->SubmitOutOfOrder, 0, 0);
     values[8] = 0u;
-    for (i = 0; i < AGXW_J813_NP_KINDS; i++)
+    for (i = 0; i < AGXW_UNIFIED_NP_KINDS; i++)
         values[8] += (ULONG)InterlockedCompareExchange(&adapter->J813NoProducerRefused[i], 0, 0);
     values[9] = (ULONG)InterlockedCompareExchange(&St->BindsDroppedRefused, 0, 0);
     values[10] = (ULONG)InterlockedCompareExchange(&St->PersistRefusedKept, 0, 0); /* L8 */
@@ -2833,7 +2833,7 @@ static NTSTATUS AgxwG17rStartReserveVa(AGXW_G17R_STATE *St, DEVICE_OBJECT *Drive
     St->RequireReservation = TRUE;
     if (!AgxwReadDriverKeyDword(DriverKeyDevice, L"AgxwReserveVa", &value) || value != 0u)
         return STATUS_SUCCESS;
-    if (AgxwUsesG17Backend(St->Adapter) &&
+    if (AgxwUsesAgx3Backend(St->Adapter) &&
         agxw_profile_is_42bit(AgxwHardwareProfile(St->Adapter)))
     {
         AgxwG17rRecord(St, AGXW_G17_DDI_START, AGXW_G17_REASON_RESERVATION,
@@ -4229,7 +4229,7 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
     return FALSE;
 }
 
-/* The user objects agxw_g17_job.c placed in the driver range, one per
+/* The user objects agxw_agx3_job.c placed in the driver range, one per
  * map_pages call (user_object). */
 static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
                                         struct agxw_g17_vm_object *Out, uint32_t Capacity)
@@ -5128,7 +5128,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     /* Stage E (FULL-NO-PRODUCER-FAILURES.md FP15): in the no-GPU-producer
      * state every submit stops here, before any job open, rebind, compute
      * check, write set or publish below. */
-    status = AgxwJ813NoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes,
+    status = AgxwUnifiedNoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes,
                                       SubmissionFenceId);
     if (!NT_SUCCESS(status))
         return status;
@@ -6534,7 +6534,7 @@ static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVm
  * the submit; written at once), and one SERVICE / STALL per threshold:
  * urgent, with the job trace refreshed and persisted, so both reach the
  * registry before a TDR at TdrDelay (2 s). Both records carry the same
- * status and detail encoding (agxw_g17_boot.h). */
+ * status and detail encoding (agxw_agx3_boot.h). */
 static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
 {
     struct agxw_g17_stall_probe *p = &St->Stall;
@@ -7009,7 +7009,7 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
      * stage 0 require, stays as it was.
      * First-draw experiment (FAILURE-MODES-first-draw-lift.md D1-D3): under
      * the lift submits reach the firmware, so the split path below applies. */
-    if (AgxwIsJ813UnifiedOwner(Adapter) && !Adapter->J813FirstDrawLift)
+    if (AgxwIsUnifiedOwner(Adapter) && !Adapter->J813FirstDrawLift)
     {
         if (journal) /* H1-3 */
             AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,

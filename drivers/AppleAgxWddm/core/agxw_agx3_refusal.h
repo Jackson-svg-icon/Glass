@@ -8,7 +8,7 @@
  *
  *   agxw_g17_refusal_account: one command-check refusal of the boot. Fills the
  *     ledger's record for the first one only, counts every one, and returns
- *     the REFUSAL journal line (agxw_g17_boot.h AGXW_G17_REASON_REFUSAL).
+ *     the REFUSAL journal line (agxw_agx3_boot.h AGXW_G17_REASON_REFUSAL).
  *   agxw_g17_refusal_record_fill: the persisted record (AgxwRefusalRecord)
  *     from the command bytes the KMD received, the job's evidence and where
  *     it came from.
@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "agxw_g17_job.h"
+#include "agxw_agx3_job.h"
 
 #if defined(__cplusplus)
 extern "C" {

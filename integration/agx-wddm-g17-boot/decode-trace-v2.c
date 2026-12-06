@@ -8,7 +8,7 @@
  * (version 1) is kept unchanged under its own name.
  * The structure uses fixed-width fields only, so the Windows ARM64 layout
  * equals the host layout. */
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>

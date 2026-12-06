@@ -88,10 +88,10 @@ def main():
         spec.loader.exec_module(generator)
         generated = generator.render(out / "zero").encode()
         (out / "regenerated.h").write_bytes(generated)
-        assert generated == (core / "agxw_g17_generated.h").read_bytes(), "checked-in public initialization data drift"
+        assert generated == (core / "agxw_agx3_generated.h").read_bytes(), "checked-in public initialization data drift"
         cc = os.environ.get("CC", "clang")
         flags = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", core, "-I", uat]
-        run(flags + [HERE / "replay.c", core / "agxw_g17_graph.c", core / "agxw_kernel_uat.c", uat / "agx_uat.c", "-o", out / "replay"], "c-build.log")
+        run(flags + [HERE / "replay.c", core / "agxw_agx3_graph.c", core / "agxw_kernel_uat.c", uat / "agx_uat.c", "-o", out / "replay"], "c-build.log")
         for timestamp in (0, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF):
             case = out / f"timestamp-{timestamp:016x}"
             ref, actual = case / "reference", case / "actual"

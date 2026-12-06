@@ -23,7 +23,7 @@
 #include <stddef.h>
 
 #include "agxw_contract.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
 #include "agxw_profile.h"
@@ -1098,7 +1098,7 @@ static void test_a8_fences(void)
  * journaled JOB_SUBMIT and a STALL at each threshold. Times are 100 ns
  * ticks; the poll runs every 2 ms. journal-a9.bin goes to the decoder. */
 #define A9_MS UINT64_C(10000)
-/* agxw_g17_job_service results (agxw_g17_job.h) */
+/* agxw_g17_job_service results (agxw_agx3_job.h) */
 #define A9_PENDING 1
 #define A9_RETIRED 2
 #define A9_WHERE(fence) (1u | (5u << 8) | (((fence) & 0xffffu) << 16))

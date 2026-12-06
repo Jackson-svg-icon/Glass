@@ -2,7 +2,7 @@
 #ifndef G17TC_SHA256_H
 #define G17TC_SHA256_H
 /* Standalone FIPS 180-4 SHA-256. No libc: usable in the CRT-free Windows
- * client and in the host test. (agxw_g17_sha256 lives in agxw_g17_job.c,
+ * client and in the host test. (agxw_g17_sha256 lives in agxw_agx3_job.c,
  * which would pull the whole job core into the client.) */
 #include <stddef.h>
 #include <stdint.h>

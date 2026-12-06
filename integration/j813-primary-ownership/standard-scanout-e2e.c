@@ -119,7 +119,7 @@ static void release(AGXW_DISPLAY_PHYSICAL_REFERENCE *r, SIZE_T n)
 /* 0.20.3.0 origin counter: the account call with the origin arguments once M has them (run-standard-scanout.py
  * defines AGXW_ORIGIN_ACCOUNT); the copy-record checks below are the same either way. */
 #ifdef AGXW_ORIGIN_ACCOUNT
-static struct agxw_j813_refill_origin_v1 origin_rec;
+static struct agxw_unified_refill_origin_v1 origin_rec;
 #define ACCOUNT(held, copied, wait, copy, bytes, rec) \
     AgxwStandardSnapshotAccount(&adapter, held, copied, FALSE, wait, copy, bytes, rec, &origin_rec)
 #else
@@ -306,7 +306,7 @@ int main(void)
     /* Fix (b) visibility (SF17): the actual AgxwStandardSnapshotAccount, as
      * AgxwDisplayRefillSnapshotSlot calls it once per present attempt. */
     {
-        struct agxw_j813_snapshot_copy_v1 rec;
+        struct agxw_unified_snapshot_copy_v1 rec;
         AGXW_G17_PRIMARY_POOL *p = adapter.G17PrimaryPool;
         int held_lock = locked;
         locked = 0; /* the flip worker calls it with no lock held; it takes DeviceLock */
@@ -315,7 +315,7 @@ int main(void)
         interrupt_time = 1000u;
         memset(&rec, 0, sizeof(rec));
         CHECK(ACCOUNT(FALSE, TRUE, 30u, 4000u, 17039360u, &rec) &&
-                  rec.magic == AGXW_J813_SNAPSHOT_COPY_MAGIC && rec.bytes == 80u && rec.copies == 1u &&
+                  rec.magic == AGXW_UNIFIED_SNAPSHOT_COPY_MAGIC && rec.bytes == 80u && rec.copies == 1u &&
                   rec.flushes == 1u && rec.copy_total_us == 4000u && rec.lock_wait_total_us == 30u &&
                   rec.copy_bytes == 17039360u,
               "copy record: the first refill is counted and flushed at once");

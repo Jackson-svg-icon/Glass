@@ -6,13 +6,13 @@
  * only read here; the start consumes them. */
 #include "AppleAgxWddm.h"
 #include "agxw_unified_resources.h"
-#include "agxw_g17_boot.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_unified_noprod.h"
 #include "agxw_unified_admission.h"
 
 /* Read-only: a DWORD under the driver key's Parameters subkey (where the
  * display core keeps DcpSessionArm/DcpProbeArm). */
-static BOOLEAN AgxwJ813ReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *Value)
+static BOOLEAN AgxwUnifiedReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *Value)
 {
     UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
     PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
@@ -44,7 +44,7 @@ static BOOLEAN AgxwJ813ReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *Val
 /* FP23: after the unified arm was consumed, a failed start leaves no DCP arm
  * set either. The display core consumes them itself when its start runs;
  * deleting an absent value is harmless. */
-VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter)
+VOID AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER Adapter)
 {
     static const PCWSTR names[] = {L"DcpSessionArm", L"DcpProbeArm"};
     OBJECT_ATTRIBUTES attributes;
@@ -71,21 +71,21 @@ VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter)
 }
 
 /* RW9: the core walks the list's bytes; this is the layout it reads. */
-_Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == AGXW_J813_CM_DESCRIPTOR_BYTES &&
+_Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == AGXW_UNIFIED_CM_DESCRIPTOR_BYTES &&
                offsetof(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) ==
-                   AGXW_J813_CM_LIST_HEADER_BYTES &&
+                   AGXW_UNIFIED_CM_LIST_HEADER_BYTES &&
                offsetof(CM_RESOURCE_LIST, List[0].PartialResourceList.Count) == 16 &&
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, Flags) == 2 &&
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Start) == 4 &&
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Length) == 12 &&
-               CmResourceTypeInterrupt == AGXW_J813_CM_TYPE_INTERRUPT &&
-               CmResourceTypeMemory == AGXW_J813_CM_TYPE_MEMORY &&
-               CmResourceTypeDevicePrivate == AGXW_J813_CM_TYPE_DEVICE_PRIVATE &&
-               CM_RESOURCE_MEMORY_COMBINEDWRITE == AGXW_J813_MEMORY_COMBINEDWRITE &&
-               CM_RESOURCE_MEMORY_CACHEABLE == AGXW_J813_MEMORY_CACHEABLE,
+               CmResourceTypeInterrupt == AGXW_UNIFIED_CM_TYPE_INTERRUPT &&
+               CmResourceTypeMemory == AGXW_UNIFIED_CM_TYPE_MEMORY &&
+               CmResourceTypeDevicePrivate == AGXW_UNIFIED_CM_TYPE_DEVICE_PRIVATE &&
+               CM_RESOURCE_MEMORY_COMBINEDWRITE == AGXW_UNIFIED_MEMORY_COMBINEDWRITE &&
+               CM_RESOURCE_MEMORY_CACHEABLE == AGXW_UNIFIED_MEMORY_CACHEABLE,
                "CM_RESOURCE_LIST layout the resource walk reads");
 
-static int AgxwJ813RamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
+static int AgxwUnifiedRamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
 {
     PPHYSICAL_MEMORY_RANGE p = Context;
     if (p == NULL || Bytes == 0 || Base > UINT64_MAX - Bytes) return -1;
@@ -99,7 +99,7 @@ static int AgxwJ813RamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
 }
 
 /* Bounded exact hardware ID; matches ACPI\AURA8171 (J813) or ACPI\AURA6031 (J516c). */
-static NTSTATUS AgxwJ813UnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN IsJ516c)
+static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN IsJ516c)
 {
     WCHAR ids[256];
     ULONG bytes = 0;
@@ -135,12 +135,12 @@ static NTSTATUS AgxwJ813UnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOO
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
+NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     const DXGKRNL_INTERFACE *Dxgk, PBOOLEAN Handled)
 {
-    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_POOL_RESOURCES];
-    struct agxw_j813_inventory inventory;
-    struct agxw_j813_resource local_pool;
+    struct agxw_unified_resource memory[AGXW_UNIFIED_POOL_RESOURCES];
+    struct agxw_unified_inventory inventory;
+    struct agxw_unified_resource local_pool;
     uint32_t has_local_pool = 0u;
     DXGK_DEVICE_INFO info;
     PPHYSICAL_MEMORY_RANGE ram = NULL;
@@ -149,30 +149,30 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
-    ULONG irqLevels[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u, 0u };
-    ULONG irqVectors[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u, 0u };
+    ULONG irqLevels[AGXW_UNIFIED_MAX_INTERRUPTS] = { 0u, 0u, 0u };
+    ULONG irqVectors[AGXW_UNIFIED_MAX_INTERRUPTS] = { 0u, 0u, 0u };
     NTSTATUS status;
     HANDLE key = NULL;
     UNICODE_STRING value;
-    struct agxw_j813_arms arms;
-    struct agxw_j813_admission admission;
-    struct agxw_j813_admission_v2 recordV2;
+    struct agxw_unified_arms arms;
+    struct agxw_unified_admission admission;
+    struct agxw_unified_admission_v2 recordV2;
     /* RESOURCE-WALK-FAILURES.md DG1: AgxwResourceWalkV1, beside V1/V2. */
     struct {
         ULONG magic, version, bytes;
-        struct agxw_j813_walk_report report;
+        struct agxw_unified_walk_report report;
     } walk;
     BOOLEAN walked_list = FALSE;
     struct {
         ULONG magic, version, bytes, blocked;
         LONG status;
         ULONG resource_count;
-        struct agxw_j813_inventory inventory;
+        struct agxw_unified_inventory inventory;
     } record;
     if (Adapter == NULL || Dxgk == NULL || Handled == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
     *Handled = FALSE;
-    status = AgxwJ813UnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c);
+    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c);
     if (!NT_SUCCESS(status)) return status;
     if (!match) return STATUS_SUCCESS;
     *Handled = TRUE;
@@ -206,11 +206,11 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     {
         SIZE_T walked = 0;
         SIZE_T walkedIrqs = 0;
-        SIZE_T bytes = AGXW_J813_CM_LIST_HEADER_BYTES +
+        SIZE_T bytes = AGXW_UNIFIED_CM_LIST_HEADER_BYTES +
             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
-                AGXW_J813_CM_DESCRIPTOR_BYTES;
+                AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
         walked_list = TRUE;
-        if (agxw_j813_resource_walk_ex((const uint8_t *)info.TranslatedResourceList, bytes,
+        if (agxw_unified_resource_walk_ex((const uint8_t *)info.TranslatedResourceList, bytes,
                                        memory, &walked, &walkedIrqs, &walk.report) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
@@ -221,7 +221,7 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
             ULONG irqIdx = 0u;
             const CM_PARTIAL_RESOURCE_LIST *plist =
                 &info.TranslatedResourceList->List[0].PartialResourceList;
-            for (pi = 0u; pi < plist->Count && irqIdx < AGXW_J813_MAX_INTERRUPTS; pi++) {
+            for (pi = 0u; pi < plist->Count && irqIdx < AGXW_UNIFIED_MAX_INTERRUPTS; pi++) {
                 const CM_PARTIAL_RESOURCE_DESCRIPTOR *pd = &plist->PartialDescriptors[pi];
                 if (pd->Type == CmResourceTypeInterrupt) {
                     irqLevels[irqIdx] = pd->u.Interrupt.Level;
@@ -234,12 +234,12 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     ram = MmGetPhysicalMemoryRanges();
     if (isJ516c) {
         if (agxw_j516c_unified_resources(
-                memory, count, irqCount, AgxwJ813RamOverlap, ram,
+                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
                 &inventory) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
-    } else if (agxw_j813_unified_resources_with_pool(
-            memory, count, irqCount, AgxwJ813RamOverlap, ram,
+    } else if (agxw_unified_resources_with_pool(
+            memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
             &inventory, &local_pool, &has_local_pool) != 0) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
     }
@@ -261,7 +261,7 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         {
             ULONG bestMsg = 0u;
             ULONG bestLevel = irqLevels[0];
-            for (ULONG i = 1u; i < irqCount && i < AGXW_J813_MAX_INTERRUPTS; i++) {
+            for (ULONG i = 1u; i < irqCount && i < AGXW_UNIFIED_MAX_INTERRUPTS; i++) {
                 if (irqLevels[i] > bestLevel) {
                     bestLevel = irqLevels[i];
                     bestMsg = i;
@@ -286,12 +286,12 @@ Done:
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwUnifiedArm", &armValue))
             arms.unified_arm = armValue;
         armValue = 0;
-        if (AgxwJ813ReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionArm", &armValue))
+        if (AgxwUnifiedReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionArm", &armValue))
             arms.dcp_session_arm = armValue;
-        admitted = agxw_j813_admit(&arms, &admission) == AGXW_J813_MODE_FULL_NO_PRODUCER;
-        agxw_j813_admission_v2_fill(&admission, status, count, &arms, &recordV2);
+        admitted = agxw_unified_admit(&arms, &admission) == AGXW_UNIFIED_MODE_FULL_NO_PRODUCER;
+        agxw_unified_admission_v2_fill(&admission, status, count, &arms, &recordV2);
     } else {
-        agxw_j813_admission_v2_fill(NULL, status, count, &arms, &recordV2);
+        agxw_unified_admission_v2_fill(NULL, status, count, &arms, &recordV2);
     }
     record.magic = 0x5533314au; /* J13U */
     record.version = 1;
@@ -336,17 +336,17 @@ Done:
  * SubmissionFenceId as completed after the earlier packets, and the
  * driver's LastCompletedFence follows it there (AgxwSubmitVirtualAnswer,
  * AgxwCompletionRefuseFence; FAILURE-MODES-178-fence.md). The byte
- * offsets agxw_j813_np_classify reads are asserted in AppleAgxWddmUnifiedRender.c. */
+ * offsets agxw_unified_np_classify reads are asserted in AppleAgxWddmUnifiedRender.c. */
 /* Producer S1: the GPU-producer mode predicate. FALSE until step S4 admits
- * mode 2 (AGXW_J813_MODE_FULL_PRODUCER); every S1 rule gated on it (the
+ * mode 2 (AGXW_UNIFIED_MODE_FULL_PRODUCER); every S1 rule gated on it (the
  * never-written completion with retained content, I1.9 (a)) is inert. */
-BOOLEAN AgxwJ813ProducerMode(PAGXW_ADAPTER Adapter)
+BOOLEAN AgxwUnifiedProducerMode(PAGXW_ADAPTER Adapter)
 {
     AGXW_UNUSED(Adapter);
     return FALSE;
 }
 
-NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId)
 {
@@ -354,47 +354,47 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
     uint32_t kind;
 
     /* Fail safe, one condition: no GPU-producer mode exists for the J813
-     * unified owner (AgxwIsJ813UnifiedOwner: StartMode FULL, set by
+     * unified owner (AgxwIsUnifiedOwner: StartMode FULL, set by
      * AgxwG17BackendStart; J813UnifiedResourcesReady, set by
-     * AgxwJ813UnifiedPreflight; the J813 profile), so its every submit is
+     * AgxwUnifiedPreflight; the J813 profile), so its every submit is
      * refused whatever J813NoGpuProducer says. That field is only recorded
-     * (journal where bit AGXW_J813_NP_WHERE_STATE_SET); a zeroed FALSE can
+     * (journal where bit AGXW_UNIFIED_NP_WHERE_STATE_SET); a zeroed FALSE can
      * never open the gate. Every other adapter is unchanged. */
-    if (!AgxwIsJ813UnifiedOwner(Adapter))
+    if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_SUCCESS;
     /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): under the
      * lift every submit goes on to the split path's own checks. The first one
-     * leaves a NO_PRODUCER entry with status 0 and AGXW_J813_NP_WHERE_LIFTED
+     * leaves a NO_PRODUCER entry with status 0 and AGXW_UNIFIED_NP_WHERE_LIFTED
      * (same where/detail layout as a refusal); nothing is counted as refused. */
     if (Adapter->J813FirstDrawLift) {
         if (AgxwG17RenderFirstDrawPassFirst(Adapter)) {
-            kind = agxw_j813_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private,
+            kind = agxw_unified_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private,
                                          PrivateBytes, &declares_writes);
-            if (kind >= AGXW_J813_NP_KINDS)
-                kind = AGXW_J813_NP_OTHER;
+            if (kind >= AGXW_UNIFIED_NP_KINDS)
+                kind = AGXW_UNIFIED_NP_OTHER;
             AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_NO_PRODUCER,
                                  STATUS_SUCCESS,
-                                 kind | AGXW_J813_NP_WHERE_LIFTED |
-                                     (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u) |
-                                     (Adapter->J813NoGpuProducer ? AGXW_J813_NP_WHERE_STATE_SET : 0u),
+                                 kind | AGXW_UNIFIED_NP_WHERE_LIFTED |
+                                     (declares_writes != 0u ? AGXW_UNIFIED_NP_WHERE_DECLARES_WRITES : 0u) |
+                                     (Adapter->J813NoGpuProducer ? AGXW_UNIFIED_NP_WHERE_STATE_SET : 0u),
                                  ((ULONGLONG)CmdbufSize << 32) | SubmissionFenceId);
         }
         return STATUS_SUCCESS;
     }
-    kind = agxw_j813_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private, PrivateBytes,
+    kind = agxw_unified_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private, PrivateBytes,
                                  &declares_writes);
     /* Range-checked against the array itself: any kind out of range is "other". */
     if (kind >= sizeof(Adapter->J813NoProducerRefused) / sizeof(Adapter->J813NoProducerRefused[0]))
-        kind = AGXW_J813_NP_OTHER;
+        kind = AGXW_UNIFIED_NP_OTHER;
     (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[kind]);
     if (declares_writes != 0u)
-        (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[AGXW_J813_NP_GPU_WRITE]);
-    /* status = kind, where = kind | declares-writes flag (agxw_g17_boot.h) |
+        (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[AGXW_UNIFIED_NP_GPU_WRITE]);
+    /* status = kind, where = kind | declares-writes flag (agxw_agx3_boot.h) |
      * state-recorded flag (agxw_unified_noprod.h), detail = command bytes << 32 |
      * fence. Counts and sizes only. */
     AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_NO_PRODUCER, (LONG)kind,
-                         kind | (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u) |
-                             (Adapter->J813NoGpuProducer ? AGXW_J813_NP_WHERE_STATE_SET : 0u),
+                         kind | (declares_writes != 0u ? AGXW_UNIFIED_NP_WHERE_DECLARES_WRITES : 0u) |
+                             (Adapter->J813NoGpuProducer ? AGXW_UNIFIED_NP_WHERE_STATE_SET : 0u),
                          ((ULONGLONG)CmdbufSize << 32) | SubmissionFenceId);
     return STATUS_NOT_SUPPORTED;
 }

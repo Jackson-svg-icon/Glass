@@ -136,7 +136,7 @@ Rust refuses) and the check that catches it.
 27. Not WDK clean: libc beyond `memset`/`memcpy`, VLAs, recursion, frames near
    4 KiB. Check: strict freestanding build, import allow-list, clang-cl for
    aarch64 and x86-64 Windows, aarch64 Windows `-fstack-usage` frames < 4096.
-28. The triangle subset diverges from `agxw_g17_job.c translate()`. Check: that
+28. The triangle subset diverges from `agxw_agx3_job.c translate()`. Check: that
    function, its `triangle_command` and `triangle_parameters()` are compiled
    from the working tree with stub `fail()`/`covers()`; its parameters,
    controls and USC sizes must equal the new translator's output, and
