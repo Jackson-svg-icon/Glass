@@ -299,8 +299,37 @@ int main(void)
         }
     }
 
+    /* Also verify clean PMGR/DART reset recovery + post-reset bit-exact decode. */
+    if (rc == 0) {
+        br = 0;
+        if (!DeviceIoControl(h, IOCTL_AVD_RESET, NULL, 0, NULL, 0, &br, NULL)) {
+            printf("FAIL: IOCTL_AVD_RESET gle=%lu\n", (unsigned long)GetLastError());
+            rc = 8;
+        } else {
+            memset(dst_cpu, 0xaa, w * h_px * 3u / 2u);
+            AVD_SUBMIT_OUT sub_out;
+            memset(&sub_out, 0, sizeof(sub_out));
+            br = 0;
+            if (!DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
+                                 &sub_out, sizeof(sub_out), &br, NULL)) {
+                printf("FAIL: post-reset IOCTL_AVD_SUBMIT gle=%lu\n", (unsigned long)GetLastError());
+                rc = 9;
+            } else {
+                uint32_t y_diff = 0, uv_diff = 0;
+                for (uint32_t i = 0; i < w * h_px; ++i)
+                    if (dst_cpu[i] != g_AvdVecRefNv12[i]) y_diff++;
+                for (uint32_t i = w * h_px; i < w * h_px * 3u / 2u; ++i)
+                    if (dst_cpu[i] != g_AvdVecRefNv12[i]) uv_diff++;
+                printf("POST_RESET_DECODE: status=%u vp=%u elapsed_us=%u dart_err=0x%x y_diff=%u uv_diff=%u\n",
+                       sub_out.Status, sub_out.VpUsed, sub_out.ElapsedUs, sub_out.DartError, y_diff, uv_diff);
+                if (sub_out.Status != 0u || sub_out.DartError != 0u || y_diff != 0u || uv_diff != 0u)
+                    rc = 10;
+            }
+        }
+    }
+
     if (rc == 0)
-        printf("AVD_HW_DECODE_PASS: 4x bit-exact M5 hardware H.264 128x128 NV12 decodes!\n");
+        printf("AVD_HW_DECODE_PASS: 4x + post-reset bit-exact Apple Silicon hardware H.264 128x128 NV12 decodes!\n");
 
     free(sub_in);
     free_buf(h, slice_buf.Handle);
