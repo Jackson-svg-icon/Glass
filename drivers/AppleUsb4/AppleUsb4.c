@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleUsb4.sys - Apple Silicon (T8142 / J813 M5) USB4 / Thunderbolt 4
- * Type-7 ACIO Host Router, ASC v4 RTKit, DART v2.4, and Connection Manager Driver.
+ * AppleUsb4.sys - Multi-SoC Apple Silicon USB4 / Thunderbolt 4
+ * ACIO Host Router, ASC v4 RTKit, DART v2.x, and Connection Manager Driver.
  *
- * Binds ACPI\AURA8159 (\_SB.USB4) published dynamically by Mu AuraJ813UsbDevices.c.
+ * Binds \_SB.USB4 (ACPI\AURA8159, ACPI\AURA6039, etc.) published dynamically by Mu.
  * Zero proprietary tunables or blobs are compiled in: every ACIO, NHI, DART,
  * PCIe-adapter, router-AP-FW, and router DROM payload is loaded at runtime from
  * Mu's CRC32-verified 'AUCT' EfiReservedMemoryType handoff table extracted from
  * live iBoot ADT.
  *
  * Cooperates with AppleTypeC.sys (\Device\AppleTypeC) for Ace3 USB4/TBT cable
- * detection and PIPEHANDLER routing (MUX_CTRL = 0x21 for tunneled USB3).
+ * detection and PIPEHANDLER routing for tunneled USB3.
  */
 
 #include "AppleUsb4.h"
@@ -57,15 +57,61 @@
 #define APCIEC_INTR2AXI_CTRL        0x00u
 #define APCIEC_INTR2AXI_ENABLE      (1u << 0)
 
-/* AOP GPIO for ACIO LSTX sideband pinmux:
- * - J813 (T8142): /arm-io/aop-gpio @ 0x390824000, acio0=0x13, acio1=0x15
- * - J516c (T6031): /arm-io/aop-gpio0 @ 0x2A8824000 (mapped via _CRS),
- *   acio0=0x37 (55), acio1=0x39 (57), acio2=0x3B (59) */
-#define J813_AOP_GPIO_PA            0x0000000390824000ULL
-#define J813_AOP_GPIO_SIZE          0x4000u
-#define J813_ACIO0_LSTX_PIN         0x13u
-#define J813_ACIO1_LSTX_PIN         0x15u
-static const uint32_t gT6031AcioLstxPins[APPLE_USB4_MAX_PORTS] = { 0x37u, 0x39u, 0x3Bu, 0x37u };
+/* Declarative SoC profiles (selected at runtime from AUCT handoff ChipId). */
+static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8142 = {
+    .ChipId              = 0x8142u,
+    .Name                = "T8142 (Apple M5)",
+    .PmgrCioSubOff       = 0x08u,
+    .PmgrPcieSubOff      = 0x00u,
+    .CioResetReg         = T8142_CIO_RESET_CTRL,
+    .CioReqStride        = 2u,
+    .CioBusyBaseBit      = 1u,
+    .CioBusyStride       = 2u,
+    .CioPreBusyMask      = T8142_CIO_BUSY_MASK,
+    .HasAopGpioInCrs     = FALSE,
+    .FallbackAopGpioPa   = 0x0000000390824000ULL,
+    .FallbackAopGpioSize = 0x4000u,
+    .LstxPins            = { 0x13u, 0x15u, 0x13u, 0x13u },
+    .LstxBeforeRtkit     = FALSE,
+    .HoldLstxOnStop      = TRUE,
+    .StrictFwReadyCheck  = FALSE,
+    .HasAcioV1Layout     = FALSE,
+};
+
+static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6031 = {
+    .ChipId              = 0x6031u,
+    .Name                = "T6031 (Apple M3 Max)",
+    .PmgrCioSubOff       = 0x00u,
+    .PmgrPcieSubOff      = 0x08u,
+    .CioResetReg         = T6031_CIO_RESET_CTRL,
+    .CioReqStride        = 1u,
+    .CioBusyBaseBit      = 16u,
+    .CioBusyStride       = 1u,
+    .CioPreBusyMask      = 0u,
+    .HasAopGpioInCrs     = TRUE,
+    .FallbackAopGpioPa   = 0ULL,
+    .FallbackAopGpioSize = 0u,
+    .LstxPins            = { 0x37u, 0x39u, 0x3Bu, 0x37u },
+    .LstxBeforeRtkit     = TRUE,
+    .HoldLstxOnStop      = FALSE,
+    .StrictFwReadyCheck  = TRUE,
+    .HasAcioV1Layout     = TRUE,
+};
+
+static const APPLE_USB4_SOC_PROFILE *
+AppleUsb4SelectProfile(uint32_t ChipId)
+{
+    switch (ChipId) {
+    case 0x8142u:
+        return &kUsb4ProfileT8142;
+    case 0x6031u:
+    case 0x6034u:
+        return &kUsb4ProfileT6031;
+    default:
+        return NULL;
+    }
+}
+
 #define APPLE_GPIO_DATA             (1u << 0)
 #define APPLE_GPIO_MODE_MASK        (0xFu << 1)
 #define APPLE_GPIO_MODE_OUT         (1u << 1)
@@ -331,9 +377,14 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
         return FALSE;
     }
 
+    Ctx->Profile = AppleUsb4SelectProfile(hdr->ChipId);
+    if (Ctx->Profile == NULL) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
+        return FALSE;
+    }
+
     Ctx->ChipId = hdr->ChipId;
     Ctx->BoardId = hdr->BoardId;
-    Ctx->IsT6031 = (Ctx->ChipId == 0x6031u || Ctx->ChipId == 0x6034u) ? TRUE : FALSE;
     Ctx->GuestPortMask = hdr->GuestPortMask;
     Ctx->HandoffSections = hdr->SectionCount;
     Ctx->HandoffValid = TRUE;
@@ -473,12 +524,12 @@ static BOOLEAN PmgrSetState(volatile uint8_t *Base, ULONG Off, uint32_t Target)
 
 static NTSTATUS AcioPowerUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
+    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
     uint32_t p = Port->PortIndex;
-    /* T6031 pmgr1 swaps CIO (+0x00) and PCIE (+0x08) relative to T8142! */
-    ULONG cioOff     = Ctx->IsT6031 ? (p * 0x10u + 0x00u) : (p * 0x10u + 0x08u); /* ATC{p}_CIO */
-    ULONG pcieOff    = Ctx->IsT6031 ? (p * 0x10u + 0x08u) : (p * 0x10u + 0x00u); /* ATC{p}_PCIE */
-    ULONG cioPcieOff = p * 0x10u + 0x00u;                                        /* ATC{p}_CIO_PCIE */
-    ULONG cioUsbOff  = p * 0x10u + 0x08u;                                        /* ATC{p}_CIO_USB */
+    ULONG cioOff     = p * 0x10u + prof->PmgrCioSubOff;  /* ATC{p}_CIO */
+    ULONG pcieOff    = p * 0x10u + prof->PmgrPcieSubOff; /* ATC{p}_PCIE */
+    ULONG cioPcieOff = p * 0x10u + 0x00u;                /* ATC{p}_CIO_PCIE */
+    ULONG cioUsbOff  = p * 0x10u + 0x08u;                /* ATC{p}_CIO_USB */
 
     if (!PmgrSetState(Ctx->PmgrCioBase, cioOff, PMGR_PS_ACTIVE)) {
         return STATUS_IO_TIMEOUT;
@@ -499,8 +550,9 @@ static void AcioPowerDown(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE
     if (!Port->Powered) {
         return;
     }
+    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
     uint32_t p = Port->PortIndex;
-    ULONG cioOff     = Ctx->IsT6031 ? (p * 0x10u + 0x00u) : (p * 0x10u + 0x08u);
+    ULONG cioOff     = p * 0x10u + prof->PmgrCioSubOff;
     ULONG cioPcieOff = p * 0x10u + 0x00u;
     ULONG cioUsbOff  = p * 0x10u + 0x08u;
 
@@ -513,30 +565,24 @@ static void AcioPowerDown(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE
 
 static NTSTATUS AcioCioResetDeassert(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex)
 {
-    if (Ctx->IsT6031) {
-        /* t6000-cio-reset (T6031 0x292818000 + 0x2028): REQ=BIT(p), BUSY=BIT(16+p). */
-        if (!PollReg32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL, T6031_CIO_INIT_BUSY(PortIndex), 0, 100000)) {
-            USB4_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6031 CIO reset busy before request (0x%08x)\n",
-                     PortIndex, RegRead32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL));
-        }
-        RegWrite32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL, T6031_CIO_INIT_REQ(PortIndex));
-        if (!PollReg32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL, T6031_CIO_INIT_BUSY(PortIndex), 0, 100000)) {
-            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6031 CIO reset busy timeout (0x%08x)\n",
-                     PortIndex, RegRead32(Ctx->CioResetBase, T6031_CIO_RESET_CTRL));
+    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
+    uint32_t reqBit  = 1u << (prof->CioReqStride * PortIndex);
+    uint32_t busyBit = 1u << (prof->CioBusyBaseBit + prof->CioBusyStride * PortIndex);
+    uint32_t preMask = (prof->CioPreBusyMask != 0u) ? prof->CioPreBusyMask : busyBit;
+
+    if (!PollReg32(Ctx->CioResetBase, prof->CioResetReg, preMask, 0, 100000)) {
+        if (prof->CioPreBusyMask != 0u) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: CIO reset busy before request (0x%08x)\n",
+                     PortIndex, RegRead32(Ctx->CioResetBase, prof->CioResetReg));
             return STATUS_IO_TIMEOUT;
         }
-        return STATUS_SUCCESS;
+        USB4_LOG(DPFLTR_WARNING_LEVEL, "port%u: CIO reset busy before request (0x%08x)\n",
+                 PortIndex, RegRead32(Ctx->CioResetBase, prof->CioResetReg));
     }
-
-    if (!PollReg32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL, T8142_CIO_BUSY_MASK, 0, 100000)) {
-        USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: CIO reset busy before request (0x%08x)\n",
-                 PortIndex, RegRead32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL));
-        return STATUS_IO_TIMEOUT;
-    }
-    RegWrite32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL, T8142_CIO_INIT_REQ(PortIndex));
-    if (!PollReg32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL, T8142_CIO_INIT_BUSY(PortIndex), 0, 100000)) {
+    RegWrite32(Ctx->CioResetBase, prof->CioResetReg, reqBit);
+    if (!PollReg32(Ctx->CioResetBase, prof->CioResetReg, busyBit, 0, 100000)) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: CIO reset busy timeout (0x%08x)\n",
-                 PortIndex, RegRead32(Ctx->CioResetBase, T8142_CIO_RESET_CTRL));
+                 PortIndex, RegRead32(Ctx->CioResetBase, prof->CioResetReg));
         return STATUS_IO_TIMEOUT;
     }
     return STATUS_SUCCESS;
@@ -1147,8 +1193,8 @@ static void Usb4SendWords(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, const uint32
 
 /* XDomain Discovery Protocol (XDP) UUID: b638d70e-42ff-40bb-97c2-90e2c0b2ff07 (LE u32 words) */
 static const uint32_t gXdpProtoUuid[4] = { 0x0ed738b6u, 0xbb40ff42u, 0xe290c297u, 0x07ffb2c0u };
-/* Local J813 Windows 11 Domain UUID (intentionally high in both byte/word orders so peer drives bonding) */
-static const uint32_t gJ813DomainUuid[4] = { 0xf8f8f8f8u, 0xf8134e55u, 0x90a1b2c3u, 0xd4e5f607u };
+/* Local Aurora Windows 11 Domain UUID (intentionally high in both byte/word orders so peer drives bonding) */
+static const uint32_t gLocalDomainUuid[4] = { 0xf8f8f8f8u, 0xf8134e55u, 0x90a1b2c3u, 0xd4e5f607u };
 
 static void Usb4SendXDomainUuidReq(PAPPLE_USB4_PORT_STATE Port)
 {
@@ -1191,10 +1237,10 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
     if (xdpType == 1u || xdpType == 12u) { /* UUID_REQUEST_OLD / UUID_REQUEST */
         rsp[2] = (seq << 27) | 11u;
         rsp[7] = 2u; /* UUID_RESPONSE */
-        rsp[8]  = gJ813DomainUuid[0];
-        rsp[9]  = gJ813DomainUuid[1];
-        rsp[10] = gJ813DomainUuid[2];
-        rsp[11] = gJ813DomainUuid[3];
+        rsp[8]  = gLocalDomainUuid[0];
+        rsp[9]  = gLocalDomainUuid[1];
+        rsp[10] = gLocalDomainUuid[2];
+        rsp[11] = gLocalDomainUuid[3];
         rsp[12] = routeHi;
         rsp[13] = routeLo;
         Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 14u);
@@ -1785,23 +1831,22 @@ static void AcioLstxSetMux(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex,
                            BOOLEAN ToRouter, BOOLEAN HoldHigh,
                            uint32_t *OutBefore, uint32_t *OutAfter)
 {
+    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
     volatile uint8_t *gpio = Ctx->AopGpioBase;
     BOOLEAN mappedLocally = FALSE;
     if (!gpio) {
-        if (Ctx->IsT6031) {
+        if (prof->HasAopGpioInCrs || prof->FallbackAopGpioPa == 0ULL) {
             return;
         }
         PHYSICAL_ADDRESS pa;
-        pa.QuadPart = (LONGLONG)J813_AOP_GPIO_PA;
-        gpio = (volatile uint8_t *)MmMapIoSpace(pa, J813_AOP_GPIO_SIZE, MmNonCached);
+        pa.QuadPart = (LONGLONG)prof->FallbackAopGpioPa;
+        gpio = (volatile uint8_t *)MmMapIoSpaceEx(pa, prof->FallbackAopGpioSize, PAGE_READWRITE | PAGE_NOCACHE);
         if (!gpio) {
             return;
         }
         mappedLocally = TRUE;
     }
-    uint32_t pin = Ctx->IsT6031
-                       ? gT6031AcioLstxPins[PortIndex < APPLE_USB4_MAX_PORTS ? PortIndex : 0u]
-                       : ((PortIndex == 0) ? J813_ACIO0_LSTX_PIN : J813_ACIO1_LSTX_PIN);
+    uint32_t pin = prof->LstxPins[PortIndex < APPLE_USB4_MAX_PORTS ? PortIndex : 0u];
     uint32_t off = 4u * pin;
     uint32_t cur = RegRead32(gpio, off);
     if (OutBefore) *OutBefore = cur;
@@ -1819,7 +1864,7 @@ static void AcioLstxSetMux(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex,
     uint32_t rb = RegRead32(gpio, off);
     if (OutAfter) *OutAfter = rb;
     if (mappedLocally) {
-        MmUnmapIoSpace((PVOID)gpio, J813_AOP_GPIO_SIZE);
+        MmUnmapIoSpace((PVOID)gpio, prof->FallbackAopGpioSize);
     }
 }
 
@@ -1834,7 +1879,7 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
     BOOLEAN lstxHigh = (Port->Powered && Port->CioResetDone && Port->Rc != NULL &&
                         (RegRead32(Port->Rc, ACIO_M3_CTRL) & ACIO_LSTX_CTRL_LEVEL) != 0);
     AcioRtkitShutdown(Port);
-    if (!Ctx->IsT6031 && Port->Powered && Port->CioResetDone) {
+    if (Ctx->Profile->HoldLstxOnStop && Port->Powered && Port->CioResetDone) {
         AcioLstxSetMux(Ctx, Port->PortIndex, FALSE, lstxHigh, NULL, NULL);
     }
     AcioPowerDown(Ctx, Port);
@@ -1897,15 +1942,16 @@ static NTSTATUS AcioStartPort(
      *      existing M3_CTRL bits while ensuring LSTX_CTRL_ENABLE (BIT 1) and route the
      *      AOP GPIO LSTX pin to peripheral function 1.
      *    - T8142 (type7): CIO reset starts the CPU; LSTX handoff happens right after RTKit boot. */
+    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
     uint32_t m3CtrlBefore = RegRead32(Port->Rc, ACIO_M3_CTRL);
     uint32_t m3CtrlAfter = m3CtrlBefore;
     uint32_t gpioBefore = 0, gpioAfter = 0;
 
-    if (Ctx->IsT6031) {
+    if (prof->LstxBeforeRtkit) {
         RegWrite32(Port->Rc, ACIO_M3_CTRL, m3CtrlBefore | ACIO_LSTX_CTRL_ENABLE);
         AcioLstxSetMux(Ctx, Port->PortIndex, TRUE, FALSE, &gpioBefore, &gpioAfter);
         m3CtrlAfter = RegRead32(Port->Rc, ACIO_M3_CTRL);
-        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: T6031 ACIO started via CIO_RESET (m3ctrl=0x%x->0x%x gpio=0x%x->0x%x)\n",
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: ACIO started via CIO_RESET (m3ctrl=0x%x->0x%x gpio=0x%x->0x%x)\n",
                  Port->PortIndex, m3CtrlBefore, m3CtrlAfter, gpioBefore, gpioAfter);
     }
 
@@ -1917,8 +1963,8 @@ static NTSTATUS AcioStartPort(
     }
     Port->State = APPLE_USB4_STATE_RTKIT_UP;
 
-    /* 4b. T8142: Hand LSTX sideband pin from AOP GPIO over to the router after RTKit boot */
-    if (!Ctx->IsT6031) {
+    /* 4b. Hand LSTX sideband pin from AOP GPIO over to the router after RTKit boot when required */
+    if (!prof->LstxBeforeRtkit) {
         RegWrite32(Port->Rc, ACIO_M3_CTRL, ACIO_LSTX_CTRL_ENABLE);
         AcioLstxSetMux(Ctx, Port->PortIndex, TRUE, FALSE, &gpioBefore, &gpioAfter);
         m3CtrlAfter = RegRead32(Port->Rc, ACIO_M3_CTRL);
@@ -1926,15 +1972,15 @@ static NTSTATUS AcioStartPort(
                  Port->PortIndex, m3CtrlBefore, m3CtrlAfter, gpioBefore, gpioAfter);
     }
 
-    /* 5. Wait for M3_STAT ready (strict_fw_ready on T6031: fail immediately on BIT(31) assert) */
-    if (Ctx->IsT6031) {
+    /* 5. Wait for M3_STAT ready (strict_fw_ready fails immediately on BIT(31) assert) */
+    if (prof->StrictFwReadyCheck) {
         BOOLEAN ready = FALSE;
         uint32_t m3Stat = 0;
         ULONG elapsed = 0;
         while (elapsed <= 500000u) {
             m3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
             if ((m3Stat & ACIO_M3_STAT_CODE_VALID) != 0) {
-                USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6031 M3 firmware assert code=0x%06x (M3_STAT=0x%08x)\n",
+                USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: M3 firmware assert code=0x%06x (M3_STAT=0x%08x)\n",
                          Port->PortIndex, m3Stat & ACIO_M3_STAT_CODE_MASK, m3Stat);
                 st = STATUS_DEVICE_HARDWARE_ERROR;
                 Port->FailStage = 5;
@@ -1948,7 +1994,7 @@ static NTSTATUS AcioStartPort(
             elapsed += 100;
         }
         if (!ready) {
-            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6031 M3_STAT ready timeout (0x%08x)\n",
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: M3_STAT ready timeout (0x%08x)\n",
                      Port->PortIndex, RegRead32(Port->Rc, ACIO_M3_STAT));
             st = STATUS_IO_TIMEOUT;
             Port->FailStage = 5;
@@ -2536,11 +2582,12 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         return STATUS_DEVICE_DATA_ERROR;
     }
 
+    const APPLE_USB4_SOC_PROFILE *prof = ctx->Profile;
     ULONG idx = 4u;
-    ULONG perPortMems = 14u;
-    if (ctx->IsT6031) {
+    if (prof->HasAopGpioInCrs) {
         if (memCount < 5u) {
-            USB4_LOG(DPFLTR_ERROR_LEVEL, "T6031 insufficient shared MMIO resources (%lu)\n", memCount);
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "%s insufficient shared MMIO resources (%lu)\n",
+                     prof->Name, memCount);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         ctx->AopGpioBase = MapMmio(&memList[4], MmNonCached, &ctx->AopGpioLen);
@@ -2548,8 +2595,8 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         idx = 5u;
-        perPortMems = 16u;
     }
+    ULONG perPortMems = prof->HasAcioV1Layout ? 16u : 14u;
 
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
         PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
@@ -2563,7 +2610,7 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
                      p, idx, perPortMems, memCount);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
-        if (ctx->IsT6031) {
+        if (prof->HasAcioV1Layout) {
             port->Nhi            = MapMmio(&memList[idx++], MmNonCached, &port->NhiLen);
             port->Pdf            = MapMmio(&memList[idx++], MmNonCached, &port->PdfLen);
             port->Rc             = MapMmio(&memList[idx++], MmNonCached, &port->RcLen);

@@ -12,7 +12,7 @@
 
 #define APPLE_USB4_TAG '4BsU'
 
-/* T8142 DART page size & NHI control ring sizes */
+/* Apple DART page size & NHI control ring sizes */
 #define USB4_DART_PAGE_SIZE      0x4000u  /* 16 KiB */
 #define USB4_DMA_IOVA_BASE       0x10000004000ULL /* Inside dart-acio vm-base 0x100_0000_0000 */
 #define USB4_TX_RING_ENTRIES     16u
@@ -148,6 +148,31 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         ManualOverride;
 } APPLE_USB4_PORT_STATE, *PAPPLE_USB4_PORT_STATE;
 
+typedef struct _APPLE_USB4_SOC_PROFILE {
+    uint32_t    ChipId;
+    const char *Name;
+    /* PMGR ATC{p}_CIO / ATC{p}_PCIE offsets within each 0x10-byte port stride */
+    ULONG       PmgrCioSubOff;
+    ULONG       PmgrPcieSubOff;
+    /* CIO Reset register layout */
+    uint32_t    CioResetReg;
+    uint32_t    CioReqStride;
+    uint32_t    CioBusyBaseBit;
+    uint32_t    CioBusyStride;
+    uint32_t    CioPreBusyMask;       /* Non-zero = poll fixed mask; 0 = poll per-port busy bit */
+    /* AOP GPIO LSTX sideband configuration */
+    BOOLEAN     HasAopGpioInCrs;      /* TRUE = shared mem[4]; FALSE = fallback PA */
+    uint64_t    FallbackAopGpioPa;
+    ULONG       FallbackAopGpioSize;
+    uint32_t    LstxPins[APPLE_USB4_MAX_PORTS];
+    /* Bring-up / teardown behavioral flags */
+    BOOLEAN     LstxBeforeRtkit;      /* TRUE = mux before RTKit; FALSE = after RTKit */
+    BOOLEAN     HoldLstxOnStop;
+    BOOLEAN     StrictFwReadyCheck;   /* TRUE = abort immediately on M3_STAT BIT(31) assert */
+    /* Per-port ACPI _CRS MMIO layout */
+    BOOLEAN     HasAcioV1Layout;      /* TRUE = 16 mem/port (Pdf, Debug, Intr2Axi); FALSE = 14 mem/port */
+} APPLE_USB4_SOC_PROFILE, *PAPPLE_USB4_SOC_PROFILE;
+
 typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFDEVICE       Device;
     WDFWAITLOCK     Lock;
@@ -155,15 +180,15 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
 
-    /* Shared MMIO [0..3] (J813) / [0..4] (J516c) from ACPI\AURA8159 / ACPI\AURA6039 */
+    /* Shared MMIO windows from ACPI (\_SB.USB4) */
     volatile uint8_t *CioResetBase;    ULONG CioResetLen;
     volatile uint8_t *PmgrCioBase;     ULONG PmgrCioLen;
     volatile uint8_t *PmgrCioSubBase;  ULONG PmgrCioSubLen;
     uint8_t          *HandoffBase;     ULONG HandoffLen;
-    volatile uint8_t *AopGpioBase;     ULONG AopGpioLen;      /* T6031 AOP GPIO from _CRS */
+    volatile uint8_t *AopGpioBase;     ULONG AopGpioLen;      /* Optional AOP GPIO from _CRS */
 
     BOOLEAN           HandoffValid;
-    BOOLEAN           IsT6031;
+    const APPLE_USB4_SOC_PROFILE *Profile;
     uint32_t          ChipId;
     uint32_t          BoardId;
     uint32_t          GuestPortMask;

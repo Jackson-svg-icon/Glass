@@ -1,7 +1,7 @@
 ; SPDX-License-Identifier: MIT
 ;
-; AppleUsb4.sys - Apple Silicon (T8142 / J813 M5) USB4 / Thunderbolt 4
-; Type-7 ACIO Host Router, RTKit, DART v2.4, and Connection Manager Driver.
+; AppleUsb4.sys - Multi-SoC Apple Silicon USB4 / Thunderbolt 4
+; ACIO Host Router, RTKit, DART v2.x, and Connection Manager Driver.
 ;
 
 [Version]
