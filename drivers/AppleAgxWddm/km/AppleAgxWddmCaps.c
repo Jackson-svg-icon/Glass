@@ -678,7 +678,9 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
     completionOk = isJ516c
         ? (Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_V27_D594_POLLED)
+               APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
+           Adapter->DisplayScanoutCaps.completion_source ==
+               APPLE_DISPLAY_COMPLETION_V27_D594_IRQ)
         : (Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==

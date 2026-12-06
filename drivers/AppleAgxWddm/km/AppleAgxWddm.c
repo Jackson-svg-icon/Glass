@@ -1555,6 +1555,24 @@ static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
 }
 
 #if APPLE_DISPLAY_J813_SESSION
+static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
+{
+    if (Adapter == NULL)
+        return FALSE;
+    return AgxwIsJ516cUnifiedOwner(Adapter)
+        ? (Adapter->J813InterruptCount >= 2u)
+        : (Adapter->J813InterruptCount >= 3u);
+}
+
+static ULONG AgxwDcpSyncMsg(const AGXW_ADAPTER *Adapter)
+{
+    if (Adapter == NULL)
+        return 0u;
+    if (AgxwIsJ516cUnifiedOwner(Adapter))
+        return Adapter->J813InterruptCount >= 2u ? 1u : 0u;
+    return Adapter->J813InterruptCount >= 3u ? 2u : 0u;
+}
+
 static NTSTATUS AgxwJ813DcpSyncExec(
     _In_opt_ PVOID Context,
     _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
@@ -1566,7 +1584,7 @@ static NTSTATUS AgxwJ813DcpSyncExec(
 
     if (adapter == NULL || SynchronizeRoutine == NULL || ReturnValue == NULL)
         return STATUS_INVALID_PARAMETER;
-    msg = adapter->J813InterruptCount >= 3u ? 2u : 0u;
+    msg = AgxwDcpSyncMsg(adapter);
     return AgxwSynchronizeDxgkInterrupt(
         adapter, SynchronizeRoutine, RoutineContext, msg, ReturnValue);
 }
@@ -1660,11 +1678,16 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             return status;
         }
 #if APPLE_DISPLAY_J813_SESSION
-        /* Pre-arm J813 DCP mailbox DIRQL SPSC ring when ACPI exposes GSIV 779
-         * (3rd interrupt) so level-high dcp-mbox recv-not-empty can never storm
-         * during GPU/DCP StartDevice bring-up. */
-        if (!AgxwIsJ516cUnifiedOwner(adapter) && adapter->J813InterruptCount >= 3u) {
-            status = AppleDisplayJ813IrqPrepare(AgxwJ813DcpSyncExec, adapter);
+        /* Pre-arm DCP mailbox DIRQL SPSC ring when ACPI exposes DCP IRQ
+         * (J813: 3rd IRQ GSIV 779 -> AIC 779; J516c: 2nd IRQ GSIV 993 -> AIC 1032)
+         * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
+        if (AgxwHasDcpInterrupt(adapter)) {
+            const struct asi_dcp_board_config *dcpBoard =
+                AgxwIsJ516cUnifiedOwner(adapter)
+                    ? &asi_dcp_board_j516c
+                    : &asi_dcp_board_j813;
+            status = AppleDisplayJ813IrqPrepareEx(
+                dcpBoard, AgxwJ813DcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {
                 adapter->G17PrimaryWriteContract = FALSE;
                 AgxwLifecycleRecordStartFailure(adapter, status);
@@ -1778,7 +1801,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * during boot. */
     (VOID)InterlockedExchange(&adapter->G17IrqInBoot, 0);
 #if APPLE_DISPLAY_J813_SESSION
-    if (Unified && adapter->J813InterruptCount >= 3u)
+    if (Unified && AgxwHasDcpInterrupt(adapter))
         AppleDisplayJ813IrqEnterRuntime();
 #endif
     KeMemoryBarrier();
@@ -3571,7 +3594,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
             (void)AgxwCompletionWakeFromG17Irq(adapter);
         }
 #if APPLE_DISPLAY_J813_SESSION
-        if (!AgxwIsJ516cUnifiedOwner(adapter) && adapter->J813InterruptCount >= 3u) {
+        if (AgxwHasDcpInterrupt(adapter)) {
             AppleDisplayJ813DpcRoutine();
         }
 #endif

@@ -177,6 +177,10 @@ typedef NTSTATUS (*APPLE_DISPLAY_J813_SYNC_EXEC)(
 NTSTATUS AppleDisplayJ813IrqPrepare(
     _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext);
+NTSTATUS AppleDisplayJ813IrqPrepareEx(
+    _In_ const struct asi_dcp_board_config *Board,
+    _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext);
 VOID AppleDisplayJ813IrqEnterRuntime(VOID);
 VOID AppleDisplayJ813IrqSilence(VOID);
 BOOLEAN AppleDisplayJ813IrqActive(VOID);

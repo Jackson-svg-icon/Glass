@@ -329,7 +329,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
              * well as completions. Always wake the completion DPC immediately,
              * and coalesce duplicate ring-service wakes once the ring already has
              * pending wakes so periodic statistics never overflow G17IrqRings[0]. */
-            if (!in_boot && Adapter->J813InterruptCount == 1u &&
+            if (!in_boot && AgxwIsJ516cUnifiedOwner(Adapter) &&
                 Role == AGXW_G17_ROLE_GFX && ep == 0x20u &&
                 low == UINT64_C(0x0042000000000000))
             {
@@ -498,10 +498,11 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
     }
 
     /* 0.47.13.0: GSIV 998 (GFX), GSIV 999 (GFX1), and GSIV 779 (DCP) are
-     * line-based interrupts delivered with MessageNumber == 0. Always drain
-     * both GPU roles when J813InterruptCount >= 2 so a concurrent message on
-     * one role can never skip draining a level-high FIFO on another. */
-    if (MessageNumber == 1u)
+     * line-based interrupts delivered with MessageNumber == 0. On J813 (dual
+     * GPU ASC), drain both GPU roles when J813InterruptCount >= 2. On J516c
+     * (single GPU ASC), MessageNumber 1 is DCP IRQ 993 (already drained above),
+     * so never drain AGXW_G17_ROLE_GFX1. */
+    if (!AgxwIsJ516cUnifiedOwner(Adapter) && MessageNumber == 1u)
     {
         BOOLEAN c1, c0;
         if (diag)
@@ -525,7 +526,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
         c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
-        if (Adapter->J813InterruptCount >= 2u)
+        if (!AgxwIsJ516cUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
         {
             if (diag)
                 (VOID)InterlockedExchange(
@@ -748,7 +749,8 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
         needSync = TRUE;
 #if APPLE_DISPLAY_J813_SESSION
-    if (Adapter->J813InterruptCount >= 3u)
+    if (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
+                                         : Adapter->J813InterruptCount >= 3u)
     {
         AppleDisplayJ813IrqSilence();
         needSync = TRUE;

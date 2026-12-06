@@ -231,15 +231,18 @@ static VOID J813sIrqWakeDpcRoutine(
 
 static PUCHAR J813sMap(uint64_t Physical, SIZE_T Length, BOOLEAN Writable);
 
-NTSTATUS AppleDisplayJ813IrqPrepare(
+NTSTATUS AppleDisplayJ813IrqPrepareEx(
+    _In_ const struct asi_dcp_board_config *Board,
     _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    uint64_t MailboxPhys;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
         return STATUS_INVALID_DEVICE_STATE;
+    MailboxPhys = Board->windows[ASI_J813_DISP_3].start + Board->mailbox_offset;
     if (J813sIrq.Mailbox == NULL) {
-        J813sIrq.Mailbox = J813sMap(
-            ASI_J813_DISP_3_BASE + ASI_J813_MAILBOX_OFFSET, J813S_PAGE, TRUE);
+        J813sIrq.Mailbox = J813sMap(MailboxPhys, J813S_PAGE, TRUE);
         if (J813sIrq.Mailbox == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -260,6 +263,13 @@ NTSTATUS AppleDisplayJ813IrqPrepare(
     (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
     KeMemoryBarrier();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayJ813IrqPrepare(
+    _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext)
+{
+    return AppleDisplayJ813IrqPrepareEx(&asi_dcp_board_j813, SyncExec, SyncContext);
 }
 
 VOID AppleDisplayJ813IrqSilence(VOID)
@@ -1481,9 +1491,9 @@ static VOID J813sCursorInit(PJ813S_RUN Run)
     Cur->PreviousBuffer = J813S_CURSOR_NO_INDEX;
     Cur->DesiredShadow = J813S_CURSOR_NO_INDEX;
     Cur->WorkerShadow = J813S_CURSOR_NO_INDEX;
-    Cur->Slot = ASI_J813_CURSOR_SLOT;
-    if (Run->Session == NULL || !Run->Session->started ||
-        (Run->C.Board != NULL && Run->C.Board->proto == ASI_DCP_PROTO_V27_2))
+    Cur->Slot = (Run->C.Board != NULL) ? Run->C.Board->cursor_slot
+                                       : ASI_J813_CURSOR_SLOT;
+    if (Run->Session == NULL || !Run->Session->started)
         return;
 
     Raw = J813sContiguous(&Run->C, TotalBytes, &AlignedPhys, &Offset);
@@ -1659,6 +1669,7 @@ static VOID J813sCursorPrepareForSwapLocked(PJ813S_RUN Run, BOOLEAN IsPiggyback)
     Plane.surface.iova = Cur->BufferIova[BufIndex];
     Plane.surface.colorspace = ASI_DCP_H17G_COLORSPACE_P3_D65;
     Plane.surface.format = ASI_DCP_H17G_FORMAT_BGRA8;
+    Plane.surface.straight_alpha = 1u;
     Plane.src.x = Rects.src_x;
     Plane.src.y = Rects.src_y;
     Plane.src.width = Rects.width;
@@ -3172,7 +3183,9 @@ NTSTATUS AppleDisplayJ813ScanoutCaps(struct apple_display_scanout_caps_v3 *Caps)
     Caps->dart_page_size = J813S_PAGE;
     Caps->supports_surface_switch = 1;
     if (Run->C.Board != NULL && Run->C.Board->proto == ASI_DCP_PROTO_V27_2) {
-        Caps->completion_source = APPLE_DISPLAY_COMPLETION_V27_D594_POLLED;
+        Caps->completion_source = AppleDisplayJ813IrqActive()
+                                      ? APPLE_DISPLAY_COMPLETION_V27_D594_IRQ
+                                      : APPLE_DISPLAY_COMPLETION_V27_D594_POLLED;
     } else {
         Caps->completion_source = AppleDisplayJ813IrqActive()
                                       ? APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ

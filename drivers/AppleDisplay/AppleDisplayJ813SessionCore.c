@@ -1536,6 +1536,14 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
             status = asi_dcp_v27_blank_pack(s->swap_record, submit_len,
                                             r->swap_id,
                                             s->board->panel_max_nits);
+            if (status == ASI_DCP_V27_OK && s->cursor_slot_valid &&
+                s->cursor_slot < ASI_DCP_H17G_SURFACES &&
+                (s->cursor_hw_visible || s->cursor_clear_pending)) {
+                /* Ensure an active cursor slot (e.g. slot 1 on J516c) is cleared during blank. */
+                uint8_t bit = (uint8_t)(1u << s->cursor_slot);
+                s->swap_record[0x14cu] |= bit;
+                s->swap_record[0x150u] |= bit;
+            }
         } else {
             struct asi_dcp_h17g_swap swap = *present;
 
@@ -1702,8 +1710,7 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
     plane->surface.xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
     plane->src = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
     plane->dst = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
-    if (session->board->proto != ASI_DCP_PROTO_V27_2 &&
-        session->cursor_slot_valid &&
+    if (session->cursor_slot_valid &&
         session->cursor_slot < ASI_DCP_H17G_SURFACES &&
         session->cursor_slot != session->board->primary_slot) {
         if (session->cursor_plane.present) {
@@ -1733,8 +1740,11 @@ void asi_j813_session_set_cursor_plane(struct asi_j813_session *session,
                                        uint32_t slot,
                                        const struct asi_dcp_h17g_plane *plane)
 {
+    uint32_t primary_slot = (session != NULL && session->board != NULL)
+                                ? session->board->primary_slot
+                                : ASI_J813_PRIMARY_SLOT;
     if (session == NULL || slot >= ASI_DCP_H17G_SURFACES ||
-        slot == ASI_J813_PRIMARY_SLOT)
+        slot == primary_slot)
         return;
     session->cursor_slot = (uint8_t)slot;
     session->cursor_slot_valid = 1u;

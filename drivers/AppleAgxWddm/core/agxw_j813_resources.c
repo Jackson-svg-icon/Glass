@@ -192,7 +192,7 @@ int agxw_j516c_unified_resources(const struct agxw_j813_resource *memory,
     if (out == NULL) return -1;
     memset(out, 0, sizeof(*out));
     if (memory == NULL || overlap == NULL ||
-        count != AGXW_J813_UNIFIED_RESOURCES || interrupt_count > 1u)
+        count != AGXW_J813_UNIFIED_RESOURCES || interrupt_count > 2u)
         return -1;
     memset(&result, 0, sizeof(result));
     for (size_t i = 0; i < count; i++) {
