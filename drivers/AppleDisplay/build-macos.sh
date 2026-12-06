@@ -112,6 +112,8 @@ sources=(
     "$driver/AppleDisplayTransactionCore.c"
     "$driver/AppleDisplayIsrCore.c"
     "$driver/AppleDisplay.c"
+    "$driver/AppleDisplayAsync.c"
+    "$driver/AppleDisplayInterfaces.c"
 )
 # ARM64 kernel-safety guard. One implementation, shared with the test suite
 # (tests/check-kernel-safety.py), so the build and CI cannot disagree about
