@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * AuroraFurMarkVK -- Native ARM64 Vulkan 1.3 FurMark-Knot GPU & Thermal Stress Benchmark
- * for Apple M5 (J813) on Windows:
+ * for Apple Silicon on Windows:
  *   - Real-time procedural 3D volumetric furry torus-knot raymarcher (SPIR-V)
  *   - Native hardware D3D11/DXGI Vulkan WSI (IMMEDIATE / MAILBOX / FIFO) + --offscreen mode
  *   - Built-in Apple SMC temperature & wattage guard (TVD0, Tg04, Ts0P, Ts1P, PSTR)
@@ -24,7 +24,7 @@
 
 #include "furmark_knot_spv.h"
 
-/* ---- Hardware Telemetry (AppleSmcGpio + AppleCpuFreqJ813Pep + AppleAgxWddm) ---- */
+/* ---- Hardware Telemetry (AppleSmcGpio + AppleCpuFreqPep + AppleAgxWddm) ---- */
 
 static const GUID kSmcGuid = {
     0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
@@ -59,36 +59,7 @@ typedef struct _APPLE_SMCGPIO_DIAG_OUT {
     UINT32 KeyFlags;
 } APPLE_SMCGPIO_DIAG_OUT;
 
-#define IOCTL_APPLE_CPUFREQ_J813_PEP_STATUS \
-    CTL_CODE(0x8a31u, 0x820u, METHOD_BUFFERED, FILE_READ_ACCESS)
-
-typedef struct _APPLE_CPUFREQ_J813_DOMAIN_STATUS {
-    ULONG MinimumState;
-    ULONG MaximumState;
-    ULONG ThermalMaxState;
-    ULONG Members;
-    ULONG CurrentState;
-    ULONG CurrentMhz;
-    ULONG MaxMhz;
-    ULONG LastStatus;
-    ULONGLONG Requests;
-    ULONGLONG Failures;
-} APPLE_CPUFREQ_J813_DOMAIN_STATUS;
-
-typedef struct _APPLE_CPUFREQ_J813_PEP_STATUS {
-    ULONG Version;
-    ULONG Domains;
-    ULONG RegisteredProcessors;
-    ULONG RegistrationStatus;
-    ULONG ThermalLevel;
-    LONG  DieDeciC;
-    LONG  SkinDeciC;
-    ULONG SmcPolls;
-    ULONG SmcConnected;
-    ULONG ThermalThrottleEvents;
-    ULONGLONG Notifications[64];
-    APPLE_CPUFREQ_J813_DOMAIN_STATUS Domain[2];
-} APPLE_CPUFREQ_J813_PEP_STATUS;
+#include "../../include/AppleCpuFreqPepIoctl.h"
 
 typedef struct _THERMAL_SNAP {
     int smc_ok;
@@ -273,14 +244,19 @@ static void PollThermal(THERMAL_SNAP *s) {
                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
     if (gCpuHandle != INVALID_HANDLE_VALUE) {
-        APPLE_CPUFREQ_J813_PEP_STATUS st;
+        APPLE_CPUFREQ_PEP_STATUS st;
         ZeroMemory(&st, sizeof(st));
         DWORD ret = 0;
-        if (DeviceIoControl(gCpuHandle, IOCTL_APPLE_CPUFREQ_J813_PEP_STATUS,
+        if (DeviceIoControl(gCpuHandle, IOCTL_APPLE_CPUFREQ_PEP_STATUS,
                             NULL, 0, &st, sizeof(st), &ret, NULL) && ret >= sizeof(st)) {
+            ULONG maxPMhz = (st.Domains >= 2u) ? st.Domain[1].CurrentMhz : 0u;
+            for (ULONG d = 2u; d < st.Domains && d < APPLE_CPUFREQ_MAX_DOMAINS; d++) {
+                if (st.Domain[d].CurrentMhz > maxPMhz)
+                    maxPMhz = st.Domain[d].CurrentMhz;
+            }
             s->cpu_ok = 1;
             s->cpu_e_mhz = st.Domain[0].CurrentMhz;
-            s->cpu_p_mhz = st.Domain[1].CurrentMhz;
+            s->cpu_p_mhz = maxPMhz;
             s->cpu_therm_lvl = st.ThermalLevel;
             s->cpu_throttles = st.ThermalThrottleEvents;
             if (!s->smc_ok && st.DieDeciC > 50 && st.DieDeciC < 1300) {

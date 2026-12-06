@@ -1,6 +1,6 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
-# Cross-build AppleCpuFreqJ516cPep.sys (boot-start Windows PEP for J516c M3 Max / T6031, ARM64).
+# Cross-build and test-sign AppleCpuFreqPep.sys (unified multi-SoC boot-start Windows PEP, ARM64).
 set -euo pipefail
 
 driver=${0:A:h}
@@ -8,10 +8,11 @@ project_dir=${driver:h:h}
 asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
+certs=${CERTS_ROOT:-$wdk/tools/certificates}
 compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
-linker=${LINKER:-/opt/homebrew/bin/lld-link}
+linker=${LINKER:-$(command -v lld-link || echo /opt/homebrew/opt/lld/bin/lld-link)}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
-out=${OUT_DIR:-$project_dir/build/apple-cpufreq-j516c-pep}
+out=${OUT_DIR:-$project_dir/build/apple-cpufreq-pep}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
 sdk_include=$sdk/Include/10.0.26100.0
@@ -34,6 +35,8 @@ includes=(
     /I "$sdk_include/shared"
     /I "$sdk_include/ucrt"
     /I "$driver"
+    /I "$project_dir/common/adt"
+    /I "$project_dir/include"
 )
 flags=(
     --target=aarch64-pc-windows-msvc /nologo /c /O2 /Z7 /W4 /WX /kernel /GS-
@@ -52,12 +55,12 @@ flags=(
     /clang:-Wno-extra-tokens
     /clang:-Wno-static-in-inline
     /clang:-Wno-microsoft-include
-    /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
+    /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
 sources=(
-    "$driver/AppleCpuFreqJ516cCore.c"
-    "$driver/AppleCpuFreqJ516cPep.c"
+    "$driver/AppleCpuFreqCore.c"
+    "$driver/AppleCpuFreqPep.c"
 )
 objects=()
 for source in $sources; do
@@ -67,21 +70,36 @@ for source in $sources; do
 done
 
 "$linker" /driver /machine:arm64 /subsystem:native,10.0 /osversion:10.0 \
-    /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no \
+    /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no /integritycheck \
     /merge:memcmp_=.text /merge:memcpy_=.text /merge:memmove_=.text \
     /merge:memset_=.text /section:.text,ERP /section:.rdata,RP \
     /section:.data,RWP /section:.pdata,RP /entry:DriverEntry \
-    /debug:full /timestamp:0 "/out:$out/AppleCpuFreqJ516cPep.sys" \
-    "/pdb:$out/AppleCpuFreqJ516cPep.pdb" $objects \
+    /debug:full /timestamp:0 "/out:$out/AppleCpuFreqPep.unsigned.sys" \
+    "/pdb:$out/AppleCpuFreqPep.pdb" $objects \
     "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/wdmsec.lib" \
     "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 
-headers=$("$readobj" --file-headers --coff-imports "$out/AppleCpuFreqJ516cPep.sys")
+rm -f "$out/AppleCpuFreqPep.sys"
+if [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]] && command -v osslsigncode >/dev/null 2>&1; then
+    osslsigncode sign \
+        -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
+        -pass "" \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
+        -h sha256 \
+        -n "Aurora AppleCpuFreqPep Driver" \
+        -in "$out/AppleCpuFreqPep.unsigned.sys" \
+        -out "$out/AppleCpuFreqPep.sys"
+    rm -f "$out/AppleCpuFreqPep.unsigned.sys"
+else
+    mv "$out/AppleCpuFreqPep.unsigned.sys" "$out/AppleCpuFreqPep.sys"
+fi
+
+headers=$("$readobj" --file-headers --coff-imports "$out/AppleCpuFreqPep.sys")
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* &&
    $headers == *"Symbol: PoFxRegisterPlugin"* ]] || {
-    print -u2 "AppleCpuFreqJ516cPep architecture or PoFxRegisterPlugin import is invalid"
+    print -u2 "AppleCpuFreqPep architecture or PoFxRegisterPlugin import is invalid"
     exit 3
 }
-shasum -a 256 "$out/AppleCpuFreqJ516cPep.sys" "$out/AppleCpuFreqJ516cPep.pdb" > "$out/SHA256SUMS.txt"
-print "AppleCpuFreqJ516cPep ARM64 driver built at $out"
+shasum -a 256 "$out/AppleCpuFreqPep.sys" "$out/AppleCpuFreqPep.pdb" > "$out/SHA256SUMS.txt"
+print "AppleCpuFreqPep ARM64 driver built at $out"
 cat "$out/SHA256SUMS.txt"

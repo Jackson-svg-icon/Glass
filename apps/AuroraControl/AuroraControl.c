@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Aurora Control -- Native ARM64 Win32 control panel for Apple M5 (J813) on Windows:
+ * Aurora Control -- Native ARM64 Win32 control panel for Apple Silicon on Windows:
  *   - Keyboard Backlight control (slider + presets, synced live with F5/F6)
- *   - Live M5 SMC thermal sensors (SoC, P-core, E-core, GPU, Skin, Battery, SSD)
- *   - Live M5 System Power (PSTR/PDTR watts) & Battery status
- *   - Live CPU Cluster Frequencies & Fanless Thermal Throttling status
+ *   - Live SMC thermal sensors (SoC, P-core, E-core, GPU, Skin, Battery, SSD)
+ *   - Live System Power (PSTR/PDTR watts) & Battery status
+ *   - Live CPU Cluster Frequencies & Thermal Throttling status
  */
 
 #ifndef UNICODE
@@ -75,36 +75,7 @@ typedef struct _APPLE_SMCGPIO_DIAG_OUT {
     UINT32 KeyFlags;
 } APPLE_SMCGPIO_DIAG_OUT;
 
-#define IOCTL_APPLE_CPUFREQ_J813_PEP_STATUS \
-    CTL_CODE(0x8a31u, 0x820u, METHOD_BUFFERED, FILE_READ_ACCESS)
-
-typedef struct _APPLE_CPUFREQ_J813_DOMAIN_STATUS {
-    ULONG MinimumState;
-    ULONG MaximumState;
-    ULONG ThermalMaxState;
-    ULONG Members;
-    ULONG CurrentState;
-    ULONG CurrentMhz;
-    ULONG MaxMhz;
-    ULONG LastStatus;
-    ULONGLONG Requests;
-    ULONGLONG Failures;
-} APPLE_CPUFREQ_J813_DOMAIN_STATUS;
-
-typedef struct _APPLE_CPUFREQ_J813_PEP_STATUS {
-    ULONG Version;
-    ULONG Domains;
-    ULONG RegisteredProcessors;
-    ULONG RegistrationStatus;
-    ULONG ThermalLevel;
-    LONG  DieDeciC;
-    LONG  SkinDeciC;
-    ULONG SmcPolls;
-    ULONG SmcConnected;
-    ULONG ThermalThrottleEvents;
-    ULONGLONG Notifications[64];
-    APPLE_CPUFREQ_J813_DOMAIN_STATUS Domain[2];
-} APPLE_CPUFREQ_J813_PEP_STATUS;
+#include "AppleCpuFreqPepIoctl.h"
 
 /* ---- Control IDs & UI styling -------------------------------------------- */
 
@@ -168,7 +139,7 @@ typedef struct _TELEMETRY_SNAPSHOT {
     float PowerDcW;  /* PDTR */
 
     BOOL  CpuOk;
-    APPLE_CPUFREQ_J813_PEP_STATUS Cpu;
+    APPLE_CPUFREQ_PEP_STATUS Cpu;
 
     int   BattPct;
     BOOL  OnAc;
@@ -343,10 +314,10 @@ PollTelemetry(void)
             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
     if (gCpuHandle != INVALID_HANDLE_VALUE) {
-        APPLE_CPUFREQ_J813_PEP_STATUS st;
+        APPLE_CPUFREQ_PEP_STATUS st;
         ZeroMemory(&st, sizeof(st));
         if (DeviceIoControl(
-                gCpuHandle, IOCTL_APPLE_CPUFREQ_J813_PEP_STATUS,
+                gCpuHandle, IOCTL_APPLE_CPUFREQ_PEP_STATUS,
                 NULL, 0, &st, sizeof(st), &ret, NULL) &&
             ret >= sizeof(st)) {
             gSnap.CpuOk = TRUE;
@@ -446,16 +417,16 @@ PaintWindow(HWND hwnd, HDC hdc)
         RECT rs = { pad, 40, rc.right - pad, 60 };
         SelectObject(hdc, gFontTitle);
         SetTextColor(hdc, CLR_TEXT);
-        DrawTextW(hdc, L"Aurora Control \x2014 Apple M5 (J813)", -1, &rt, DT_LEFT | DT_SINGLELINE);
+        DrawTextW(hdc, L"Aurora Control \x2014 Apple Silicon", -1, &rt, DT_LEFT | DT_SINGLELINE);
 
         SelectObject(hdc, gFontBody);
         SetTextColor(hdc, CLR_MUTED);
         if (gSnap.BattPct >= 0) {
-            swprintf(buf, 160, L"MacBook Air M5  |  Battery %d%% (%ls)  |  System %.1f W",
+            swprintf(buf, 160, L"Apple Silicon  |  Battery %d%% (%ls)  |  System %.1f W",
                      gSnap.BattPct, gSnap.OnAc ? L"AC" : L"Battery",
                      gSnap.SmcOk ? gSnap.PowerSysW : 0.0f);
         } else {
-            wcscpy(buf, L"MacBook Air M5  |  Native Hardware Control & Telemetry");
+            wcscpy(buf, L"Apple Silicon  |  Native Hardware Control & Telemetry");
         }
         DrawTextW(hdc, buf, -1, &rs, DT_LEFT | DT_SINGLELINE);
     }
@@ -535,17 +506,36 @@ PaintWindow(HWND hwnd, HDC hdc)
         int x = pad + 16;
         int w = cw - 32;
 
+        wchar_t lbl[96];
+        swprintf(lbl, 96, L"E-Cluster (%lu cores, max %lu MHz)",
+                 gSnap.Cpu.Domain[0].Members, gSnap.Cpu.Domain[0].MaxMhz);
         swprintf(buf, 160, L"%lu MHz  (E%lu / cap E%lu)",
                  gSnap.Cpu.Domain[0].CurrentMhz,
                  gSnap.Cpu.Domain[0].CurrentState,
                  gSnap.Cpu.Domain[0].ThermalMaxState);
-        DrawMetricRow(hdc, x, 452, w, L"E-Cluster (6 cores, 300-2700 MHz)", buf, CLR_TEXT);
+        DrawMetricRow(hdc, x, 452, w, lbl, buf, CLR_TEXT);
 
-        swprintf(buf, 160, L"%lu MHz  (P%lu / cap P%lu)",
-                 gSnap.Cpu.Domain[1].CurrentMhz,
-                 gSnap.Cpu.Domain[1].CurrentState,
-                 gSnap.Cpu.Domain[1].ThermalMaxState);
-        DrawMetricRow(hdc, x, 480, w, L"P-Cluster (4 cores, 300-3516 MHz)", buf, CLR_TEXT);
+        if (gSnap.Cpu.Domains >= 3u) {
+            ULONG pMhz = gSnap.Cpu.Domain[1].CurrentMhz;
+            if (gSnap.Cpu.Domain[2].CurrentMhz > pMhz)
+                pMhz = gSnap.Cpu.Domain[2].CurrentMhz;
+            swprintf(lbl, 96, L"P-Clusters (%lu+%lu cores, max %lu MHz)",
+                     gSnap.Cpu.Domain[1].Members, gSnap.Cpu.Domain[2].Members,
+                     gSnap.Cpu.Domain[1].MaxMhz);
+            swprintf(buf, 160, L"%lu MHz  (P%lu/%lu / cap P%lu)",
+                     pMhz,
+                     gSnap.Cpu.Domain[1].CurrentState,
+                     gSnap.Cpu.Domain[2].CurrentState,
+                     gSnap.Cpu.Domain[1].ThermalMaxState);
+        } else {
+            swprintf(lbl, 96, L"P-Cluster (%lu cores, max %lu MHz)",
+                     gSnap.Cpu.Domain[1].Members, gSnap.Cpu.Domain[1].MaxMhz);
+            swprintf(buf, 160, L"%lu MHz  (P%lu / cap P%lu)",
+                     gSnap.Cpu.Domain[1].CurrentMhz,
+                     gSnap.Cpu.Domain[1].CurrentState,
+                     gSnap.Cpu.Domain[1].ThermalMaxState);
+        }
+        DrawMetricRow(hdc, x, 480, w, lbl, buf, CLR_TEXT);
 
         swprintf(buf, 160, L"%ls  (SMC polls: %lu)",
                  kLevels[lvl], gSnap.Cpu.SmcPolls);
@@ -555,7 +545,7 @@ PaintWindow(HWND hwnd, HDC hdc)
         SelectObject(hdc, gFontBody);
         SetTextColor(hdc, CLR_MUTED);
         DrawTextW(hdc,
-                  L"Boot-start AppleCpuFreqJ813Pep driver not active on this boot.\n"
+                  L"Boot-start AppleCpuFreqPep driver not active on this boot.\n"
                   L"It will automatically populate live E/P clocks & thermal guard after reboot.",
                   -1, &rm, DT_LEFT | DT_WORDBREAK);
     }
@@ -727,9 +717,9 @@ wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdShow)
 
     /* Single-instance check */
     {
-        HANDLE mtx = CreateMutexW(NULL, TRUE, L"Local\\AuroraControlJ813Mutex");
+        HANDLE mtx = CreateMutexW(NULL, TRUE, L"Local\\AuroraControlMutex");
         if (mtx != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
-            HWND existing = FindWindowW(L"AuroraControlJ813Class", NULL);
+            HWND existing = FindWindowW(L"AuroraControlClass", NULL);
             if (existing != NULL) {
                 ShowWindow(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
@@ -760,7 +750,7 @@ wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdShow)
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.hbrBackground = gBrushBg;
-    wc.lpszClassName = L"AuroraControlJ813Class";
+    wc.lpszClassName = L"AuroraControlClass";
     RegisterClassExW(&wc);
 
     AdjustWindowRectEx(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,

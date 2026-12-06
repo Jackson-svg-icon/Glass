@@ -51,7 +51,7 @@ the [Aurora Silicon](https://github.com/aurora-silicon) project.
 | **Video Decode / Encode** | 🟡 `AppleAvd` / `AppleAve` drivers running | ❌ Not yet | ❌ Not yet |
 | **Sensors, Thermal & Lid** | ✅ 8 WMI thermal zones, 5 WinRT sensors, Lid | ✅ SMC thermal, fans, Lid (`MSLD`), power button | ❌ Not yet |
 | **Battery & Keyboard Backlight** | ✅ `AppleSmcBattery` + `AppleKbdBacklight` | ✅ `AppleSmcBattery` + `AppleKbdBacklight` | ❌ Not yet |
-| **CPU Frequency (DVFS) & TSO** | ✅ `AppleCpuFreqJ813Pep` (2.7 / 4.46 GHz) + `AppleM5Tso` | ✅ `AppleCpuFreqJ516cPep` (DVFS + C1 WFI) + TSO | ❌ Not yet |
+| **CPU Frequency (DVFS) & TSO** | ✅ `AppleCpuFreqPep` (2.7 / 4.46 GHz) + `AppleTso` | ✅ `AppleCpuFreqPep` (2.57 / 4.06 GHz + C2 Deep WFI) + `AppleTso` | ❌ Not yet |
 | **USB-C / USB4** | 🟡 Host CDC serial (guest USB disabled in profile) | 🟡 Bring-up (`AppleUsbDwc3` / `AppleTypeC`) | ❌ Not yet |
 | **Audio (Speakers / Mic)** | ❌ Not yet (`AppleMcaAudio` / `AppleAopAudio` WIP) | ❌ Not yet | ❌ Not yet |
 | **Sleep / Hibernate** | ❌ Not yet | ❌ Not yet | ❌ Not yet |
