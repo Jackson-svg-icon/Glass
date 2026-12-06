@@ -36,7 +36,7 @@ typedef uint32_t D3DDDI_VIDEO_PRESENT_TARGET_ID; typedef int KIRQL;
 #include "AppleDisplayPresentCore.h"
 #include "AppleDisplayModeSetCensus.h"
 #include "AppleDisplayRuntimeTelemetry.h"
-#include "agxw_j813_admission.h" /* agxw_j813_cadence_matches: the flip start's cadence check (059647b) */
+#include "agxw_unified_admission.h" /* agxw_j813_cadence_matches: the flip start's cadence check (059647b) */
 
 #define TRUE 1
 #define FALSE 0

@@ -7,7 +7,7 @@
  * SetRootPageTable runs through the real code of km/AppleAgxWddmProcess.c and
  * the paging code it calls (the paging program's out/gen-paging.c, built here
  * as out/gen-setroot.c), down to the real G17 backend of
- * km/AppleAgxWddmG17Render.c: AgxwG17rState, AgxwG17RenderSetRootLocked,
+ * km/AppleAgxWddmUnifiedRender.c: AgxwG17rState, AgxwG17RenderSetRootLocked,
  * AgxwG17RenderBindsDroppedLocked (the submit's per-process refusal) and,
  * once the tree has it, AgxwG17RenderNoteSetRootLocked, copied by name into
  * out/gen-g17render.c. model.c's stand-ins of those functions are renamed
@@ -46,7 +46,7 @@
 #ifndef AGXW_G17_SET_ROOT_SLOT_TAKEN
 #define AGXW_G17_SET_ROOT_SLOT_TAKEN STATUS_CONFLICTING_ADDRESSES
 #endif
-/* Rule V: the start's refusal of AgxwG17ReserveVa=0 on the unified adapter. */
+/* Rule V: the start's refusal of AgxwReserveVa=0 on the unified adapter. */
 #ifndef STATUS_INVALID_PARAMETER_MIX
 #define STATUS_INVALID_PARAMETER_MIX ((NTSTATUS)0xC0000030L)
 #endif
@@ -185,7 +185,7 @@ BOOLEAN AgxwReadDriverKeyDword(DEVICE_OBJECT *PhysicalDeviceObject, PCWSTR Name,
 {
     (void)PhysicalDeviceObject;
     sr_reg.reads++;
-    if (wcscmp(Name, L"AgxwG17ReserveVa") != 0) {
+    if (wcscmp(Name, L"AgxwReserveVa") != 0) {
         *Value = 0u;
         return FALSE;
     }
@@ -659,7 +659,7 @@ static void s_adapter_broken(void)
     }
 }
 
-/* ---- v1-v4: AgxwG17ReserveVa at the G17 start (rule V) ----------------- */
+/* ---- v1-v4: AgxwReserveVa at the G17 start (rule V) ----------------- */
 
 /* The START RESERVATION lines journalled, and the last one's status. */
 static unsigned sr_reserve_lines(LONG *status)
@@ -712,14 +712,14 @@ static void s_reserve_va(void)
         const char *absent = "";
 #else
         const int has = 0;
-        const char *absent = "; this tree has no start check for AgxwG17ReserveVa";
+        const char *absent = "; this tree has no start check for AgxwReserveVa";
 #endif
         lines = sr_reserve_lines(&line_status);
         CHECK(has && (v[k].refused ? st == AGXW_G17_RESERVE_VA_OFF_REFUSED : st == STATUS_SUCCESS) &&
             sr_st.RequireReservation == v[k].require && sr_reg.reserve_va_reads == 1u &&
             lines == (v[k].refused ? 1u : 0u) &&
             (!v[k].refused || line_status == (LONG)AGXW_G17_RESERVE_VA_OFF_REFUSED),
-          "%s, AgxwG17ReserveVa %s%lu: the start %s (0x%08x), the job open's reservation check %s (%u), "
+          "%s, AgxwReserveVa %s%lu: the start %s (0x%08x), the job open's reservation check %s (%u), "
           "%u START RESERVATION line%s (status 0x%08lx), the value read once by its name (%u)%s",
           v[k].unified ? "unified" : v[k].g14 ? "legacy (G14)" : "render-only", v[k].present ? "" : "absent, ",
           (unsigned long)v[k].value, v[k].refused ? "refuses, closed" : "goes on", st,

@@ -16,7 +16,7 @@ AgxwJ813StartFailedAfterArm, AgxwG17BackendStart, AgxwCloseAndDrainSubmissions,
 AgxwStopGpuDevice, AgxwJ813StopUnified, AgxwStopDevice, AgxwRemoveDevice,
 AgxwTdrTransientOwnerMask, AgxwQuiesceGpuDmaFailStop, AgxwSetPowerState;
 AppleAgxWddm.h AgxwIsJ813UnifiedOwner, AgxwNoteFirmwareDownAt, the KMD wait
-helpers; AppleAgxWddmG17.c AgxwG17ConsumeUnifiedArm, AgxwG17SessionStopRetained
+helpers; AppleAgxWddmUnifiedGpu.c AgxwG17ConsumeUnifiedArm, AgxwG17SessionStopRetained
 and the arm statuses; agxw_g17_boot.c's retained stop; AppleDisplay.c (built
 with APPLE_DISPLAY_DIRECT_SESSION=1 as build-macos.sh builds it) the J813
 embedded claim statics, AppleDisplayJ813EmbeddedRemoveBegin/Complete,
@@ -24,10 +24,10 @@ AppleDisplayRemoveDeviceCommon, AppleDisplayLibraryRemoveEmbedded,
 AppleDisplayLibrarySetJ813ResourceInventory, AppleDisplaySetPowerState;
 AppleDisplayDirectSessionPlatform.c AppleDisplayJ813OwnerActive and
 AppleDisplayJ813OwnerSetPanelPower; AppleDisplayDirectCore.c's window table and
-asi_j813_resources_validate; AppleAgxWddmJ813.c AgxwJ813UnifiedPreflight with
+asi_j813_resources_validate; AppleAgxWddmUnified.c AgxwJ813UnifiedPreflight with
 its identity, parameter and RAM-overlap helpers; the cores agxw_lifecycle.c,
-agxw_tdr_policy.c, agxw_j813_resources.c, agxw_j813_admission.c and
-agxw_j813_noprod.c. AgxwStartDevice's FULL dispatch is mirrored; its lines
+agxw_tdr_policy.c, agxw_unified_resources.c, agxw_unified_admission.c and
+agxw_unified_noprod.c. AgxwStartDevice's FULL dispatch is mirrored; its lines
 are pinned here (source checks). OS, firmware, DCP session and every G14 hardware
 entry are modelled; each G14 entry counts as a hardware touch.
 
@@ -51,8 +51,8 @@ CORE = R / "drivers/AppleAgxWddm/core"
 KM = R / "drivers/AppleAgxWddm/km"
 DISP = R / "drivers/AppleDisplay"
 FILES = {"AppleAgxWddm.c": KM / "AppleAgxWddm.c", "AppleAgxWddm.h": KM / "AppleAgxWddm.h",
-         "AppleAgxWddmG17.c": KM / "AppleAgxWddmG17.c",
-         "AppleAgxWddmJ813.c": KM / "AppleAgxWddmJ813.c",
+         "AppleAgxWddmUnifiedGpu.c": KM / "AppleAgxWddmUnifiedGpu.c",
+         "AppleAgxWddmUnified.c": KM / "AppleAgxWddmUnified.c",
          "AppleDisplay.c": DISP / "AppleDisplay.c",
          "AppleDisplayDirectCore.c": DISP / "AppleDisplayDirectCore.c",
          "AppleDisplayDirectSessionPlatform.c": DISP / "AppleDisplayDirectSessionPlatform.c",
@@ -137,11 +137,11 @@ MUTANTS = {
         "", ["kept_set_power_state"]),
     # M1: the flag set on every consumption result, NOT_ARMED included.
     "m1_flag_on_not_armed": (
-        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
+        "AppleAgxWddmUnifiedGpu.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
         "if (1) {\n", ["before_arm_remove_arm_gone_at_consumption"]),
     # M1: ARM_STUCK not counted as consumed.
     "m1_arm_stuck_not_counted": (
-        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
+        "AppleAgxWddmUnifiedGpu.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
         "if (NT_SUCCESS(status)) {\n", ["failed_start_remove_arm_stuck"]),
     # M1: the record's key not volatile (could survive a reboot).
     "m1_record_not_volatile": (
@@ -149,11 +149,11 @@ MUTANTS = {
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
     # M1 (ruling 6): the arm's consumption does not pin the image.
     "m1_pin_missing": (
-        "AppleAgxWddmG17.c", "            AgxwJ813PinImageUntilReboot(Adapter);\n", "",
+        "AppleAgxWddmUnifiedGpu.c", "            AgxwJ813PinImageUntilReboot(Adapter);\n", "",
         FAILED_START + ["stop_stage1_busy_keeps_pin", "boot157_unarmed_then_armed"]),
     # M1: the PDO the service thread uses not referenced.
     "m1_pdo_pin_missing": (
-        "AppleAgxWddmG17.c",
+        "AppleAgxWddmUnifiedGpu.c",
         "    if (Adapter->PhysicalDeviceObject != NULL)\n        ObReferenceObject(Adapter->PhysicalDeviceObject);\n",
         "", FAILED_START + ["stop_stage1_busy_keeps_pin"]),
     # M1: Remove's record for the runner not written.
@@ -210,7 +210,7 @@ def mac(text, name):
 
 
 def extract(src):
-    k, h, g, d = src["AppleAgxWddm.c"], src["AppleAgxWddm.h"], src["AppleAgxWddmG17.c"], \
+    k, h, g, d = src["AppleAgxWddm.c"], src["AppleAgxWddm.h"], src["AppleAgxWddmUnifiedGpu.c"], \
         src["AppleDisplay.c"]
     parts = ["/* AppleAgxWddm.h */"]
     parts += [fn(h, n) for n in ("AgxwIsJ813UnifiedOwner", "AgxwUsesG17Backend",
@@ -235,8 +235,8 @@ def extract(src):
                                  "AppleDisplayLibraryRemoveEmbedded",
                                  "AppleDisplayLibrarySetJ813ResourceInventory",
                                  "AppleDisplaySetPowerState")]
-    parts += ["/* AppleAgxWddmJ813.c */"]
-    parts += [fn(src["AppleAgxWddmJ813.c"], n) for n in ("AgxwJ813ReadParameter", "AgxwJ813RamOverlap",
+    parts += ["/* AppleAgxWddmUnified.c */"]
+    parts += [fn(src["AppleAgxWddmUnified.c"], n) for n in ("AgxwJ813ReadParameter", "AgxwJ813RamOverlap",
                                                         "AgxwJ813UnifiedIdentity",
                                                         "AgxwJ813UnifiedPreflight")]
     bt = src["agxw_g17_boot.c"]
@@ -245,7 +245,7 @@ def extract(src):
     parts += [mac(bt, n) for n in ("CPU_CONTROL", "CPU_RUN", "CPU_STOP_SECOND_CLEAR")]
     parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_record", "wait_done",
                                   "wait_timeout", "cpu_stop_all", "agxw_g17_boot_stop_retained")]
-    parts += ["/* AppleAgxWddmG17.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
+    parts += ["/* AppleAgxWddmUnifiedGpu.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained")]
     if "static volatile LONG AgxwJ813ImagePinned;" in g:
         parts += ["static volatile LONG AgxwJ813ImagePinned;", fn(g, "AgxwJ813PinImageUntilReboot")]
@@ -283,7 +283,7 @@ def extract(src):
 
 def source_checks(src):
     """The mirrored preflight lines, and where the M1 flag can live."""
-    pre = fn(src["AppleAgxWddmJ813.c"], "AgxwJ813UnifiedPreflight")
+    pre = fn(src["AppleAgxWddmUnified.c"], "AgxwJ813UnifiedPreflight")
     start = fn(src["AppleAgxWddm.c"], "AgxwStartDevice")
     km = {p.name: p.read_text() for p in sorted(KM.glob("*.c"))}
     disp = {p.name: p.read_text() for p in sorted(DISP.glob("*.c"))}
@@ -341,8 +341,8 @@ def build_and_run(src, out):
            "-I" + str(H),
            "-I" + str(R / "drivers/AppleAgxGpu/cores/agx-uat-core"),
            "-o", str(out / "workflow"), str(H / "e2e.c"), str(CORE / "agxw_lifecycle.c"),
-           str(CORE / "agxw_tdr_policy.c"), str(CORE / "agxw_j813_resources.c"),
-           str(CORE / "agxw_j813_admission.c"), str(CORE / "agxw_j813_noprod.c")]
+           str(CORE / "agxw_tdr_policy.c"), str(CORE / "agxw_unified_resources.c"),
+           str(CORE / "agxw_unified_admission.c"), str(CORE / "agxw_unified_noprod.c")]
     p = subprocess.run(cmd, capture_output=True, text=True)
     (out / "build.log").write_text(p.stdout + p.stderr)
     if p.returncode != 0:
@@ -376,9 +376,9 @@ def main():
     inputs = list(FILES.values()) + [
         CORE / "agxw_g17_boot.h", CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
         CORE / "agxw_tdr_policy.c", CORE / "agxw_tdr_policy.h", CORE / "agxw_kmd_wait.h",
-        CORE / "agxw_j813_resources.c", CORE / "agxw_j813_resources.h",
-        CORE / "agxw_j813_admission.c", CORE / "agxw_j813_admission.h",
-        CORE / "agxw_j813_noprod.c", CORE / "agxw_j813_noprod.h", DISP / "AppleDisplayDirectCore.h",
+        CORE / "agxw_unified_resources.c", CORE / "agxw_unified_resources.h",
+        CORE / "agxw_unified_admission.c", CORE / "agxw_unified_admission.h",
+        CORE / "agxw_unified_noprod.c", CORE / "agxw_unified_noprod.h", DISP / "AppleDisplayDirectCore.h",
         H / "e2e.c", H / "run.py", H / "README.md"]
     before = {str(p.relative_to(R)): pin(p) for p in inputs}
     result = build_and_run(src, out / "run")

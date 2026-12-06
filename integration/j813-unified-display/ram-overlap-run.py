@@ -37,7 +37,7 @@ def main():
     x = a.parse_args()
     o = x.out.resolve()
     o.mkdir(parents=True, exist_ok=False)
-    j813 = R / 'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c'
+    j813 = R / 'drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c'
     inputs = [j813, H / 'ram-overlap-e2e.c', H / 'ram-overlap-run.py']
     before = {str(p): pin(p) for p in inputs}
     (o / 'ram-overlap.inc').write_text(function(j813.read_text(), 'AgxwJ813RamOverlap'))

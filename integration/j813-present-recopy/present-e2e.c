@@ -108,7 +108,7 @@ static int no_scanned_slot_written(void) { return M.fills_into_current == 0 && M
 static int record(struct agxw_j813_snapshot_copy_v1 *r)
 {
     ULONG size = 0;
-    const uint8_t *d = model_reg("AgxwJ813SnapshotCopyV1", &size);
+    const uint8_t *d = model_reg("AgxwSnapshotCopyV1", &size);
     memset(r, 0, sizeof(*r));
     if (d == NULL || size != sizeof(*r))
         return 0;
@@ -126,7 +126,7 @@ static void case_record_counts(void)
         (void)blt(p, 0x52000000u + i);
         settle(20000);
     }
-    CHECK(record(&r), "the copy record AgxwJ813SnapshotCopyV1 is written to the driver key");
+    CHECK(record(&r), "the copy record AgxwSnapshotCopyV1 is written to the driver key");
     CHECK(r.copies == 6u && r.lock_waits == 6u && r.failures == 0u,
           "copies == presents (6), one DeviceLock wait per copy, no failure");
     CHECK(r.held == 0u, "no hold counted: every present found a free slot");
@@ -136,7 +136,7 @@ static void case_record_counts(void)
 }
 
 /* ---- 0.20.3.0 origin counter (design r2 A7 and E; the layout is the coordinator's ruling of 2026-11-19, design
- * errata 2 item 3). AgxwJ813RefillOriginV1 is read raw at the pinned decoder's offsets (decode-refill-origin-v1.py,
+ * errata 2 item 3). AgxwRefillOriginV1 is read raw at the pinned decoder's offsets (decode-refill-origin-v1.py,
  * '<4I5Q', 56 bytes: magic 'J13O' at 0, version 1 at 4, byte count 56 at 8, reserved 0 at 12; set_address_copies 16,
  * blt_represent_copies 24, whole_map_copies 32, whole_map_fallbacks 40, flushes 48): the base revisions this file is
  * also built on have no header for it. Written before the code. Failure modes: F-o-1 V1 changed (80 bytes, its
@@ -145,7 +145,7 @@ static void case_record_counts(void)
  * or failed present counted (only copies count; V1 shows none held or failed). */
 #define ORIGIN_BYTES 56u
 static NTSTATUS flip_at(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address); /* below, with the cookie cases */
-static const uint8_t *origin_raw(ULONG *size) { return model_reg("AgxwJ813RefillOriginV1", size); }
+static const uint8_t *origin_raw(ULONG *size) { return model_reg("AgxwRefillOriginV1", size); }
 static uint64_t le_at(const uint8_t *b, unsigned off, unsigned n)
 {
     uint64_t v = 0;
@@ -190,19 +190,19 @@ static void case_origin_counts(void)
     }
     CHECK(shown_ok == 7u, "all seven presents are shown: three set-address flips and four blt re-presents, interleaved");
     CHECK(record(&r) && sizeof(r) == 80u && r.bytes == 80u,
-          "AgxwJ813SnapshotCopyV1 is written as before: 80 bytes, magic 'J13S', byte count 80");
+          "AgxwSnapshotCopyV1 is written as before: 80 bytes, magic 'J13S', byte count 80");
     CHECK(r.copies == 7u && r.held == 0u && r.failures == 0u,
           "V1: copies == 3 set-address flips + 4 blt re-presents = 7, none held or failed");
     const uint8_t *o = origin_raw(&size);
     CHECK(origin_ok(o, size),
-          "AgxwJ813RefillOriginV1 is written: 56 bytes, magic 'J13O', version 1, byte count 56, reserved 0");
+          "AgxwRefillOriginV1 is written: 56 bytes, magic 'J13O', version 1, byte count 56, reserved 0");
     CHECK(origin_ok(o, size) && le_at(o, 16, 8) == 3u,
           "origin: set_address_copies == 3 (the flips from DxgkDdiSetVidPnSourceAddress)");
     CHECK(origin_ok(o, size) && le_at(o, 24, 8) == 4u, "origin: blt_represent_copies == 4 (the blt re-presents)");
     CHECK(origin_ok(o, size) && le_at(o, 16, 8) + le_at(o, 24, 8) == r.copies && le_at(o, 48, 8) == r.flushes,
           "origin: its two counts sum to V1's copies and its flushes equal V1's");
     print_hex("RECORD-ORIGIN", o, size);
-    print_hex("RECORD-V1", model_reg("AgxwJ813SnapshotCopyV1", &vsize), vsize);
+    print_hex("RECORD-V1", model_reg("AgxwSnapshotCopyV1", &vsize), vsize);
 }
 
 /* 24 */
@@ -213,7 +213,7 @@ static void case_origin_flush_with_v1(void)
     ULONG size = 0;
     (void)blt(p, 0x5d000001u);
     settle(20000);
-    unsigned v = reg_index("AgxwJ813SnapshotCopyV1"), o = reg_index("AgxwJ813RefillOriginV1");
+    unsigned v = reg_index("AgxwSnapshotCopyV1"), o = reg_index("AgxwRefillOriginV1");
     CHECK(v < 8u && MREG[v].writes == 1u && o < 8u && MREG[o].writes == 1u,
           "the first refill: V1 written once (its first flush) and the origin value once");
     for (unsigned i = 2; i <= 6; i++) {

@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "agxw_j813_resources.h"
+#include "agxw_unified_resources.h"
 #include "agxw_g17_boot.h"
 
 static int g_checks;

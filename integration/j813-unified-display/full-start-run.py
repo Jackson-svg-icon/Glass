@@ -40,16 +40,16 @@ def main():
     k = R / 'drivers/AppleAgxWddm/km'
     d = R / 'drivers/AppleDisplay'
     inputs = [H / 'full-start-e2e.c', H / 'full-start-run.py', H / 'decode-admission-v2.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
-              k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmJ813.c',
-              k / 'AppleAgxWddmG17Render.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
-              c / 'agxw_j813_admission.h', c / 'agxw_j813_noprod.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
+              k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmUnifiedGpu.c', k / 'AppleAgxWddmUnified.c',
+              k / 'AppleAgxWddmUnifiedRender.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
+              c / 'agxw_unified_admission.h', c / 'agxw_unified_noprod.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
               c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayDirectPlatform.c',
               d / 'AppleDisplayDirectSessionCore.h']
-    cores = sorted(p for p in c.glob('agxw_j813_*.c') if p.name != 'agxw_j813_resources.c')
+    cores = sorted(p for p in c.glob('agxw_unified_*.c') if p.name != 'agxw_unified_resources.c')
     inputs += cores
     before = {str(p): pin(p) for p in inputs}
-    main_c, g17 = (k / 'AppleAgxWddm.c').read_text(), (k / 'AppleAgxWddmG17.c').read_text()
-    j813, render = (k / 'AppleAgxWddmJ813.c').read_text(), (k / 'AppleAgxWddmG17Render.c').read_text()
+    main_c, g17 = (k / 'AppleAgxWddm.c').read_text(), (k / 'AppleAgxWddmUnifiedGpu.c').read_text()
+    j813, render = (k / 'AppleAgxWddmUnified.c').read_text(), (k / 'AppleAgxWddmUnifiedRender.c').read_text()
     disp, hdr = (k / 'AppleAgxWddmDisplay.c').read_text(), (k / 'AppleAgxWddm.h').read_text()
     platform, session_h = (d / 'AppleDisplayDirectPlatform.c').read_text(), (d / 'AppleDisplayDirectSessionCore.h').read_text()
     (o / 'full-start-kmd.inc').write_text('\n'.join([fn(g17, 'AgxwG17ConsumeUnifiedArm'),
@@ -62,7 +62,7 @@ def main():
     gate_at = submit.index('AgxwJ813NoProducerRefuse(')
     later = [n for n in ('AgxwG17rOpenJob(', 'AgxwG17rRebindJob(', 'agxw_g17_job_check_compute(',
                          'AgxwPrimaryWritesAcquireLocked(', 'AgxwG17rPublish(') if n in submit]
-    admission_c = (c / 'agxw_j813_admission.c').read_text()
+    admission_c = (c / 'agxw_unified_admission.c').read_text()
     table = admission_c[admission_c.index('dcp_session_arms[] = {'):admission_c.index('};', admission_c.index('dcp_session_arms[] = {'))]
     accepted_kmd = sorted(int(v, 16) for v in re.findall(r'UINT32_C\((0x[0-9a-fA-F]+)\)', table))
     names = re.findall(r'ASI_J813_GATE_ARM_[A-Z]', platform[platform.index('SessionArms[] = {'):
@@ -70,7 +70,7 @@ def main():
     accepted_dcp = sorted(int(re.search(r'#define ' + n + r' UINT32_C\((0x[0-9a-fA-F]+)\)', session_h).group(1), 16)
                           for n in names)
     job_calls = {}
-    for name, text in (('AppleAgxWddmG17Render.c', render), ('AppleAgxWddm.c', main_c)):
+    for name, text in (('AppleAgxWddmUnifiedRender.c', render), ('AppleAgxWddm.c', main_c)):
         for m in re.finditer(r'agxw_g17_job_(open|submit|run_[a-z]+|submit_compute)\(', text):
             fns = [x.group(1) for x in re.finditer(r'(?m)^(?:static\s+)?[A-Z][A-Z_]*\s+(Agxw\w+)\(', text[:m.start()])]
             job_calls.setdefault(name, set()).add(fns[-1] if fns else '?')
@@ -92,12 +92,12 @@ def main():
         'every km job call sits in a function reached only from the submit path':
             all(fnames <= allowed for fnames in job_calls.values()),
         'J813NoGpuProducer has one writer, the preflight, setting it TRUE':
-            writers == {'AppleAgxWddmJ813.c': 1} and
+            writers == {'AppleAgxWddmUnified.c': 1} and
             'J813NoGpuProducer = TRUE;' in preflight,
         'the native build compiles the admission core and the gate it links against':
-            all(f'core/agxw_j813_{n}.c' in (k / '../build-macos.sh').read_text() for n in ('admission', 'noprod')),
+            all(f'core/agxw_unified_{n}.c' in (k / '../build-macos.sh').read_text() for n in ('admission', 'noprod')),
         'the preflight records V1 (unchanged layout) and V2':
-            'AgxwJ813UnifiedAdmissionV1' in preflight and 'AgxwJ813UnifiedAdmissionV2' in preflight and
+            'AgxwUnifiedAdmissionV1' in preflight and 'AgxwUnifiedAdmissionV2' in preflight and
             'ULONG magic, version, bytes, blocked;' in preflight,
         'the preflight still returns STATUS_NOT_SUPPORTED when the admission refuses':
             'STATUS_NOT_SUPPORTED' in preflight,
@@ -181,13 +181,13 @@ def main():
     m = o / 'core-admit-unarmed'
     m.mkdir()
     (m / 'cases').mkdir()
-    core = (c / 'agxw_j813_admission.c').read_text()
+    core = (c / 'agxw_unified_admission.c').read_text()
     old = 'if (in->unified_arm == 0u)'
     assert core.count(old) == 1
-    (m / 'agxw_j813_admission.c').write_text(core.replace(old, 'if (0)'))
-    argv = [v.replace(str(o / 'workflow'), str(m / 'workflow')).replace(str(c / 'agxw_j813_admission.c'),
-            str(m / 'agxw_j813_admission.c')) for v in cmd]
-    assert str(m / 'agxw_j813_admission.c') in argv
+    (m / 'agxw_unified_admission.c').write_text(core.replace(old, 'if (0)'))
+    argv = [v.replace(str(o / 'workflow'), str(m / 'workflow')).replace(str(c / 'agxw_unified_admission.c'),
+            str(m / 'agxw_unified_admission.c')) for v in cmd]
+    assert str(m / 'agxw_unified_admission.c') in argv
     p = subprocess.run(argv, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-1500:]
     p = subprocess.run([str(m / 'workflow'), str(m / 'cases')], capture_output=True, text=True)

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Decode AgxwG17BootTrace (struct agxw_g17_boot_trace) version 1 or 2 as JSON.
+/* Decode AgxwBootTrace (struct agxw_g17_boot_trace) version 1 or 2 as JSON.
  * usage: decode-trace-v2 <trace.bin>
  * Version 2 (stage B, measured waits) appends struct agxw_g17_wait_record;
  * every version 1 field keeps its offset. A version 1 blob is exactly

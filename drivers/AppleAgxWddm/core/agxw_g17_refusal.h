@@ -9,7 +9,7 @@
  *   agxw_g17_refusal_account: one command-check refusal of the boot. Fills the
  *     ledger's record for the first one only, counts every one, and returns
  *     the REFUSAL journal line (agxw_g17_boot.h AGXW_G17_REASON_REFUSAL).
- *   agxw_g17_refusal_record_fill: the persisted record (AgxwG17RefusalRecord)
+ *   agxw_g17_refusal_record_fill: the persisted record (AgxwRefusalRecord)
  *     from the command bytes the KMD received, the job's evidence and where
  *     it came from.
  */
@@ -43,7 +43,7 @@ enum agxw_g17_refusal_site {
 /* The driver-key REG_DWORD that opts in to keeping the command bytes
  * (FAILURE-MODES-refusal-evidence.md L2); absent or 0: status, detail,
  * mismatch, sizes and SHA-256 only. */
-#define AGXW_G17_REFUSAL_PAYLOAD_VALUE_NAME L"AgxwG17PersistRefusedPayload"
+#define AGXW_G17_REFUSAL_PAYLOAD_VALUE_NAME L"AgxwPersistRefusedPayload"
 
 /* The REFUSAL line's where (FAILURE-MODES-refusal-evidence.md, "What is added" 3). */
 #define AGXW_G17_REFUSAL_WHERE_JOB_CHECK (1u << 12)
@@ -63,13 +63,13 @@ struct agxw_g17_refusal_origin {
     uint32_t ordinal;          /* A12: the device's ordinal on the boot's job */
     uint32_t first_generation; /* A12: the job's generation when this device bound */
     uint32_t handoff;          /* 1: this device took a retained job over (A11) */
-    uint32_t keep_payload;     /* 1: keep the command bytes (AgxwG17PersistRefusedPayload) */
+    uint32_t keep_payload;     /* 1: keep the command bytes (AgxwPersistRefusedPayload) */
     uint64_t process_ordinal;  /* the process's per-boot CreateProcess ordinal (never its handle) */
     uint64_t owner_pid;        /* its owner process id */
     uint64_t interrupt_time;   /* KeQueryInterruptTime at the refusal (100 ns since boot) */
 };
 
-/* AgxwG17RefusalRecord (REG_BINARY), little-endian, no pointers. */
+/* AgxwRefusalRecord (REG_BINARY), little-endian, no pointers. */
 struct agxw_g17_refusal_record {
     uint32_t magic;
     uint32_t version;

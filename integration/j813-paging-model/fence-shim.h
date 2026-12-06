@@ -4,7 +4,7 @@
  * a stand-in for dxgkrnl's scheduler side of DxgkDdiSubmitCommandVirtual,
  * DxgkDdiSubmitCommand, DxgkDdiQueryCurrentFence and DxgkCbNotifyInterrupt,
  * on the host. run.py copies the REAL code of km/AppleAgxWddmCompletion.c,
- * km/AppleAgxWddmSubmit.c and km/AppleAgxWddmJ813.c unchanged into
+ * km/AppleAgxWddmSubmit.c and km/AppleAgxWddmUnified.c unchanged into
  * out/gen-fence.c after this header.
  * WDK names and layouts follow d3dkmddi.h (WDK 26100) where the code reads
  * them; the adapter carries only the members that code reads, by their
@@ -219,8 +219,8 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #include "agxw_g17_boot.h"
 #include "agxw_dma_copy.h"
 #include "agxw_profile.h"
-#include "agxw_j813_noprod.h"
-#include "agxw_j813_admission.h"
+#include "agxw_unified_noprod.h"
+#include "agxw_unified_admission.h"
 typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXTINFO;
 
 /* Constants run.py did not find in km/AppleAgxWddm.h (an older tree): the
@@ -310,7 +310,7 @@ struct _AGXW_ADAPTER {
     /* Boot 2's lost program: the G17 backend's lock and the GPU off's dead state. */
     EX_PUSH_LOCK DeviceLock;
     volatile LONG G17GpuOff;
-    /* ... and what the journal's flush writer reads (km/AppleAgxWddmG17Render.c). */
+    /* ... and what the journal's flush writer reads (km/AppleAgxWddmUnifiedRender.c). */
     PVOID PhysicalDeviceObject;
     volatile LONG SetRootCalls, SetRootNumEntries;
     /* 0.45.0.0 Pillar 1: G17 hardware IRQ counters for AgxwG17rWriteIrqCounts. */

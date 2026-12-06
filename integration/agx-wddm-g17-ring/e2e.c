@@ -27,7 +27,7 @@
  *                    then the clean refusal.
  *
  * Each boot writes what the miniport persists (journal.bin, registry.txt
- * with AgxwG17JobGenerations, record.bin) plus generations.bin and
+ * with AgxwJobGenerations, record.bin) plus generations.bin and
  * expect.txt (the window the decoder must find) for run.py.
  *
  * usage: e2e <output-directory> [bundle.bin [linux-output.rgba]]

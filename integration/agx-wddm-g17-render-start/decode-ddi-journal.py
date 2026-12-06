@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AgxwG17DdiJournal, the J813 G17 render adapter's DDI journal.
+"""Decode AgxwDdiJournal, the J813 G17 render adapter's DDI journal.
 
 Input (one argument, or stdin):
   - the raw REG_BINARY bytes (1616 bytes);
-  - a .reg export containing "AgxwG17DdiJournal"=hex:...;
-  - `reg query ... /v AgxwG17DdiJournal` output, or a bare hex string.
+  - a .reg export containing "AgxwDdiJournal"=hex:...;
+  - `reg query ... /v AgxwDdiJournal` output, or a bare hex string.
 
 --registry FILE (or the values of a .reg export / `reg query` given as the
 input) adds the paging record set Probe.c persists beside the journal
 (0.19.17.0, drivers/AppleAgxWddm/FAILURE-MODES-singlepage.md): the
 first-failure record, the dropped-update counter, the single-page summary
 that survives ring overflow, shadow telemetry and the 16 KiB group counters.
-It also adds the boot's first refused G17 command, AgxwG17RefusalRecord
-(REG_BINARY), and AgxwG17RefusalCount (0.19.18.0,
+It also adds the boot's first refused G17 command, AgxwRefusalRecord
+(REG_BINARY), and AgxwRefusalCount (0.19.18.0,
 drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md), and the job's
-per-generation records, AgxwG17JobGenerations (REG_BINARY): since 0.19.21.0 a
+per-generation records, AgxwJobGenerations (REG_BINARY): since 0.19.21.0 a
 ring of the last 64 render generations, generation g in slot (g - 1) % 64,
 read by generation (drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md O,
 F118). FILE may be a .reg
@@ -315,11 +315,11 @@ def decode_refusal_record(blob):
     """struct agxw_g17_refusal_record (core/agxw_g17_refusal.h)."""
     import hashlib
     if len(blob) != REFUSAL_SIZE:
-        raise ValueError(f"AgxwG17RefusalRecord: {len(blob)} bytes, expected {REFUSAL_SIZE}")
+        raise ValueError(f"AgxwRefusalRecord: {len(blob)} bytes, expected {REFUSAL_SIZE}")
     r = dict(zip(REFUSAL_HEAD_FIELDS, struct.unpack_from(REFUSAL_HEAD, blob)))
     if r["magic"] != REFUSAL_MAGIC or r["version"] != 2 or r["size"] != REFUSAL_SIZE or \
             r["captured_bytes"] > REFUSAL_BYTES:
-        raise ValueError(f"AgxwG17RefusalRecord: magic=0x{r['magic']:08x} "
+        raise ValueError(f"AgxwRefusalRecord: magic=0x{r['magic']:08x} "
                          f"version={r['version']} size={r['size']}")
     data = blob[struct.calcsize(REFUSAL_HEAD):][:r["captured_bytes"]]
     truncated = bool(r["flags"] & 1)
@@ -357,14 +357,14 @@ def decode_refusal_record(blob):
 
 
 def decode_generations(blob):
-    """AgxwG17JobGenerations: generation_count records from slot 0. Before the
+    """AgxwJobGenerations: generation_count records from slot 0. Before the
     first wrap slot i holds generation i + 1; after it slot (g - 1) % 64 holds
     generation g, so the window is ordered by generation, never by slot. A
     record with status 0 and no done counter was in flight when it was
     persisted (the platform counter is never 0 at a retirement)."""
     size = struct.calcsize(GENERATION_RECORD)
     if len(blob) == 0 or len(blob) % size or len(blob) // size > GENERATION_SLOTS:
-        raise ValueError(f"AgxwG17JobGenerations: {len(blob)} bytes, not 1..{GENERATION_SLOTS} "
+        raise ValueError(f"AgxwJobGenerations: {len(blob)} bytes, not 1..{GENERATION_SLOTS} "
                          f"records of {size}")
     records = []
     for slot in range(len(blob) // size):
@@ -427,7 +427,7 @@ def read_registry(text):
         values[m.group(1)] = int(m.group(2), 16)
     for m in re.finditer(r"^(Agxw\w+)=d:([0-9a-fA-F]{8})$", text, re.M):
         values[m.group(1)] = int.from_bytes(bytes.fromhex(m.group(2)), "little")
-    for name in ("AgxwG17RefusalRecord", "AgxwG17JobGenerations"):
+    for name in ("AgxwRefusalRecord", "AgxwJobGenerations"):
         blob = registry_binary(text, name)
         if blob is not None:
             values[name] = blob
@@ -482,20 +482,20 @@ def registry_sections(values):
                                                  "AgxwShadowFirstAllocationGenerationHigh"),
             "first_process_ordinal": qword(values, "AgxwShadowFirstProcessOrdinalLow",
                                            "AgxwShadowFirstProcessOrdinalHigh")}
-    if "AgxwG17RefusalCount" in values or "AgxwG17RefusalRecord" in values:
-        count = values.get("AgxwG17RefusalCount")
+    if "AgxwRefusalCount" in values or "AgxwRefusalRecord" in values:
+        count = values.get("AgxwRefusalCount")
         refusals = {"count": count}
-        if "AgxwG17RefusalRecord" in values:
+        if "AgxwRefusalRecord" in values:
             try:
-                refusals["record"] = decode_refusal_record(values["AgxwG17RefusalRecord"])
+                refusals["record"] = decode_refusal_record(values["AgxwRefusalRecord"])
                 # P5: the count is reset to 0 at every G17 render start.
                 refusals["stale"] = count == 0
             except ValueError as error:
                 refusals["record_error"] = str(error)
         out["refusals"] = refusals
-    if "AgxwG17JobGenerations" in values:
+    if "AgxwJobGenerations" in values:
         try:
-            out["generations"] = decode_generations(values["AgxwG17JobGenerations"])
+            out["generations"] = decode_generations(values["AgxwJobGenerations"])
         except ValueError as error:
             out["generations"] = {"error": str(error)}
     if any(k.startswith("AgxwGroups") for k in values):
@@ -517,7 +517,7 @@ def journal_bytes(raw):
         return raw
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else \
         raw.decode("latin-1")
-    match = re.search(r'"?AgxwG17DdiJournal"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)', text)
+    match = re.search(r'"?AgxwDdiJournal"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)', text)
     if match:
         hexdigits = re.sub(r"[^0-9a-fA-F]", "", match.group(1))
     else:
@@ -637,7 +637,7 @@ def detail_text(ddi, reason, detail, status=0, where=0):
     if ddi == 5 and (detail >> 56) in (1, 2):  # F4: context private detail
         return (f"usc_exec_base=0x{detail & 0xFFFFFFFFFFFFFF:x}" if detail >> 56 == 1
                 else f"short_blob_bytes={detail & 0xFFFFFFFF}")
-    if ddi == 1:  # 0.19.18.0: bit 63 = AgxwG17PersistRefusedPayload was set
+    if ddi == 1:  # 0.19.18.0: bit 63 = AgxwPersistRefusedPayload was set
         return (f"root_bits={detail & 0xFFFF} idle_service_ms={(detail >> 16) & 0xFFFF} "
                 f"split_us={(detail >> 32) & 0x7FFFFFFF}"
                 f"{' refused_payload=on' if detail >> 63 else ''}")
@@ -675,7 +675,7 @@ def decode(blob):
     header = dict(zip(HEADER_FIELDS, struct.unpack_from(HEADER, blob)))
     if header["magic"] != MAGIC or header["version"] != VERSION or header["size"] != SIZE or \
             header["capacity"] != CAPACITY or len(blob) != SIZE:
-        raise ValueError(f"not a v{VERSION} AgxwG17DdiJournal: magic=0x{header['magic']:08x} "
+        raise ValueError(f"not a v{VERSION} AgxwDdiJournal: magic=0x{header['magic']:08x} "
                          f"version={header['version']} size={header['size']} "
                          f"bytes={len(blob)}")
     entries = []
@@ -810,7 +810,7 @@ def main():
                   f"interrupt_time={r['interrupt_time']} persist_attempts={r['persist_attempts']}")
             print(f"  command: {r['command_bytes']} bytes received, {r['captured_bytes']} kept"
                   f"{' (TRUNCATED)' if r['truncated'] else ''}"
-                  f"{'' if r['payload_persisted'] else ' (payload not persisted: AgxwG17PersistRefusedPayload was not set)'}"
+                  f"{'' if r['payload_persisted'] else ' (payload not persisted: AgxwPersistRefusedPayload was not set)'}"
                   f", sha256={r['sha256']} verified={r['sha256_verified']}")
             if "header" in r:
                 h = r["header"]

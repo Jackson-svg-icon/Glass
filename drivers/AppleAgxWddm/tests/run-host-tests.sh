@@ -612,11 +612,11 @@ build_and_run agxw-j813-resources \
     -I "$root/../AppleDisplay" \
     -I "$root/../AppleDart" \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-    "$root/core/agxw_j813_resources.c" \
+    "$root/core/agxw_unified_resources.c" \
     "$root/../AppleDisplay/AppleDisplayDirectCore.c" \
     "$root/../AppleDart/AppleDartCore.c" \
     "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
-    "$root/tests/AgxwJ813ResourcesTests.c"
+    "$root/tests/AgxwUnifiedResourcesTests.c"
 
 build_and_run agxw-hardware \
     "$root/core/agxw_hardware.c" \
@@ -884,11 +884,11 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/../AppleDisplay" \
         -I "$root/../AppleDart" \
         -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-        "$root/core/agxw_j813_resources.c" \
+        "$root/core/agxw_unified_resources.c" \
         "$root/../AppleDisplay/AppleDisplayDirectCore.c" \
         "$root/../AppleDart/AppleDartCore.c" \
         "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
-        "$root/tests/AgxwJ813ResourcesTests.c"
+        "$root/tests/AgxwUnifiedResourcesTests.c"
 
     sanitize_and_run agxw-hardware \
         -I "$root/core" \

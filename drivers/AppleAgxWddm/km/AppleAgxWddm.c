@@ -1537,7 +1537,7 @@ static VOID AgxwJ813StartFailedAfterArm(PAGXW_ADAPTER adapter, BOOLEAN Unified)
 }
 
 /* First-draw experiment (FAILURE-MODES-first-draw-lift.md A4/A5): what the
- * unified start saw, as the driver-key DWORD AgxwJ813FirstDrawState (0 off,
+ * unified start saw, as the driver-key DWORD AgxwFirstDrawState (0 off,
  * 1 on). A failed write is ignored; the start goes on. PASSIVE. */
 static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
 {
@@ -1548,7 +1548,7 @@ static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(adapter->PhysicalDeviceObject,
             PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
         return;
-    RtlInitUnicodeString(&value, L"AgxwJ813FirstDrawState");
+    RtlInitUnicodeString(&value, L"AgxwFirstDrawState");
     (VOID)ZwSetValueKey(key, &value, 0, REG_DWORD, &state, sizeof(state));
     (VOID)ZwFlushKey(key);
     ZwClose(key);
@@ -1637,7 +1637,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         ULONG lift = 0;
         adapter->J813FirstDrawLift =
             (AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
-                                    L"AgxwJ813FirstDrawLift", &lift) &&
+                                    L"AgxwFirstDrawLift", &lift) &&
              lift == AGXW_J813_FIRST_DRAW_LIFT) ? TRUE : FALSE;
         AgxwJ813RecordFirstDrawState(adapter);
     }
@@ -1721,15 +1721,15 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         return status;
     }
     /* Option A: if Mu published the 17th AURA8171 resource (reserved contiguous
-     * GPU pool) and AgxwG17PureUma is not forced on, clean/invalidate UEFI WB
+     * GPU pool) and AgxwPureUma is not forced on, clean/invalidate UEFI WB
      * lines (K1) and publish Local Segment 2 before QuerySegment4 runs. When
-     * Mu disables the static pool or AgxwG17PureUma=1, G17 runs 1-segment Pure
+     * Mu disables the static pool or AgxwPureUma=1, G17 runs 1-segment Pure
      * Dynamic UMA with zero static RAM carveout. */
     {
         ULONG pureUma = 0u;
         BOOLEAN skipLocal =
             AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
-                                   L"AgxwG17PureUma", &pureUma) &&
+                                   L"AgxwPureUma", &pureUma) &&
             pureUma != 0u;
         if (!skipLocal && Unified && adapter->J813UnifiedResourcesReady &&
             adapter->J813HasLocalPool != 0u) {
@@ -3168,12 +3168,12 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
 /* M1 (FP27): the runner's proof, before it writes the arm, that RemoveDevice
  * completed for a J813 context whose preflight claimed the inventory and that
  * never consumed the arm, so the next start comes with AddDevice (a fresh
- * context) instead of reusing this one. REG_BINARY AgxwJ813UnifiedRemoveV1 in
+ * context) instead of reusing this one. REG_BINARY AgxwUnifiedRemoveV1 in
  * a VOLATILE key under Control (as the once-per-boot start markers): it cannot
  * survive a reboot, so its presence alone means this boot. The times are
  * information only. No pointer. */
 #define AGXW_J813_REMOVE_KEY \
-    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmJ813Remove"
+    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmUnifiedRemove"
 static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
 {
     struct {
@@ -3203,7 +3203,7 @@ static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
     if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL,
                                 REG_OPTION_VOLATILE, &disposition)))
         return;
-    RtlInitUnicodeString(&value, L"AgxwJ813UnifiedRemoveV1");
+    RtlInitUnicodeString(&value, L"AgxwUnifiedRemoveV1");
     (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &record, sizeof(record));
     ZwClose(key);
 }

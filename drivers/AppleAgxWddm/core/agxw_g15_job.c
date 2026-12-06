@@ -162,7 +162,7 @@
 #define NEXT_RENDER_TIMEOUT_US UINT64_C(10000000)
 #define COMPUTE_TIMEOUT_US UINT64_C(10000000)
 
-/* Must match AgxwG17rObjectProt in km/AppleAgxWddmG17Render.c (LEAF_NC). */
+/* Must match AgxwG17rObjectProt in km/AppleAgxWddmUnifiedRender.c (LEAF_NC). */
 static const struct ntasi_agx_uat_prot g15_user_prot = {1u, 2u, 1u, 0u, 2u, 0u, 1u};
 
 /* ---- Register selector tables (T6031 G15C 4-cluster + 26B123 native AGX3) ---------- */

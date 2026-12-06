@@ -3456,7 +3456,55 @@ asahi_d3dkmt_icd.json     = 1,,
 
 [Standard.NT$ARCH$.10.0...26100]
 %AppleAgxWddm.DeviceDesc%      = AppleAgxWddm_Device, ACPI\NTAS0024
+%AppleAgxWddm.T6031DeviceDesc% = AppleAgxWddm_T6031_Device, ACPI\AURA6031
+%AppleAgxWddm.T8142DeviceDesc% = AppleAgxWddm_T8142_Device, ACPI\AURA8171
 %AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
+
+[AppleAgxWddm_T6031_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_T6031_Settings, AppleAgxWddm_VulkanIcd
+
+[AppleAgxWddm_T6031_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_T6031_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_T6031_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 2
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 2
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll"
+HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
+HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max GPU"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+
+[AppleAgxWddm_T8142_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_T8142_Settings, AppleAgxWddm_VulkanIcd
+
+[AppleAgxWddm_T8142_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_T8142_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_T8142_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 2
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll"
+HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
+HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
@@ -3666,12 +3714,14 @@ HKR,, AgxwStartMode,         %REG_DWORD%,    2
 HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,0
 
 [Strings]
-ProviderString           = "Aurora Silicon"
-StdMfg                   = "Aurora Silicon"
-DiskName                 = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU"
-AppleAgxWddm.ProbeDeviceDesc = "Apple AGX WDDM capability probe (no hardware)"
-AppleAgxWddm.SVCDESC     = "Apple AGX/DCP Full WDDM Miniport"
+ProviderString                = "Aurora Silicon"
+StdMfg                        = "Aurora Silicon"
+DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
+AppleAgxWddm.DeviceDesc       = "Apple M2 Pro GPU"
+AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max display and GPU"
+AppleAgxWddm.T8142DeviceDesc  = "Apple M5 display and GPU"
+AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
+AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 
 REG_MULTI_SZ = 0x00010000
 REG_DWORD    = 0x00010001

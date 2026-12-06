@@ -4,7 +4,7 @@
 /*
  * Fix (b) visibility (SNAPSHOT-FLIP-FAILURES.md SF17): the per-present
  * snapshot refill's cost, so a slow present rate can be split into "waiting
- * for DeviceLock" and "copying". Registry value AgxwJ813SnapshotCopyV1
+ * for DeviceLock" and "copying". Registry value AgxwSnapshotCopyV1
  * (REG_BINARY, device driver key), written by the flip worker at most once
  * a second while presents happen. Decoder:
  * integration/j813-unified-display/decode-snapshot-copy-v1.py. Counts and
@@ -74,7 +74,7 @@ static inline void agxw_j813_snapshot_copy_add(struct agxw_j813_snapshot_copy_v1
 }
 
 /*
- * Producer S1 (D3; PRODUCER-S1-FAILURES.md): AgxwJ813SnapshotCopyV2 (REG_BINARY, device driver key), a NEW value
+ * Producer S1 (D3; PRODUCER-S1-FAILURES.md): AgxwSnapshotCopyV2 (REG_BINARY, device driver key), a NEW value
  * beside V1, which keeps its bytes. V1 whole (as last written), then the standard primary's park and
  * completion-with-retained-content counters. Written with V1 and on a park or completion event, at most once a
  * second after the first write. Counts only. WDK-free.

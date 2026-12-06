@@ -40,11 +40,11 @@ def main():
     k = R / 'drivers/AppleAgxWddm/km'
     d = R / 'drivers/AppleDisplay'
     inputs = [H / 'waits-e2e.c', H / 'waits-run.py', c / 'agxw_kmd_wait.h', k / 'AppleAgxWddm.h',
-              k / 'AppleAgxWddm.c', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmCompletion.c',
+              k / 'AppleAgxWddm.c', k / 'AppleAgxWddmUnifiedGpu.c', k / 'AppleAgxWddmCompletion.c',
               k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmContext.c', d / 'AppleDisplayDirectSessionCore.h']
     before = {str(p): pin(p) for p in inputs}
     hdr, main_c = (k / 'AppleAgxWddm.h').read_text(), (k / 'AppleAgxWddm.c').read_text()
-    g17, comp = (k / 'AppleAgxWddmG17.c').read_text(), (k / 'AppleAgxWddmCompletion.c').read_text()
+    g17, comp = (k / 'AppleAgxWddmUnifiedGpu.c').read_text(), (k / 'AppleAgxWddmCompletion.c').read_text()
     disp, ctx = (k / 'AppleAgxWddmDisplay.c').read_text(), (k / 'AppleAgxWddmContext.c').read_text()
     parts = [mac(hdr, 'AGXW_SUBMIT_DRAIN_POLL_MS'), mac(comp, 'AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS'),
              mac(disp, 'AGXW_DISPLAY_FLIP_DRAIN_MS')]

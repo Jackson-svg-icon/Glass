@@ -2,7 +2,7 @@
 /* Stage E section D (cadence): FP20, FP21, FP22 of FULL-NO-PRODUCER-FAILURES.md.
  * Actual bodies (cadence-kmd.inc, extracted by cadence-run.py from km/AppleAgxWddmDisplay.c and
  * km/AppleAgxWddm.h): AgxwStartDisplayFlip, AgxwGetScanLine, the vsync timer callback and worker,
- * the D590 completion callback and drain with their helpers; core/agxw_j813_cadence.c; the display
+ * the D590 completion callback and drain with their helpers; core/agxw_unified_cadence.c; the display
  * core's AppleDisplayModeCore.c. Modeled: dxgkrnl, the v3 DCP interface, pool, timer and work queue,
  * the admission-trace write. Usage: workflow CASES_DIR all|fp21-wrong|fp22-late|fp20 */
 #include <stddef.h>
@@ -32,7 +32,7 @@ typedef struct { const GUID *InterfaceType; USHORT Size; USHORT Version; PINTERF
 #include "agxw_profile.h"
 #include "agxw_startmode.h"
 #include "agxw_contract.h"
-#include "agxw_j813_admission.h"
+#include "agxw_unified_admission.h"
 
 #define TRUE 1
 #define FALSE 0

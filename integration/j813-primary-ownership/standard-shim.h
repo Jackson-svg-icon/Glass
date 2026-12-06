@@ -133,13 +133,13 @@ typedef struct {bool InUse;uint64_t Generation;SIZE_T OffsetInPages,NumberOfPage
 typedef struct _ADAPTER {void *G17PrimaryWriteQuarantine;AMAP *ApertureMappings;ULONG ApertureMappingCapacity;LONG64 AllocationShadowCopyInBytes,AllocationShadowCopyOutBytes;LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltFlipNoSlotCount,DisplayBltFlipRefusedCount,DisplayBltFlipQueuedCount;LONG64 DisplayBltFlipPendingAddress,DisplayFlipGeneration;void*DisplayBltFlipPendingAllocation;LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;PPFN_NUMBER AperturePagePfns;SIZE_T AperturePageCount;} ADAPTER,*PAGXW_ADAPTER;
 static ADAPTER adapter;
 static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
-/* 0.20.3.0 U1a: the pool's start parameters (driver-key DWORDs) and its AgxwJ813SnapshotSlotV1 record, modelled at
+/* 0.20.3.0 U1a: the pool's start parameters (driver-key DWORDs) and its AgxwSnapshotSlotV1 record, modelled at
  * the driver's own two helpers (outside the extracted pool block; their bodies call AgxwReadDriverKeyDword and
  * IoOpenDeviceRegistryKey / ZwSetValueKey / ZwFlushKey, compiled by g17-paging and native). A record write is
  * outside AgxwMemoryLock; each is captured with its flush flag. Absent unless a case sets slot_param_present. */
 #include <wchar.h>
 static int slot_param_present,slot_param_reads,param_reads;static ULONG slot_param;
-static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER a,const wchar_t*name,ULONG*v){(void)a;param_reads++;if(wcscmp(name,L"AgxwJ813SnapshotSlotCache")==0){slot_param_reads++;if(slot_param_present){*v=slot_param;return TRUE;}}return FALSE;}
+static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER a,const wchar_t*name,ULONG*v){(void)a;param_reads++;if(wcscmp(name,L"AgxwSnapshotSlotCache")==0){slot_param_reads++;if(slot_param_present){*v=slot_param;return TRUE;}}return FALSE;}
 struct agxw_j813_snapshot_slot_v1;
 #define SLOT_RECORD_BYTES 40
 static int slot_writes,slot_flushes;static unsigned char slot_record[8][SLOT_RECORD_BYTES];static int slot_record_flush[8];

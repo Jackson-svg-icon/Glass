@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
-#include "agxw_j813_resources.h"
+#include "agxw_unified_resources.h"
 #include "agxw_profile.h"
 #include "agxw_g17_boot.h"
 #define __forceinline inline
@@ -101,9 +101,9 @@ _Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)==20&&offsetof(CM_RESOURCE_
 typedef struct {CM_RESOURCE_LIST *TranslatedResourceList;} DXGK_DEVICE_INFO;
 typedef struct {ULONG Size;void *DeviceHandle;NTSTATUS(*DxgkCbGetDeviceInformation)(void*,DXGK_DEVICE_INFO*);} DXGKRNL_INTERFACE;
 typedef struct {BOOLEAN Started,EmbeddedResourceInventoryReady;void *PhysicalDeviceObject;} APPLE_DISPLAY_DEVICE,*PAPPLE_DISPLAY_DEVICE;
-/* Stage E no-producer gate (AppleAgxWddmJ813.c): compiled here, not run. */
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+/* Stage E no-producer gate (AppleAgxWddmUnified.c): compiled here, not run. */
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 typedef uint32_t UINT; typedef uint64_t ULONGLONG;
 struct agxw_submit_private;
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
@@ -121,9 +121,9 @@ NTSTATUS IoGetDeviceProperty(void*,int,ULONG,void*,ULONG*);
 NTSTATUS IoOpenDeviceRegistryKey(void*,int,int,HANDLE*);
 NTSTATUS ZwSetValueKey(HANDLE,UNICODE_STRING*,int,int,void*,ULONG);
 NTSTATUS ZwFlushKey(HANDLE);void ZwClose(HANDLE);
-/* Stage E admission (AppleAgxWddmJ813.c): the arms are read from the driver
+/* Stage E admission (AppleAgxWddmUnified.c): the arms are read from the driver
  * key and its Parameters subkey; the DCP arms are deleted only by the start. */
-#include "agxw_j813_admission.h"
+#include "agxw_unified_admission.h"
 typedef const WCHAR *PCWSTR; typedef uint8_t UCHAR;
 #define UNALIGNED
 #define RTL_NUMBER_OF(a) (sizeof(a)/sizeof((a)[0]))

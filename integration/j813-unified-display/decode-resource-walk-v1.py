@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AgxwJ813ResourceWalkV1 (REG_BINARY, driver key), written by the unified
+"""Decode AgxwResourceWalkV1 (REG_BINARY, driver key), written by the unified
 preflight on every walk of the translated resource list (RESOURCE-WALK-FAILURES.md
-DG1): 'J13W' version 1, 44 bytes. The header is in km/AppleAgxWddmJ813.c
+DG1): 'J13W' version 1, 44 bytes. The header is in km/AppleAgxWddmUnified.c
 (AgxwJ813UnifiedPreflight, `walk`); the report is struct agxw_j813_walk_report in
-drivers/AppleAgxWddm/core/agxw_j813_resources.h.
+drivers/AppleAgxWddm/core/agxw_unified_resources.h.
 Offsets: 0 magic, 4 version, 8 bytes, 12 code, 16 full_lists, 20 partials, 24
 memory, 28 private_entries, 32 other, 36 first_bad_index (0xffffffff none), 40
 first_bad_type (CM type: 3 memory, 129 device-private, 2 interrupt, 7 MemoryLarge).

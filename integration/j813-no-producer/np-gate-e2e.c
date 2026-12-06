@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Stage E section C: the actual AgxwJ813NoProducerRefuse (km/AppleAgxWddmJ813.c,
+/* Stage E section C: the actual AgxwJ813NoProducerRefuse (km/AppleAgxWddmUnified.c,
  * extracted by run-no-producer.py into gate.inc) and the actual
- * agxw_j813_np_classify (core/agxw_j813_noprod.c). Cases the main
+ * agxw_j813_np_classify (core/agxw_unified_noprod.c). Cases the main
  * full-start workflow lacks: every bound one byte short, NULL and empty
  * inputs read nothing (exact-size heap buffers under ASan) and are still
  * refused; each kind with its own counter and journal fields; the state clear
@@ -12,8 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "agxw_g17_boot.h"
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 #include "agxw_profile.h"
 #include "agxw_startmode.h"
 

@@ -8,9 +8,9 @@
  * DxgkDdiSetVidPnSourceAddress (its flags carry
  * AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) or the blt re-present, and the
  * whole-frame map's counts (reviewer part 37 item 1). Registry value
- * AgxwJ813RefillOriginV1 (REG_BINARY, device driver key), written by the flip
- * worker right after AgxwJ813SnapshotCopyV1 on the same open key, and only
- * then. agxw_j813_snapshot_copy.h (V1) is not touched. Decoder:
+ * AgxwRefillOriginV1 (REG_BINARY, device driver key), written by the flip
+ * worker right after AgxwSnapshotCopyV1 on the same open key, and only
+ * then. agxw_unified_snapshot_copy.h (V1) is not touched. Decoder:
  * integration/j813-unified-display/decode-refill-origin-v1.py. 56 bytes: a
  * header of four u32, then five u64 counts; no count is 32-bit, and a later
  * count is a new version with a new byte count, never the reserved word.
@@ -40,16 +40,16 @@ struct agxw_j813_refill_origin_v1 {
 };
 
 _Static_assert(sizeof(struct agxw_j813_refill_origin_v1) == 56u,
-               "AgxwJ813RefillOriginV1 is 56 bytes (decode-refill-origin-v1.py '<4I5Q')");
+               "AgxwRefillOriginV1 is 56 bytes (decode-refill-origin-v1.py '<4I5Q')");
 
 /*
  * First-draw round 2 (the coordinator's ruling: producer S1's completion with
  * retained content coexists with the origin record, as a new origin): registry
- * value AgxwJ813RefillOriginV2, written right after V1 on the same open key
+ * value AgxwRefillOriginV2, written right after V1 on the same open key
  * and only then. V1 keeps its value, bytes and meaning. 64 bytes: V1's header
  * layout (version 2, bytes 64, reserved zero), V1's five counts as V1 is
  * written, then the flips completed with the retained picture instead of a
- * refill (every cause, AgxwJ813SnapshotCopyV2's cwrc_* counts summed).
+ * refill (every cause, AgxwSnapshotCopyV2's cwrc_* counts summed).
  */
 #define AGXW_J813_REFILL_ORIGIN_V2_VERSION 2u
 struct agxw_j813_refill_origin_v2 {
@@ -66,7 +66,7 @@ struct agxw_j813_refill_origin_v2 {
 };
 
 _Static_assert(sizeof(struct agxw_j813_refill_origin_v2) == 64u,
-               "AgxwJ813RefillOriginV2 is 64 bytes ('<4I6Q')");
+               "AgxwRefillOriginV2 is 64 bytes ('<4I6Q')");
 
 #if defined(__cplusplus)
 }

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Stage E: per-blocker admission of the J813 unified FULL start with no GPU
- * producer. See agxw_j813_admission.h and FULL-NO-PRODUCER-FAILURES.md. */
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+ * producer. See agxw_unified_admission.h and FULL-NO-PRODUCER-FAILURES.md. */
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 #include <string.h>
 
 /* The display core's SessionArms[] (AppleDisplayDirectPlatform.c), by value:
@@ -41,7 +41,7 @@ uint32_t agxw_j813_admit_primary(uint32_t mode, uint32_t *reason)
  * caller fixes that state before the start and the submit gate refuses every
  * render submit and GPU-write declaration (FP14-FP17). Fail-closed by
  * construction: the decision calls the gate's own export from
- * core/agxw_j813_noprod.c, so a build without the gate does not link, and
+ * core/agxw_unified_noprod.c, so a build without the gate does not link, and
  * admits only that gate's expected version, which it records (V2
  * gpu_gate_version). */
 uint32_t agxw_j813_admit_gpu_lease(uint32_t mode, uint32_t *reason, uint32_t *gate_version)

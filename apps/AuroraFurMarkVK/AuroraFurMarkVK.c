@@ -317,11 +317,11 @@ static void PollThermal(THERMAL_SNAP *s) {
                       0, KEY_READ, &gGpuRegKey);
     }
     if (gGpuRegKey) {
-        if (s->gpu_mhz == 0) s->gpu_mhz = ReadRegDword(gGpuRegKey, "AgxwG17FreqMhz");
-        s->gpu_therm_lvl = ReadRegDword(gGpuRegKey, "AgxwG17ThermLevel");
-        s->gpu_effort = ReadRegDword(gGpuRegKey, "AgxwG17Effort");
-        s->gpu_refusals = ReadRegDword(gGpuRegKey, "AgxwG17RefusalCount");
-        unsigned dc = ReadRegDword(gGpuRegKey, "AgxwG17GpuTempDeciC");
+        if (s->gpu_mhz == 0) s->gpu_mhz = ReadRegDword(gGpuRegKey, "AgxwFreqMhz");
+        s->gpu_therm_lvl = ReadRegDword(gGpuRegKey, "AgxwThermLevel");
+        s->gpu_effort = ReadRegDword(gGpuRegKey, "AgxwEffort");
+        s->gpu_refusals = ReadRegDword(gGpuRegKey, "AgxwRefusalCount");
+        unsigned dc = ReadRegDword(gGpuRegKey, "AgxwGpuTempDeciC");
         if (s->gpu_c <= 0.0f && dc > 50 && dc < 1300)
             s->gpu_c = dc / 10.0f;
     }

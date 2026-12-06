@@ -49,7 +49,7 @@ static struct {
     unsigned gate_waits;
     /* updates the writer check let through because the adapter was dead */
     unsigned applies_dead;
-    /* the GPU off (km/AppleAgxWddmG17.c): the step it fails at (0 = it is
+    /* the GPU off (km/AppleAgxWddmUnifiedGpu.c): the step it fails at (0 = it is
      * confirmed) and the last values it read; its calls, the poison seen at
      * the call, and the accesses to the GPU layer after it (each a trap) */
     ULONG gpu_off_fail_step;

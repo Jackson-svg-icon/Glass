@@ -449,7 +449,7 @@ static void c1b_mode0_mid_chunk(void)
  * stores still buffered (20), F-1a-3 a refused WC allocation (22), F-1a-4 the parameter read late, twice or as on when
  * absent (16, 18), F-1a-5 alignment (31), F-1a-6 lifetime (22: only the failure path frees), F-1a-7 nothing allocated
  * at a reservation (17), F-1a-8 a reservation larger than the own chunks (30). The record is read from the captured
- * AgxwJ813SnapshotSlotV1 writes, little-endian, design B4's layout. */
+ * AgxwSnapshotSlotV1 writes, little-endian, design B4's layout. */
 #define SLOT_ABSENT 0xFFFFFFFFu
 static uint32_t rec(int w, unsigned off) { uint32_t v; memcpy(&v, slot_record[w] + off, 4); return v; }
 static bool rec_is(int w, uint32_t requested, uint32_t applied, int32_t status, uint32_t pages, uint32_t own)
@@ -520,9 +520,9 @@ static void c1a_absent(void)
     CHECK(same, "an acquire's references name pool->Physical[First + i]");
     free(refs);
     CHECK(slot_writes == 2 && rec_is(0, SLOT_ABSENT, 0, 0, 0, 0) && !slot_record_flush[0],
-          "AgxwJ813SnapshotSlotV1 at pool init: requested absent, applied 0, status 0, slot_pages 0, not flushed");
+          "AgxwSnapshotSlotV1 at pool init: requested absent, applied 0, status 0, slot_pages 0, not flushed");
     CHECK(rec_is(1, SLOT_ABSENT, 0, 0, 1040, 0) && slot_record_flush[1] && slot_flushes == 1,
-          "AgxwJ813SnapshotSlotV1 at the first reservation: slot_pages 1040, applied 0, one ZwFlushKey");
+          "AgxwSnapshotSlotV1 at the first reservation: slot_pages 1040, applied 0, one ZwFlushKey");
 }
 
 /* 17 */
@@ -538,7 +538,7 @@ static void c1a_wc(void)
           "each slot's pages lie in its own write-combined chunks");
     CHECK(P->Leased == 0, "the reservation leases no pool page");
     CHECK(rec_is(0, 1, 0, 0, 0, 1280) && rec_is(1, 1, 1, 0, 1040, 1280) && slot_flushes == 1,
-          "AgxwJ813SnapshotSlotV1: requested 1, applied 1 at the first reservation, status 0, own capacity 1280");
+          "AgxwSnapshotSlotV1: requested 1, applied 1 at the first reservation, status 0, own capacity 1280");
     if (slot_writes > 1) print_record(1);
     CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS && pa_bytes_equal(0, A.source_bytes, FRAME_BYTES),
           "a refill's bytes are at the slot pages' physical addresses");
@@ -551,7 +551,7 @@ static void c1a_unknown(void)
     CHECK(chunk_calls == 32 && chunks_are(1, 32, MmNonCached), "parameter 7: no own chunk is allocated (mode 0)");
     CHECK(display_slot(FRAME_BYTES, 0) == 0 && pages_are_pool(0), "parameter 7: the slots are pool pages (mode 0)");
     CHECK(rec_is(1, 7, 0, STATUS_NOT_SUPPORTED, 1040, 0),
-          "AgxwJ813SnapshotSlotV1: requested 7, applied 0, status STATUS_NOT_SUPPORTED (unknown)");
+          "AgxwSnapshotSlotV1: requested 7, applied 0, status STATUS_NOT_SUPPORTED (unknown)");
 }
 
 /* 19 (its source pin is run-standard.py's, reported under this case) */
@@ -626,12 +626,12 @@ static void c1a_alloc_refused(void)
     CHECK(chunk_ptr[33] == NULL && chunk_ptr[34] == NULL && chunks_are(33, 34, MmWriteCombined) && chunk_live == 32,
           "the two own chunks already taken are freed (with MmWriteCombined: the model checks the type)");
     CHECK(rec_is(0, 1, 0, STATUS_INSUFFICIENT_RESOURCES, 0, 0),
-          "AgxwJ813SnapshotSlotV1 at pool init: requested 1, applied 0, status STATUS_INSUFFICIENT_RESOURCES");
+          "AgxwSnapshotSlotV1 at pool init: requested 1, applied 0, status STATUS_INSUFFICIENT_RESOURCES");
     CHECK(display_slot(FRAME_BYTES, 0) == 0 && pages_are_pool(0), "the display starts: the slots are the pool's pages");
     CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS && slot_equals(&P->Snapshots[0], A.source_bytes, FRAME_BYTES),
           "a refill copies into the pool slot");
     CHECK(rec_is(1, 1, 0, STATUS_INSUFFICIENT_RESOURCES, 1040, 0) && slot_flushes == 1,
-          "AgxwJ813SnapshotSlotV1 at the first reservation keeps applied 0 and the refusal's status");
+          "AgxwSnapshotSlotV1 at the first reservation keeps applied 0 and the refusal's status");
 }
 
 /* 30 */
@@ -642,7 +642,7 @@ static void c1a_capacity_short(void)
     CHECK(display_slot(length, 0) == 0 && P->Snapshots[0].Pages == 1284 && pages_are_pool(0),
           "a 1284-page reservation falls back to the pool's slots");
     CHECK(rec_is(1, 1, 0, STATUS_BUFFER_TOO_SMALL, 1284, 1280),
-          "AgxwJ813SnapshotSlotV1: applied 0, status STATUS_BUFFER_TOO_SMALL, slot_pages 1284, own capacity 1280");
+          "AgxwSnapshotSlotV1: applied 0, status STATUS_BUFFER_TOO_SMALL, slot_pages 1284, own capacity 1280");
     CHECK(refill(&A, length, 0) == STATUS_SUCCESS && slot_equals(&P->Snapshots[0], A.source_bytes, length),
           "a refill copies into the pool slot");
 }

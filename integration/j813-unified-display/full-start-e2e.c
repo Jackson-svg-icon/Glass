@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Stage E: the FULL unified start with no GPU producer (FULL-NO-PRODUCER-
  * FAILURES.md). Actual bodies: AgxwG17BackendStart (unified), the no-producer
- * gate AgxwJ813NoProducerRefuse, the admission core agxw_j813_admission.c and
+ * gate AgxwJ813NoProducerRefuse, the admission core agxw_unified_admission.c and
  * the lifecycle. OS/DDI, registry arms, firmware and display effects modeled
  * (prefix derived from transaction-e2e.c). */
 #include <assert.h>
@@ -12,8 +12,8 @@
 #include "agxw_g17_boot.h"
 #include "agxw_lifecycle.h"
 #include "agxw_kmd_wait.h"
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 struct agxw_submit_private; /* opaque here: the gate reads its bytes */
 typedef int32_t NTSTATUS; typedef int BOOLEAN; typedef uint32_t ULONG; typedef ULONG *PULONG;
 typedef int32_t LONG; typedef int64_t LONGLONG; typedef void VOID; typedef unsigned char UCHAR;
@@ -90,7 +90,7 @@ static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a){return a&&a->J813UnifiedR
 static int AgxwSelectHardwareProfile(PAGXW_ADAPTER a){a->profile.uat.l0_bit=42;return effect(1,"profile");}
 static struct profile *AgxwHardwareProfile(PAGXW_ADAPTER a){return &a->profile;}
 static int agxw_start_policy_for_mode(int m,int*p){*p=m;return 0;}
-/* Registry arms (FP23-FP25): driver key AgxwJ813UnifiedArm, Parameters\DcpSessionArm and
+/* Registry arms (FP23-FP25): driver key AgxwUnifiedArm, Parameters\DcpSessionArm and
  * Parameters\DcpProbeArm; 0 = absent. */
 static uint32_t reg_unified,reg_session,reg_probe;
 #define AGXW_G17_STATUS_NOT_ARMED STATUS_DEVICE_NOT_READY

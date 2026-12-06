@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Replay a persisted AgxwG17RefusalRecord (0.19.18.0,
+ * Replay a persisted AgxwRefusalRecord (0.19.18.0,
  * drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md D2-D3) through the
  * production check and reproduce it byte for byte.
  *
@@ -15,7 +15,7 @@
  * replayed evidence and the recorded origin, and must equal the input.
  *
  * The command bytes are in the record only when the boot had the driver-key
- * REG_DWORD AgxwG17PersistRefusedPayload = 1 (FAILURE-MODES-refusal-evidence.md
+ * REG_DWORD AgxwPersistRefusedPayload = 1 (FAILURE-MODES-refusal-evidence.md
  * L2); without them there is nothing to replay (exit 4).
  *
  * usage: replay-refusal <record.bin>
@@ -91,7 +91,7 @@ int main(int argc, char **argv)
     if ((in.flags & AGXW_G17_REFUSAL_PAYLOAD) == 0u)
     {
         printf("{\"result\": \"payload_not_persisted\", \"command_bytes\": %u, \"hint\": "
-               "\"set REG_DWORD AgxwG17PersistRefusedPayload=1 in the driver key and reproduce\"}\n",
+               "\"set REG_DWORD AgxwPersistRefusedPayload=1 in the driver key and reproduce\"}\n",
                in.command_bytes);
         return 4;
     }

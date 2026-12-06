@@ -13,7 +13,7 @@ built on the host (clang, ASan/UBSan):
    computes and two refusals; a fault at 131; a TDR at 129; a hand-off after
    70; the 24-bit limit by a fast-forward.
 2. decode-ddi-journal.py --json --registry on every boot: the persisted
-   AgxwG17JobGenerations window (ordered by generation, the slot rule, the
+   AgxwJobGenerations window (ordered by generation, the slot rule, the
    unfinished and failed records), the TIB lines against it, the refusals,
    the TDR lines.
 3. Mutants: ring mistakes in agxw_g17_job.c, agxw_g17_sksm.c and
@@ -213,7 +213,7 @@ def main():
             if "window" in expect:
                 # F118: the window, ordered by generation, the slot rule held by every record.
                 oldest, newest = (int(x) for x in expect["window"].split("-"))
-                assert gw and "error" not in gw, f"{boot}: AgxwG17JobGenerations not decoded: {gw}"
+                assert gw and "error" not in gw, f"{boot}: AgxwJobGenerations not decoded: {gw}"
                 assert (gw["oldest"], gw["newest"], gw["slots"]) == (oldest, newest, 64), \
                     f"{boot}: window {gw['oldest']}..{gw['newest']} ({gw['slots']} slots), expected {oldest}..{newest}"
                 assert gw["consistent"] and gw["wrapped"], f"{boot}: window not consistent"

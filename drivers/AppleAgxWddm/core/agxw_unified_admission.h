@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define AGXW_J813_UNIFIED_ARM UINT32_C(0x4a313355) /* 'J13U', AgxwJ813UnifiedArm */
+#define AGXW_J813_UNIFIED_ARM UINT32_C(0x4a313355) /* 'J13U', AgxwUnifiedArm */
 #define AGXW_J813_BLOCK_PRIMARY 1u
 #define AGXW_J813_BLOCK_GPU_LEASE 2u
 #define AGXW_J813_BLOCK_CADENCE 4u
@@ -32,8 +32,8 @@ enum agxw_j813_mode {
 
 /* Why the mode is NONE (0 when admitted). */
 enum agxw_j813_refusal {
-    AGXW_J813_REFUSE_NOT_ARMED = 1,     /* no AgxwJ813UnifiedArm */
-    AGXW_J813_REFUSE_UNKNOWN_MODE = 2,  /* AgxwJ813UnifiedArm holds another value */
+    AGXW_J813_REFUSE_NOT_ARMED = 1,     /* no AgxwUnifiedArm */
+    AGXW_J813_REFUSE_UNKNOWN_MODE = 2,  /* AgxwUnifiedArm holds another value */
     AGXW_J813_REFUSE_DCP_ARM = 3,       /* Parameters\DcpSessionArm absent or not accepted */
     AGXW_J813_REFUSE_BLOCKER = 4,       /* a blocker was not admitted (blocked_after != 0) */
     AGXW_J813_REFUSE_RESOURCES = 5      /* the resource admission failed first */
@@ -50,7 +50,7 @@ enum agxw_j813_reason {
 };
 
 struct agxw_j813_arms {
-    uint32_t unified_arm;     /* driver key AgxwJ813UnifiedArm, 0 = absent */
+    uint32_t unified_arm;     /* driver key AgxwUnifiedArm, 0 = absent */
     uint32_t dcp_session_arm; /* driver key Parameters\DcpSessionArm, 0 = absent */
 };
 
@@ -73,7 +73,7 @@ uint32_t agxw_j813_admit_gpu_lease(uint32_t mode, uint32_t *reason, uint32_t *ga
 uint32_t agxw_j813_admit_cadence(uint32_t mode, uint32_t *reason);
 uint32_t agxw_j813_admit(const struct agxw_j813_arms *in, struct agxw_j813_admission *out);
 
-/* AgxwJ813UnifiedAdmissionV2 (new registry value; V1 is unchanged).
+/* AgxwUnifiedAdmissionV2 (new registry value; V1 is unchanged).
  * Decoder: integration/j813-unified-display/decode-admission-v2.py. */
 #define AGXW_J813_ADMISSION_V2_MAGIC UINT32_C(0x3233314a) /* 'J132' */
 #define AGXW_J813_ADMISSION_V2_VERSION 2u

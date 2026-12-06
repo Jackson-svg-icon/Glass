@@ -1523,7 +1523,7 @@ int main(int argc, char **argv)
                   boot->waits.last_end[AGXW_G17_WAIT_EPMAP] == AGXW_G17_WAIT_END_CONDITION &&
                   boot->waits.last_polls[AGXW_G17_WAIT_EPMAP] >= 1u &&
                   boot->waits.last_end[AGXW_G17_WAIT_INITDATA] == AGXW_G17_WAIT_END_CONDITION,
-              "1 GHz: AgxwG17Waits holds each wait's elapsed time and polls on success");
+              "1 GHz: AgxwWaits holds each wait's elapsed time and polls on success");
         /* The KMD's self-check measured 24 MHz on a counter reporting 1 GHz. */
         model_measured_hz = UINT64_C(24000000);
         w0 = mmio_writes;

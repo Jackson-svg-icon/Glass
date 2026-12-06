@@ -895,7 +895,7 @@ static int AgxwSubmitG17Read64(
 
 /* DeviceLock held, PASSIVE. Resolve the G17 context, fetch the ADM1 DMA
  * buffer through the VM's published TTBAT slot with the J813 geometry, and
- * hand the drm_asahi command to the VM's job (AppleAgxWddmG17Render.c). This
+ * hand the drm_asahi command to the VM's job (AppleAgxWddmUnifiedRender.c). This
  * runs before every G14 stage of SubmitCommandVirtual, in particular before
  * the incomplete-write-set short-circuit. */
 static NTSTATUS AgxwSubmitG17Locked(

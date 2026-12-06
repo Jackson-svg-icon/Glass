@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "agxw_j813_resources.h"
+#include "agxw_unified_resources.h"
 #include "agxw_g17_boot.h"
 #include <string.h>
 

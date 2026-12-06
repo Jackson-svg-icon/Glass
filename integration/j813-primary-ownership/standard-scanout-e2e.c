@@ -338,7 +338,7 @@ int main(void)
         printf("\n");
 #ifdef AGXW_ORIGIN_ACCOUNT
         /* Reviewer part 37 item 1 (written before its code): the whole-frame map's counts in the persisted record,
-         * AgxwJ813RefillOriginV1 as the last flush above filled it. */
+         * AgxwRefillOriginV1 as the last flush above filled it. */
         printf("RECORD-ORIGIN ");
         for (size_t i = 0; i < sizeof(origin_rec); i++)
             printf("%02x", ((const unsigned char *)&origin_rec)[i]);

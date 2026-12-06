@@ -13,7 +13,7 @@
  * - the A9 stall probe's timing, as the km service pass drives it.
  * It writes journal.bin and journal-a9.bin for decode-ddi-journal.py.
  *
- * The km glue (AppleAgxWddmG17Render.c and the DDI hooks) is only verified
+ * The km glue (AppleAgxWddmUnifiedRender.c and the DDI hooks) is only verified
  * by the WDK build; nothing here runs it.
  */
 #include <stdint.h>

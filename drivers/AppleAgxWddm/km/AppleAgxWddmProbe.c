@@ -1096,11 +1096,11 @@ NTSTATUS AgxwWriteG17RefusalEvidence(
     if (!NT_SUCCESS(status))
         return status;
     if (Record != NULL) {
-        RtlInitUnicodeString(&name, L"AgxwG17RefusalRecord");
+        RtlInitUnicodeString(&name, L"AgxwRefusalRecord");
         status = ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)Record,
                                (ULONG)sizeof(*Record));
     }
-    RtlInitUnicodeString(&name, L"AgxwG17RefusalCount");
+    RtlInitUnicodeString(&name, L"AgxwRefusalCount");
     count_status = ZwSetValueKey(key, &name, 0, REG_DWORD, &Count,
                                  (ULONG)sizeof(Count));
     if (Record == NULL)

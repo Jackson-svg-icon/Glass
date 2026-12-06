@@ -83,7 +83,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_backing_pool.h"
 #include "agxw_completion.h"
 #include "agxw_clock.h"
-#include "agxw_j813_snapshot_copy.h"
+#include "agxw_unified_snapshot_copy.h"
 #include "agxw_scanout.h"
 #include "agxw_cdd_copy.h"
 #include "agxw_context.h"
@@ -96,7 +96,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_kernel_uat.h"
 #include "agxw_kernel_policy.h"
 #include "agxw_kmd_wait.h"
-#include "agxw_j813_admission.h"
+#include "agxw_unified_admission.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
 #include "agxw_queue.h"
@@ -120,7 +120,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agx_recovery.h"
 #include "agxkmd_t6020_params.h"
 #include "agxw_g17_params.h"
-#include "agxw_j813_resources.h"
+#include "agxw_unified_resources.h"
 #include "AppleDisplayLibrary.h"
 
 /*
@@ -1117,7 +1117,7 @@ _Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
 #define AGXW_FLIP_REJECT_CONTEXT_TABLE   7u  /* lookup, vm_id or private_flags */
 #define AGXW_FLIP_REJECT_PAGING_PLAN     8u  /* GetAllocationPagingPlan failed */
 #define AGXW_FLIP_REJECT_NOT_SHAREABLE   9u  /* plan.shareable == 0 */
-#define AGXW_FLIP_REJECT_NOT_LIFTED      10u /* J813 unified owner without AgxwJ813FirstDrawLift */
+#define AGXW_FLIP_REJECT_NOT_LIFTED      10u /* J813 unified owner without AgxwFirstDrawLift */
 
 /* Submit-latency stamp ring. Power of two so the index is a mask, and large
  * enough that a fence cannot wrap within one submit's flight time at any rate
@@ -3900,7 +3900,7 @@ typedef struct _AGXW_ADAPTER {
     /* Append-only diagnostic selection; preceding crash offsets stay stable. */
     const struct agxw_hardware_profile *HardwareProfile;
     /* v143: AGXW_START_MODE_G17_RENDER's G17 firmware session (struct
-     * agxw_g17_platform, km/AppleAgxWddmG17.c), retained until reboot.
+     * agxw_g17_platform, km/AppleAgxWddmUnifiedGpu.c), retained until reboot.
      * Appended so every pinned crash-snapshot offset stays put. */
     PVOID G17Session;
     /* v144: G17 render GET_PARAMS, the 616-byte record built from the
@@ -3980,7 +3980,7 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
     /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): TRUE only when
      * the unified start, after consuming its arm, read the driver-key DWORD
-     * AgxwJ813FirstDrawLift equal to AGXW_J813_FIRST_DRAW_LIFT. Written once by
+     * AgxwFirstDrawLift equal to AGXW_J813_FIRST_DRAW_LIFT. Written once by
      * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
@@ -4000,7 +4000,7 @@ typedef struct _AGXW_ADAPTER {
     /* Set by the snapshot refill when both slots are unretired (the park's
      * SLOTS test, not the busy status a destroy-pending fill shares). */
     volatile LONG DisplayRefillSlotsBusy;
-    /* AgxwJ813SnapshotCopyV2 (core/agxw_j813_snapshot_copy.h), kept as the
+    /* AgxwSnapshotCopyV2 (core/agxw_unified_snapshot_copy.h), kept as the
      * record itself: its counters are incremented in place (interlocked, at
      * the record's own field names), its header and V1 copy filled when it is
      * written. */
@@ -4630,11 +4630,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    telemetry fields (0.19.17.0);
  * -> 0x5b800 for the J813 unified resource snapshot and stop transaction;
  * -> 0x5b818 for the stage E no-GPU-producer state and refusal counters;
- * -> 0x5b9a0 for producer S1's park, its AgxwJ813SnapshotCopyV2 counters and
+ * -> 0x5b9a0 for producer S1's park, its AgxwSnapshotCopyV2 counters and
  *    the two S1 worker break reasons (appended; earlier offsets unchanged);
  * -> 0x5b9b8 for first-draw round 2's L2 counts (cwrc_not_scannable,
  *    l2_held_direct_cached, cwrc_direct_cached, appended to
- *    AgxwJ813SnapshotCopyV2 inside DisplaySnapshotV2);
+ *    AgxwSnapshotCopyV2 inside DisplaySnapshotV2);
  * -> 0x5ba08 for the paging rules' fields, appended after
  *    DisplayWorkerBreakCountS1 (earlier offsets unchanged): the revoke's
  *    scratch and count (ruling 1), the owner waits (ruling 2), the display
@@ -5012,8 +5012,8 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_CENSUS 0x40
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
-/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
- * (when Record != NULL) and AgxwG17RefusalCount; PASSIVE, no driver lock.
+/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwRefusalRecord
+ * (when Record != NULL) and AgxwRefusalCount; PASSIVE, no driver lock.
  * Returns the record write's status (the count's without a record). */
 struct agxw_g17_refusal_record;
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -5092,7 +5092,7 @@ BOOLEAN AgxwDisplayScanoutIsLiveForAllocation(
 BOOLEAN AgxwClaimUptimeMarkerNamed(_In_ PCWSTR KeyPath);
 BOOLEAN AgxwClaimUptimeStartMarker(VOID);
 BOOLEAN AgxwClaimStartDeviceMarker(VOID);
-/* J813: polled G17 two-processor firmware startup (AppleAgxWddmG17.c). */
+/* J813: polled G17 two-processor firmware startup (AppleAgxWddmUnifiedGpu.c). */
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
@@ -5100,12 +5100,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
  * identity and publish the matching adapter identity. A refusal leaves
  * GET_PARAMS answering ENODEV (the winsys then enumerates no device). */
 VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter);
-/* Consume the one-shot AgxwG17RenderArm; anything but STATUS_SUCCESS means
+/* Consume the one-shot AgxwRenderArm; anything but STATUS_SUCCESS means
  * the start must fail closed before touching hardware. */
 NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter);
 
-/* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
+/* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmUnifiedRender.c) ------------ */
 /* Backend identity is separate from presentation mode: FULL retains its
  * display DDIs while using the admitted J813 G17 session for GPU operations. */
 static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
@@ -5173,10 +5173,10 @@ static __forceinline BOOLEAN AgxwIsG17Render(const AGXW_ADAPTER *Adapter)
 struct agxw_g17_boot;
 struct agxw_g17_job;
 struct agxw_g17_job_ops;
-/* Session accessors (AppleAgxWddmG17.c). NULL outside G17_RENDER. */
+/* Session accessors (AppleAgxWddmUnifiedGpu.c). NULL outside G17_RENDER. */
 struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
-/* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmG17.c). */
+/* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
@@ -5185,7 +5185,7 @@ PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Phys
 VOID AgxwG17SessionTlbiAll(VOID);
 VOID AgxwG17SessionTlbiAsid(uint32_t Asid);
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result);
-/* Job memory pool (FAILURE-MODEL.md A7, AppleAgxWddmG17.c): contiguous
+/* Job memory pool (FAILURE-MODEL.md A7, AppleAgxWddmUnifiedGpu.c): contiguous
  * write-combined blocks for agxw_g17_job_memory_plan, made by a system work
  * item outside every DDI and DeviceLock; job allocations take an exact match
  * or allocate live, never waiting. Blocks are never freed. */
@@ -5222,8 +5222,8 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);
 /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): the driver-key
- * DWORD AgxwJ813FirstDrawLift turns the lift on only with exactly this value;
- * the start echoes what it saw as AgxwJ813FirstDrawState (0 off, 1 on). */
+ * DWORD AgxwFirstDrawLift turns the lift on only with exactly this value;
+ * the start echoes what it saw as AgxwFirstDrawState (0 off, 1 on). */
 #define AGXW_J813_FIRST_DRAW_LIFT 0x4631334Au /* 'J13F' */
 /* Under the lift, a submit refused for its private version is journalled as
  * SUBMIT / AGXW_G17_REASON_PRIVATE_DATA, where = AGXW_J813_FD_WHERE_VERSION |
@@ -5236,7 +5236,7 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
 BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter);
 /* Count a version refusal and journal it at power-of-two counts (above). */
 VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version);
-/* Stage B: write AgxwG17BootTrace again, with the drains' kmd_waits
+/* Stage B: write AgxwBootTrace again, with the drains' kmd_waits
  * (no-op without a G17 session). PASSIVE only. */
 VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter);
 /* The driver object from DriverEntry: the prewarm work item's I/O object, so
@@ -5245,7 +5245,7 @@ extern PDRIVER_OBJECT AgxwDriverObject;
 /* StartDevice, after AgxwG17BootSession reached RUNNING; PASSIVE. Installs the
  * G17 VM and context backends, the 42-bit root geometry, the allocation
  * transaction pool, and writes the first journal entry. On any G17 start on
- * the J813 a present AgxwG17ReserveVa of 0 makes it refuse, closed, with this
+ * the J813 a present AgxwReserveVa of 0 makes it refuse, closed, with this
  * status and a START RESERVATION line: the memory model's rule that the GPU
  * walks no system process's tables rests on the job open's reservation check,
  * which that value would turn off (MEMORY-MODEL.md). */
@@ -5374,7 +5374,7 @@ BOOLEAN AgxwG17RenderHasTaWatch(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderPeekTaReady(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderTaPollMaxUs(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderNoteTaPollOutcome(PAGXW_ADAPTER Adapter, BOOLEAN Hit);
-/* 0.45.0.0 Pillar 1: J813 hardware GPU completion IRQ (AppleAgxWddmG17.c). */
+/* 0.45.0.0 Pillar 1: J813 hardware GPU completion IRQ (AppleAgxWddmUnifiedGpu.c). */
 BOOLEAN AgxwG17InterruptRoutine(_Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG MessageNumber);
 BOOLEAN AgxwG17IrqRingHasPending(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17IrqActive(_In_ PAGXW_ADAPTER Adapter);
@@ -5451,14 +5451,14 @@ LONG AgxwProcessNoteDroppedUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE Process, u
 BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count,
                                         uint64_t *FirstVa, ULONG *Detail, ULONG *Operation,
                                         ULONG *Level, ULONG *Flags);
-/* AppleAgxWddmG17Render.c, DeviceLock held: journal a dropped update (rate
+/* AppleAgxWddmUnifiedRender.c, DeviceLock held: journal a dropped update (rate
  * limited by the adapter count) and stop any work of that process already on
  * the GPU; refuse a submit whose process has drops (journaled). */
 VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where,
                                     LONG Status, ULONGLONG Detail, LONG AdapterCount);
 NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                          uint32_t VmId, UINT SubmissionFenceId);
-/* Boot 2, M3's calls (AppleAgxWddmG17Render.c; integration/j813-paging-model/
+/* Boot 2, M3's calls (AppleAgxWddmUnifiedRender.c; integration/j813-paging-model/
  * FAILURE-MODES-boot2-fence.md W). DeviceLock held, non-blocking. Walked:
  * TRUE once any VM ever bound to Process had an accepted G17 submit, sticky
  * until reboot. */

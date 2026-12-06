@@ -92,7 +92,7 @@ def source_checks(texts):
     """Static facts the models do not run. Returns (checks, evidence)."""
     defs = definitions(texts)
     graph = call_graph(texts, defs)
-    render = texts['AppleAgxWddmG17Render.c']
+    render = texts['AppleAgxWddmUnifiedRender.c']
     name, a, b = defs['AgxwG17RenderSubmitLocked']
     submit = render[a:b]
     gate = submit.find('AgxwJ813NoProducerRefuse(')
@@ -109,7 +109,7 @@ def source_checks(texts):
             job.setdefault(owner[0] if owner else '?', []).append('%s:%d' % (n, line_of(t, m.start())))
     pending_enqueue = [(n, line_of(t, m.start())) for n, t in texts.items()
                        for m in re.finditer(r'vm->PendingCount\+\+', t)]
-    probe = {f for f, (n, _, _) in defs.items() if n == 'AppleAgxWddmG17.c'}
+    probe = {f for f, (n, _, _) in defs.items() if n == 'AppleAgxWddmUnifiedGpu.c'}
     work = ['AgxwG17RenderSubmitLocked', 'AgxwJ813NoProducerRefuse', 'AgxwG17rOpenJob',
             'AgxwG17rRebindJob', 'AgxwG17rPublish', 'AgxwSubmitG17Locked']
     roots = {'present': ['AgxwPresent'], 'paging': ['AgxwBuildPagingBuffer', 'AgxwSubmitCommand'],
@@ -134,7 +134,7 @@ def source_checks(texts):
     job_creators = {rhs.strip() for _, _, rhs in job_sets} - {'NULL'}
     checks = {
         'the gate has exactly one call site, in AgxwG17RenderSubmitLocked':
-            len(sites) == 1 and sites[0][0] == 'AppleAgxWddmG17Render.c' and a <= render.index('AgxwJ813NoProducerRefuse(', a) < b,
+            len(sites) == 1 and sites[0][0] == 'AppleAgxWddmUnifiedRender.c' and a <= render.index('AgxwJ813NoProducerRefuse(', a) < b,
         'the gate runs before job open, rebind, compute check, write set, pending enqueue, publish and fence push':
             gate >= 0 and all(n not in submit or gate < submit.index(n) for n in later) and
             sum(1 for n in later if n in submit) >= 6,
@@ -147,7 +147,7 @@ def source_checks(texts):
             set(reached) <= {'AgxwG17rPublish', 'AgxwG17StartDevice'},
         'the pending service publishes only gated work: pending entries are enqueued only in AgxwG17RenderSubmitLocked, and a VM gets a job only from the job open or a move of an existing job':
             set(callers(graph, 'AgxwG17rPublish')) <= {'AgxwG17RenderSubmitLocked', 'AgxwG17rServiceSlotLocked'} and
-            len(pending_enqueue) == 1 and pending_enqueue[0][0] == 'AppleAgxWddmG17Render.c' and
+            len(pending_enqueue) == 1 and pending_enqueue[0][0] == 'AppleAgxWddmUnifiedRender.c' and
             job_creators <= {'job', 'r->Job'},
         'the boot probe (G17.c job runs) is entered only in AGXW_START_MODE_G17_BOOT_PROBE, which never publishes an adapter':
             probe_guard and callers(graph, 'AgxwG17StartDevice') == ['AgxwStartDevice'],
@@ -164,7 +164,7 @@ def source_checks(texts):
         'gate_definition': '%s:%d' % (defs['AgxwJ813NoProducerRefuse'][0],
                                        line_of(texts[defs['AgxwJ813NoProducerRefuse'][0]], defs['AgxwJ813NoProducerRefuse'][1])),
         'render_submit_locked': '%s:%d' % (name, line_of(render, a)),
-        'later_steps': {n: 'AppleAgxWddmG17Render.c:%d' % line_of(render, a + submit.index(n)) for n in later if n in submit},
+        'later_steps': {n: 'AppleAgxWddmUnifiedRender.c:%d' % line_of(render, a + submit.index(n)) for n in later if n in submit},
         'callers': {f: callers(graph, f) for f in ('AgxwG17RenderSubmitLocked', 'AgxwSubmitG17Locked',
                                                   'AgxwG17rOpenJob', 'AgxwG17rRebindJob', 'AgxwG17rPublish')},
         'job_core_calls_by_function': job,
@@ -190,12 +190,12 @@ def stage(where, j813, core, render_text):
     where.mkdir(parents=True, exist_ok=True)
     (where / 'gate.inc').write_text(fn(j813, 'AgxwJ813NoProducerRefuse'))
     (where / 'owner.inc').write_text(fn((K / 'AppleAgxWddm.h').read_text(), 'AgxwIsJ813UnifiedOwner'))
-    (where / 'agxw_j813_noprod.c').write_text(core)
-    (where / 'AppleAgxWddmG17Render.c.txt').write_text(render_text)
+    (where / 'agxw_unified_noprod.c').write_text(core)
+    (where / 'AppleAgxWddmUnifiedRender.c.txt').write_text(render_text)
 
 
 def build_gate(where, stub=False):
-    srcs = [H / 'np-gate-e2e.c', H / 'np-stub-classify.c' if stub else where / 'agxw_j813_noprod.c']
+    srcs = [H / 'np-gate-e2e.c', H / 'np-stub-classify.c' if stub else where / 'agxw_unified_noprod.c']
     out = where / ('gate-stub' if stub else 'gate')
     cmd = [CC, '-std=c17', '-Wall', '-Wextra', '-Werror', '-g', '-fsanitize=address,undefined',
            '-fno-sanitize-recover=all', '-I' + str(where), '-I' + str(C), '-I' + str(UAT)]
@@ -210,7 +210,7 @@ def present_build(where):
     """The run-standard.py extraction, with the two adapter fields appended."""
     where.mkdir(parents=True, exist_ok=True)
     t = (K / 'AppleAgxWddmMemory.c').read_text()
-    g17 = (K / 'AppleAgxWddmG17Render.c').read_text()
+    g17 = (K / 'AppleAgxWddmUnifiedRender.c').read_text()
     block = t[t.index('#define AGXW_ALLOCATION_FALLBACK_BLOCK_MAGIC'):t.index('typedef struct _AGXW_OPEN_ALLOCATION')]
     pool = t[t.index('/* A bounded primary-only pool'):t.index('static NTSTATUS AgxwMemoryPrimaryArenaReserve(')]
     funcs = ['AgxwMemoryFallbackRecordsProvision', 'AgxwMemoryFallbackRecordsDestroy',
@@ -228,7 +228,7 @@ def present_build(where):
             '\ntypedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;\n' + write +
             '\n#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3\n' + '\n'.join(function(t, n) for n in funcs))
     (where / 'actual.h').write_text(code)
-    (where / 'gate.inc').write_text(fn((K / 'AppleAgxWddmJ813.c').read_text(), 'AgxwJ813NoProducerRefuse'))
+    (where / 'gate.inc').write_text(fn((K / 'AppleAgxWddmUnified.c').read_text(), 'AgxwJ813NoProducerRefuse'))
     boot = (C / 'agxw_g17_boot.h').read_text()
     ddi = re.search(r'AGXW_G17_DDI_SUBMIT = (\d+)', boot).group(1)
     reason = re.search(r'AGXW_G17_REASON_NO_PRODUCER = (\d+)', boot).group(1)
@@ -242,7 +242,7 @@ def present_build(where):
            '-Wno-unused-parameter', '-Wno-multichar', '-fsanitize=address,undefined', '-I' + str(where),
            '-I' + str(P), '-I' + str(C), '-I' + str(UAT), str(H / 'np-present-e2e.c'),
            str(C / 'agxw_cdd_copy.c'), str(C / 'agxw_profile.c'), str(C / 'agxw_contract.c'),
-           str(C / 'agxw_j813_noprod.c'), '-o', str(where / 'present')]
+           str(C / 'agxw_unified_noprod.c'), '-o', str(where / 'present')]
     run(cmd, 'build-present', where)
     return where / 'present', cmd
 
@@ -257,16 +257,16 @@ def main():
     o = ap.parse_args().out.resolve()
     o.mkdir(parents=True, exist_ok=False)
     inputs = [H / n for n in ('run-no-producer.py', 'np-gate-e2e.c', 'np-stub-classify.c', 'np-present-e2e.c')]
-    inputs += [K / n for n in ('AppleAgxWddmJ813.c', 'AppleAgxWddmG17Render.c', 'AppleAgxWddmSubmit.c',
+    inputs += [K / n for n in ('AppleAgxWddmUnified.c', 'AppleAgxWddmUnifiedRender.c', 'AppleAgxWddmSubmit.c',
                                'AppleAgxWddmMemory.c', 'AppleAgxWddm.h')]
-    inputs += [C / n for n in ('agxw_j813_noprod.c', 'agxw_j813_noprod.h', 'agxw_j813_admission.h',
+    inputs += [C / n for n in ('agxw_unified_noprod.c', 'agxw_unified_noprod.h', 'agxw_unified_admission.h',
                                'agxw_g17_boot.h')]
     inputs += [P / 'standard-shim.h', P / 'run.py', R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md',
                pathlib.Path(CC).resolve()]
     before = {str(p): pin(p) for p in inputs}
     texts = {p.name: p.read_text() for p in sorted(list(K.glob('*.c')) + list(K.glob('*.h')))}
-    j813, core = texts['AppleAgxWddmJ813.c'], (C / 'agxw_j813_noprod.c').read_text()
-    render = texts['AppleAgxWddmG17Render.c']
+    j813, core = texts['AppleAgxWddmUnified.c'], (C / 'agxw_unified_noprod.c').read_text()
+    render = texts['AppleAgxWddmUnifiedRender.c']
     commands, results = [], {}
 
     base = o / 'actual'
@@ -323,7 +323,7 @@ def main():
         stage(m, mj, mc, mr)
         if kind == 'source':
             mt = dict(texts)
-            mt['AppleAgxWddmG17Render.c'] = mr
+            mt['AppleAgxWddmUnifiedRender.c'] = mr
             mchecks, _ = source_checks(mt)
             dead = [k for k, v in mchecks.items() if not v]
         else:

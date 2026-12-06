@@ -7,8 +7,8 @@
  * refuses a render submit. Windows PFN/CPU maps modeled (standard-shim.h,
  * copied with the two adapter fields appended). */
 #include "actual.h"
-#include "agxw_j813_admission.h"
-#include "agxw_j813_noprod.h"
+#include "agxw_unified_admission.h"
+#include "agxw_unified_noprod.h"
 /* agxw_g17_boot.h collides with the standard shim; run-no-producer.py reads
  * the two values from it and passes them in. */
 #define AGXW_G17_DDI_SUBMIT NP_DDI_SUBMIT

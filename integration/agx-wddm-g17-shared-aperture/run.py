@@ -4,7 +4,7 @@
 
 Builds the whole AppleAgxWddm miniport (the source list of
 drivers/AppleAgxWddm/build-macos.sh, compiled with the same clang-cl target
-and WDK headers) except km/AppleAgxWddmG17.c (the firmware session, replaced
+and WDK headers) except km/AppleAgxWddmUnifiedGpu.c (the firmware session, replaced
 by replay.c's hardware-free session), links it with kstubs.c (the kernel
 services) and replay.c (the cases), and runs the ARM64 image bare-metal in
 qemu-system-aarch64 (TCG, no hardware, no network).
@@ -48,7 +48,7 @@ def driver_sources(tree):
     for s in re.findall(r'"([^"]+)"', block):
         s = s.replace("$driver_dir", str(tree / "drivers/AppleAgxWddm"))
         s = s.replace("$project_dir", str(tree))
-        if not s.endswith("/AppleAgxWddmG17.c"):
+        if not s.endswith("/AppleAgxWddmUnifiedGpu.c"):
             out.append(Path(s))
     return out
 

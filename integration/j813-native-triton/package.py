@@ -32,13 +32,13 @@ def replace_one(s,a,b):
 def derive_inf(s):
     s=replace_one(s,'; No user-mode driver is installed.','; Registered native Triton candidate; unchanged .23 kernel and one-shot admission.')
     s=replace_one(s,'DriverVer   = 11/10/2026,0.19.23.0','DriverVer   = 11/10/2026,0.19.23.1')
-    s=replace_one(s,'CatalogFile = AppleAgxWddmJ813.cat','CatalogFile = AppleAgxNativeTriton.cat')
+    s=replace_one(s,'CatalogFile = AppleAgxWddmUnified.cat','CatalogFile = AppleAgxNativeTriton.cat')
     s=replace_one(s,'AppleAgxWddm.sys = 1,,','AppleAgxWddm.sys = 1,,\n'+'\n'.join(x+' = 1,,' for x in RUNTIME))
     s=replace_one(s,'[AppleAgxWddmJ813_Driver]\nAppleAgxWddm.sys','[AppleAgxWddmJ813_Driver]\nAppleAgxWddm.sys\n'+'\n'.join(RUNTIME))
     a=s.index('; dxgkrnl\'s AddAdapter reads');b=s.index('HKR,,InstalledDisplayDrivers',a)
     s=s[:a]+'; Dense KMT slots: unsupported DX9 placeholder, actual DX10/DX11 UMD.\n; Absolute DriverStore path; the real runtime must query and load this exact DLL.\n'+s[b:]
-    s=replace_one(s,'HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwG17NoUmd,AgxwG17NoUmd,AgxwG17NoUmd','HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwG17NoUmd,AuroraD3D11Triton,AuroraD3D11Triton')
-    s=replace_one(s,'HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwG17NoUmd.dll,AgxwG17NoUmd.dll,AgxwG17NoUmd.dll','HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwG17NoUmd.dll,"%13%\\AuroraD3D11Triton.dll","%13%\\AuroraD3D11Triton.dll"')
+    s=replace_one(s,'HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwNoUmd,AgxwNoUmd,AgxwNoUmd','HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton')
+    s=replace_one(s,'HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwNoUmd.dll,AgxwNoUmd.dll,AgxwNoUmd.dll','HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwNoUmd.dll,"%13%\\AuroraD3D11Triton.dll","%13%\\AuroraD3D11Triton.dll"')
     return s
 def derive_cdf():
     return '[CatalogHeader]\nName=AppleAgxNativeTriton.cat\nResultDir=.\\\nPublicVersion=0x00000001\nCatalogVersion=2\nHashAlgorithms=SHA256\nEncodingType=0x00010001\nCATATTR1=0x10010001:OSAttr:2:10.0_ARM64\n[CatalogFiles]\n'+'\n'.join('<HASH>'+x+'=driver\\'+x for x in MEMBERS)+'\n'
@@ -136,8 +136,8 @@ def main():
     for x in RUNTIME[1:3]:shutil.copyfile(FREE/'bin'/x,d/x)
     shutil.copyfile(ICD/'vulkan_asahi.dll',d/'vulkan_asahi.dll');shutil.copyfile(APP/'dxvk.conf',d/'dxvk.conf')
     rollback=out/'rollback';rollback.mkdir()
-    for src,name in [(KMD/'AppleAgxWddm.sys','AppleAgxWddm.sys'),(KMD/'AppleAgxWddmJ813.inf','AppleAgxWddmJ813.inf'),(OLD/'catalog/signed.cat','AppleAgxWddmJ813.cat')]:shutil.copyfile(src,rollback/name)
-    write(e/'rollback-observation.json',{'boot':122,'scope':'authentic prior installation, not a fresh current-state query','after':json.loads((OLD/'install/response.txt').read_text())['after'],'catalog_sha256':pin(rollback/'AppleAgxWddmJ813.cat')['sha256'],'catalog_Windows_status':'Valid','source_inputs':{str(x):pin(x) for x in [OLD/'install/receipt.json',OLD/'install/response.txt',OLD/'scripts/install.ps1',OLD/'catalog/receipt.json']}})
+    for src,name in [(KMD/'AppleAgxWddm.sys','AppleAgxWddm.sys'),(KMD/'AppleAgxWddmJ813.inf','AppleAgxWddmJ813.inf'),(OLD/'catalog/signed.cat','AppleAgxWddmUnified.cat')]:shutil.copyfile(src,rollback/name)
+    write(e/'rollback-observation.json',{'boot':122,'scope':'authentic prior installation, not a fresh current-state query','after':json.loads((OLD/'install/response.txt').read_text())['after'],'catalog_sha256':pin(rollback/'AppleAgxWddmUnified.cat')['sha256'],'catalog_Windows_status':'Valid','source_inputs':{str(x):pin(x) for x in [OLD/'install/receipt.json',OLD/'install/response.txt',OLD/'scripts/install.ps1',OLD/'catalog/receipt.json']}})
     write(d/'native-triton-icd.json',{'file_format_version':'1.0.0','ICD':{'library_path':'.\\vulkan_asahi.dll','api_version':'1.3.0','library_arch':'64'}})
     (out/'AppleAgxNativeTriton.cdf').write_text(derive_cdf())
     run('registration-shape',[sys.executable,ROOT/'umd/tools/validate-umd-registration.py','--driver','AuroraD3D11Triton.dll',d/'AppleAgxNativeTriton.inf'])

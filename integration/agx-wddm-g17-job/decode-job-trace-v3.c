@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Decode AgxwG17JobTrace (struct agxw_g17_job_trace) version 2 or 3 as JSON.
+/* Decode AgxwJobTrace (struct agxw_g17_job_trace) version 2 or 3 as JSON.
  * usage: decode-job-trace-v3 <trace.bin>
  * Version 3 (stage B, measured waits) appends struct agxw_g17_job_wait_record;
  * every version 2 field keeps its offset. A version 2 blob is exactly

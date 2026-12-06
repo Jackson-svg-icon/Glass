@@ -10,7 +10,7 @@ production code built on the host (clang, ASan/UBSan):
    retired), the production refusal core, and the miniport's refusal glue
    mirrored call for call. Six "boots" write what the miniport persists:
    journal.bin, registry.txt, record.bin. Five have the payload switch
-   (AgxwG17PersistRefusedPayload) on, boot-f has it off. Every record and
+   (AgxwPersistRefusedPayload) on, boot-f has it off. Every record and
    journal is scanned for the harness's pointers (no kernel pointer, K1).
 2. decode-ddi-journal.py --registry on every boot: the REFUSAL lines and the
    persisted record must decode to what the cases asserted.
@@ -62,7 +62,7 @@ def sha(p):
 def reg_export(record):
     """A .reg export line, wrapped as regedit writes it."""
     items = [f"{b:02x}" for b in record]
-    lines, line = [], '"AgxwG17RefusalRecord"=hex:'
+    lines, line = [], '"AgxwRefusalRecord"=hex:'
     for i, item in enumerate(items):
         piece = item + ("," if i + 1 < len(items) else "")
         if len(line) + len(piece) > 78:
@@ -208,7 +208,7 @@ def main():
         bad = bytearray((boots / "boot-a/record.bin").read_bytes())
         bad[0] ^= 0xFF
         corrupt_reg = out / "corrupt-registry.txt"
-        corrupt_reg.write_text("AgxwG17RefusalRecord=b:" + bad.hex() + "\n")
+        corrupt_reg.write_text("AgxwRefusalRecord=b:" + bad.hex() + "\n")
         d = decode("boot-a", corrupt_reg)
         dec["corrupt_record"] = "record_error" in d["refusals"] and len(d["entries"]) == 4
         report["decoder"] = dec
@@ -225,7 +225,7 @@ def main():
         rec_e = (boots / "boot-e/record.bin").read_bytes()
         (forms / "boot-a.reg-query.txt").write_text(
             "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\{x}\\0000\r\n"
-            f"    AgxwG17RefusalRecord    REG_BINARY    {rec_a.hex().upper()}\r\n\r\n")
+            f"    AgxwRefusalRecord    REG_BINARY    {rec_a.hex().upper()}\r\n\r\n")
         (forms / "boot-a.reg").write_bytes(reg_export(rec_a).encode("utf-16"))
         (forms / "boot-b.hex").write_text(rec_b.hex() + "\n")
         (forms / "boot-e.b64").write_text(base64.b64encode(rec_e).decode() + "\n")

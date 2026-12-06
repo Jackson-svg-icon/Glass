@@ -125,8 +125,8 @@ def main():
                                   "FAILURE-MODEL.md")] + cores + [
         core / n for n in ("agxw_g17_boot.h", "agxw_paging.h", "agxw_profile.h", "agxw_vm.h",
                            "agxw_memory.h")] + [
-        ROOT / "drivers/AppleAgxWddm/km" / n for n in ("AppleAgxWddmG17Render.c",
-                                                         "AppleAgxWddmG17.c",
+        ROOT / "drivers/AppleAgxWddm/km" / n for n in ("AppleAgxWddmUnifiedRender.c",
+                                                         "AppleAgxWddmUnifiedGpu.c",
                                                          "AppleAgxWddmPaging.c",
                                                          "AppleAgxWddmProcess.c",
                                                          "AppleAgxWddmContext.c")]
@@ -214,9 +214,9 @@ def main():
         # The same bytes as a .reg export and as `reg query` output.
         blob = (out / "journal.bin").read_bytes()
         (out / "journal.reg").write_text(
-            '"AgxwG17DdiJournal"=hex:' + ",".join(f"{b:02x}" for b in blob) + "\n")
+            '"AgxwDdiJournal"=hex:' + ",".join(f"{b:02x}" for b in blob) + "\n")
         (out / "journal.query").write_text(
-            "    AgxwG17DdiJournal    REG_BINARY    " + blob.hex().upper() + "\n")
+            "    AgxwDdiJournal    REG_BINARY    " + blob.hex().upper() + "\n")
         for name in ("journal.reg", "journal.query"):
             assert run(decoder + ["--json", out / name], name + ".json") == 0, name
             assert json.loads((out / (name + ".json")).read_text()) == decoded, name

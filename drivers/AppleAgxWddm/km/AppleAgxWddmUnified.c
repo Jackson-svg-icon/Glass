@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* Unified-owner admission (stage E, FULL-NO-PRODUCER-FAILURES.md). The resource
  * shape is admitted first; then each blocker is admitted on its own
- * (agxw_j813_admission.c) for the one mode that may start: the FULL start
+ * (agxw_unified_admission.c) for the one mode that may start: the FULL start
  * with no GPU producer. Anything else refuses exactly as before. The arms are
  * only read here; the start consumes them. */
 #include "AppleAgxWddm.h"
-#include "agxw_j813_resources.h"
+#include "agxw_unified_resources.h"
 #include "agxw_g17_boot.h"
-#include "agxw_j813_noprod.h"
-#include "agxw_j813_admission.h"
+#include "agxw_unified_noprod.h"
+#include "agxw_unified_admission.h"
 
 /* Read-only: a DWORD under the driver key's Parameters subkey (where the
  * display core keeps DcpSessionArm/DcpProbeArm). */
@@ -157,7 +157,7 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     struct agxw_j813_arms arms;
     struct agxw_j813_admission admission;
     struct agxw_j813_admission_v2 recordV2;
-    /* RESOURCE-WALK-FAILURES.md DG1: AgxwJ813ResourceWalkV1, beside V1/V2. */
+    /* RESOURCE-WALK-FAILURES.md DG1: AgxwResourceWalkV1, beside V1/V2. */
     struct {
         ULONG magic, version, bytes;
         struct agxw_j813_walk_report report;
@@ -283,7 +283,7 @@ Done:
     RtlZeroMemory(&admission, sizeof(admission));
     if (NT_SUCCESS(status)) {
         ULONG armValue = 0;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJ813UnifiedArm", &armValue))
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwUnifiedArm", &armValue))
             arms.unified_arm = armValue;
         armValue = 0;
         if (AgxwJ813ReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionArm", &armValue))
@@ -304,12 +304,12 @@ Done:
     record.inventory = inventory;
     if (NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
             PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key))) {
-        RtlInitUnicodeString(&value, L"AgxwJ813UnifiedAdmissionV1");
+        RtlInitUnicodeString(&value, L"AgxwUnifiedAdmissionV1");
         (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &record, sizeof(record));
-        RtlInitUnicodeString(&value, L"AgxwJ813UnifiedAdmissionV2");
+        RtlInitUnicodeString(&value, L"AgxwUnifiedAdmissionV2");
         (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &recordV2, sizeof(recordV2));
         if (walked_list) {
-            RtlInitUnicodeString(&value, L"AgxwJ813ResourceWalkV1");
+            RtlInitUnicodeString(&value, L"AgxwResourceWalkV1");
             (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &walk, sizeof(walk));
         }
         (VOID)ZwFlushKey(key);
@@ -336,7 +336,7 @@ Done:
  * SubmissionFenceId as completed after the earlier packets, and the
  * driver's LastCompletedFence follows it there (AgxwSubmitVirtualAnswer,
  * AgxwCompletionRefuseFence; FAILURE-MODES-178-fence.md). The byte
- * offsets agxw_j813_np_classify reads are asserted in AppleAgxWddmG17Render.c. */
+ * offsets agxw_j813_np_classify reads are asserted in AppleAgxWddmUnifiedRender.c. */
 /* Producer S1: the GPU-producer mode predicate. FALSE until step S4 admits
  * mode 2 (AGXW_J813_MODE_FULL_PRODUCER); every S1 rule gated on it (the
  * never-written completion with retained content, I1.9 (a)) is inert. */
@@ -390,7 +390,7 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
     if (declares_writes != 0u)
         (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[AGXW_J813_NP_GPU_WRITE]);
     /* status = kind, where = kind | declares-writes flag (agxw_g17_boot.h) |
-     * state-recorded flag (agxw_j813_noprod.h), detail = command bytes << 32 |
+     * state-recorded flag (agxw_unified_noprod.h), detail = command bytes << 32 |
      * fence. Counts and sizes only. */
     AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_NO_PRODUCER, (LONG)kind,
                          kind | (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u) |

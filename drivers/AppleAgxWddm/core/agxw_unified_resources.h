@@ -31,7 +31,7 @@ typedef int (*agxw_j813_ram_overlap)(void *, uint64_t, uint64_t);
  * Revision; ULONG partial Count (20 bytes), then 20-byte partial descriptors
  * (UCHAR Type, UCHAR ShareDisposition, USHORT Flags, a 16-byte union whose
  * Memory form is LARGE_INTEGER Start at +4 and ULONG Length at +12). The km
- * asserts this layout at compile time (AppleAgxWddmJ813.c). */
+ * asserts this layout at compile time (AppleAgxWddmUnified.c). */
 #define AGXW_J813_CM_LIST_HEADER_BYTES 20u
 #define AGXW_J813_CM_DESCRIPTOR_BYTES 20u
 #define AGXW_J813_CM_TYPE_INTERRUPT 2u
@@ -46,7 +46,7 @@ typedef int (*agxw_j813_ram_overlap)(void *, uint64_t, uint64_t);
  * the i-th MEMORY entry, never descriptor i); any other type or >3 interrupts
  * refuses. Reads only the `bytes` given. */
 #define AGXW_J813_CM_MAX_PARTIALS 64u /* RESOURCE-WALK-FAILURES.md DG2 */
-/* What the walk saw, for AgxwJ813ResourceWalkV1 (DG1). Counts only. */
+/* What the walk saw, for AgxwResourceWalkV1 (DG1). Counts only. */
 enum agxw_j813_walk_code {
     AGXW_J813_WALK_OK = 0,
     AGXW_J813_WALK_ARGUMENT = 1,     /* no list, or shorter than its header */
