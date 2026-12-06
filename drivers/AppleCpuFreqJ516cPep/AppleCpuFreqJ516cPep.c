@@ -31,6 +31,43 @@
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
 
+/* Aura HV capability query & deep-retention idle HVC contract. */
+#define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
+#define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
+#define HV_AURA_CAP_VALID           (1ULL << 63)
+#define HV_AURA_CAP_DEEP_WFI        (1ULL << 0)
+#define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
+#define HV_DEEP_WFI_ENTER           1ULL
+
+static BOOLEAN gDeepWfiSupported = FALSE;
+static volatile LONG64 gDeepIdleExecutes = 0;
+
+static ULONGLONG
+QueryAuraHvCaps(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = HV_FB_SHADOW_CTL_MAGIC;
+    register ULONGLONG x1 __asm__("x1") = HV_FB_SHADOW_CTL_QUERY_CAPS;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    return x0;
+#else
+    return 0ULL;
+#endif
+}
+
+static VOID
+ExecuteAuraDeepWfi(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = HV_DEEP_WFI_MAGIC;
+    register ULONGLONG x1 __asm__("x1") = HV_DEEP_WFI_ENTER;
+    __asm__ __volatile__("dsb sy\n\thvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    (VOID)x0;
+#else
+    __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+#endif
+}
+
 static const GUID kAppleSmcInterfaceGuid = {
     0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
     { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
@@ -290,43 +327,70 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_QUERY_CAPABILITIES p = (PPEP_PPM_QUERY_CAPABILITIES)Data;
         RtlZeroMemory(p, sizeof(*p));
         p->FeedbackCounterCount = 2;
-        p->IdleStateCount = 1;
+        p->IdleStateCount = gDeepWfiSupported ? 2u : 1u;
         p->PerformanceStatesSupported = TRUE;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2: {
         PPEP_PPM_QUERY_IDLE_STATES_V2 p = (PPEP_PPM_QUERY_IDLE_STATES_V2)Data;
-        if (p->Count < 1u)
+        PPEP_PROCESSOR_IDLE_STATE_V2 states = &p->IdleStates[0];
+        ULONG needed = gDeepWfiSupported ? 2u : 1u;
+        if (p->Count < needed)
             return FALSE;
-        RtlZeroMemory(&p->IdleStates[0], sizeof(p->IdleStates[0]));
-        p->IdleStates[0].Interruptible = 1u;
-        p->IdleStates[0].CacheCoherent = 1u;
-        p->IdleStates[0].ThreadContextRetained = 1u;
-        p->IdleStates[0].CStateType = 0u;
-        p->IdleStates[0].WakesSpuriously = 0u;
-        p->IdleStates[0].PlatformOnly = 0u;
-        p->IdleStates[0].Autonomous = 0u;
-        p->IdleStates[0].Latency = 0u;             /* Shallowest WFI fallback state */
-        p->IdleStates[0].BreakEvenDuration = 0u;
+        RtlZeroMemory(states, needed * sizeof(*states));
+        /* C1: Shallow clock-gated WFI (zero EL2 traps for short idle intervals). */
+        states[0].Interruptible = 1u;
+        states[0].CacheCoherent = 1u;
+        states[0].ThreadContextRetained = 1u;
+        states[0].CStateType = 0u;
+        states[0].WakesSpuriously = 0u;
+        states[0].PlatformOnly = 0u;
+        states[0].Autonomous = 0u;
+        states[0].Latency = 0u;             /* Shallowest WFI fallback state */
+        states[0].BreakEvenDuration = 0u;
+        if (gDeepWfiSupported) {
+            /* C2: Deep retention WFI (CYC_OVRD WFI_MODE=3 via Aura EL2 HVC).
+             * Unlocks T6031 P21 (4056 MHz) / E6 (2568 MHz) cluster turbo when
+             * sibling cores in the cluster sleep. Latency/BreakEven in 100ns units. */
+            states[1].Interruptible = 1u;
+            states[1].CacheCoherent = 1u;
+            states[1].ThreadContextRetained = 1u;
+            states[1].CStateType = 0u;
+            states[1].WakesSpuriously = 0u;
+            states[1].PlatformOnly = 0u;
+            states[1].Autonomous = 0u;
+            states[1].Latency = 150u;           /* 15 us */
+            states[1].BreakEvenDuration = 300u; /* 30 us */
+        }
         return TRUE;
     }
     case PEP_NOTIFY_PPM_QUERY_PROCESSOR_STATE_NAME: {
         static const WCHAR kC1Name[] = L"C1 WFI";
+        static const WCHAR kC2Name[] = L"C2 Deep WFI";
         PPEP_PPM_QUERY_STATE_NAME p = (PPEP_PPM_QUERY_STATE_NAME)Data;
-        USHORT needed = (USHORT)(sizeof(kC1Name) / sizeof(WCHAR));
-        if (p->StateIndex != 0u)
+        const WCHAR *src;
+        USHORT needed;
+        if (p->StateIndex == 0u) {
+            src = kC1Name;
+            needed = (USHORT)(sizeof(kC1Name) / sizeof(WCHAR));
+        } else if (gDeepWfiSupported && p->StateIndex == 1u) {
+            src = kC2Name;
+            needed = (USHORT)(sizeof(kC2Name) / sizeof(WCHAR));
+        } else {
             return FALSE;
+        }
         if (p->Name == NULL || p->NameSize < needed) {
             p->NameSize = needed;
             return TRUE;
         }
-        RtlCopyMemory(p->Name, kC1Name, sizeof(kC1Name));
+        RtlCopyMemory(p->Name, src, needed * sizeof(WCHAR));
         p->NameSize = needed;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_TEST_IDLE_STATE: {
         PPEP_PPM_TEST_IDLE_STATE p = (PPEP_PPM_TEST_IDLE_STATE)Data;
-        if (p->ProcessorState == 0u &&
+        ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
+        if (p->ProcessorState <= maxIdle &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
             p->VetoReason = PEP_IDLE_VETO_NONE;
             return TRUE;
@@ -335,7 +399,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     }
     case PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
-        if (p->ProcessorState == 0u &&
+        ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
+        if (p->ProcessorState <= maxIdle &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
             p->Status = STATUS_SUCCESS;
             return TRUE;
@@ -348,6 +413,14 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         if (p->ProcessorState == 0u &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+            InterlockedIncrement64(&gIdleExecutes);
+            p->Status = STATUS_SUCCESS;
+            return TRUE;
+        }
+        if (gDeepWfiSupported && p->ProcessorState == 1u &&
+            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            ExecuteAuraDeepWfi();
+            InterlockedIncrement64(&gDeepIdleExecutes);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
             return TRUE;
@@ -690,7 +763,7 @@ PepControlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 (ULONG)InterlockedCompareExchange(&gSmcConnected, 0, 0);
             out->ThermalThrottleEvents =
                 (ULONG)InterlockedCompareExchange(&gThermalThrottleEvents, 0, 0);
-            out->IdleStatesAdvertised = 1u;
+            out->IdleStatesAdvertised = gDeepWfiSupported ? 2u : 1u;
             out->IdleExecutes =
                 (ULONGLONG)InterlockedCompareExchange64(&gIdleExecutes, 0, 0);
             for (i = 0; i < 64u; i++) {
@@ -845,6 +918,13 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     RtlZeroMemory(&gKernelInfo, sizeof(gKernelInfo));
     gKernelInfo.Version = PEP_KERNEL_INFORMATION_VERSION;
     gKernelInfo.Size = sizeof(gKernelInfo);
+
+    {
+        ULONGLONG caps = QueryAuraHvCaps();
+        gDeepWfiSupported =
+            ((caps & HV_AURA_CAP_VALID) != 0ULL &&
+             (caps & HV_AURA_CAP_DEEP_WFI) != 0ULL) ? TRUE : FALSE;
+    }
 
     EntryTraceWrite(6u, STATUS_PENDING);
     gRegistrationStatus = PoFxRegisterPlugin(&pepInfo, &gKernelInfo);
