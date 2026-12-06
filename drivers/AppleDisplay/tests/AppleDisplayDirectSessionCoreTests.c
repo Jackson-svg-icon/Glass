@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * End-to-end replay of the J813 DCP session (AppleDisplayJ813SessionCore)
+ * End-to-end replay of the J813 DCP session (AppleDisplayDirectSessionCore)
  * against a simulated DCP.
  *
  * The simulated firmware is written from the Linux e50ba38 protocol notes
@@ -16,8 +16,8 @@
  * Every mailbox word is written to a transcript (argv[1] directory, if given)
  * so a run is a repeatable artifact.
  */
-#include "../AppleDisplayJ813SessionCore.h"
-#include "../AppleDisplayJ813ScanoutCore.h"
+#include "../AppleDisplayDirectSessionCore.h"
+#include "../AppleDisplayDirectScanoutCore.h"
 #include "../../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
 #include <stdarg.h>
@@ -2328,7 +2328,7 @@ static void run_owner(const char *dir)
 
 /* Gate 7: Windows' framebuffer on the panel, brightness (items 37-42). */
 /* Range build, item 3: the DART register writes of one owner run, for the
- * differential against Linux (tests/check-j813-range-invalidate.sh). One
+ * differential against Linux (tests/check-direct-range-invalidate.sh). One
  * line per write: "w <offset> <value>", "b" for the barrier. Every command
  * is START, END, barrier, CMD = 0xe100 on chunk ranges of 64 pages; one
  * command per chunk, 17 per buffer. */
@@ -2400,7 +2400,7 @@ static void run_burst(const char *dir, struct asi_j813_owner *owner,
               (int32_t)get32(io + 0x10) == ASI_J813_BURST_ERR_OFF);
     CHECK(sim.word_count == words && owner->flip.enabled &&
           sim.invalidations[ASI_J813_STREAM_SCANOUT] == whole);
-    owner->burst_enabled = 1; /* J813DcpBurstEnable at the arm's start */
+    owner->burst_enabled = 1; /* DcpBurstEnable at the arm's start */
     /* Ruling 02:06: the token check fails closed; each refusal counted,
      * nothing sent. */
     for (uint32_t c = ASI_J813_CALLER_NOT_ADMIN; c < ASI_J813_CALLERS; c++) {
@@ -3476,7 +3476,7 @@ static void run_owner_late_reply(void)
 
 /* Items 74-76: the crashlog dump's address checks, and a synthetic RTKit
  * crashlog in Linux's rtkit-crashlog.c layout through the record builder
- * to tools/decode-apple-display-j813-crashlog.py. */
+ * to tools/decode-apple-display-direct-crashlog.py. */
 static uint32_t cl_section(uint8_t *b, uint32_t off, const char tag[4],
                            const void *payload, uint32_t len)
 {

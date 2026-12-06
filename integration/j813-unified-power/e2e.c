@@ -256,7 +256,7 @@ static void AppleDisplayQuiesceChildConnect(PAPPLE_DISPLAY_DEVICE d) { (void)d; 
 static void AppleDisplayUnmapFrameBuffer(PAPPLE_DISPLAY_DEVICE d) { (void)d; }
 static BOOLEAN AppleDisplayReleaseAsyncOwner(PAPPLE_DISPLAY_DEVICE d) { (void)d; return TRUE; }
 
-/* The J813 owner (AppleDisplayJ813SessionPlatform.c): its run record and
+/* The J813 owner (AppleDisplayDirectSessionPlatform.c): its run record and
  * session are modelled; AppleDisplayJ813OwnerActive/SetPanelPower are actual.
  * The external scanout is the one the flip start maps (ScanoutMap acquires
  * it; asi_j813_external_acquire sets active). */
@@ -513,7 +513,7 @@ static NTSTATUS ZwQueryValueKey(HANDLE k, UNICODE_STRING *n, int cls, PVOID out,
 {
     PKEY_VALUE_PARTIAL_INFORMATION i = out;
     (void)cls;
-    if (k != &parameters_key_handle || wcscmp(n->Buffer, L"J813DcpSessionArm") != 0 || reg_dcp_session_arm == 0)
+    if (k != &parameters_key_handle || wcscmp(n->Buffer, L"DcpSessionArm") != 0 || reg_dcp_session_arm == 0)
         return STATUS_OBJECT_NAME_NOT_FOUND;
     *bytes = (ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG));
     if (cap < *bytes) return STATUS_INSUFFICIENT_RESOURCES;

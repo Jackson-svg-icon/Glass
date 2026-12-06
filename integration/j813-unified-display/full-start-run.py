@@ -43,15 +43,15 @@ def main():
               k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmJ813.c',
               k / 'AppleAgxWddmG17Render.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
               c / 'agxw_j813_admission.h', c / 'agxw_j813_noprod.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
-              c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayJ813Platform.c',
-              d / 'AppleDisplayJ813SessionCore.h']
+              c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayDirectPlatform.c',
+              d / 'AppleDisplayDirectSessionCore.h']
     cores = sorted(p for p in c.glob('agxw_j813_*.c') if p.name != 'agxw_j813_resources.c')
     inputs += cores
     before = {str(p): pin(p) for p in inputs}
     main_c, g17 = (k / 'AppleAgxWddm.c').read_text(), (k / 'AppleAgxWddmG17.c').read_text()
     j813, render = (k / 'AppleAgxWddmJ813.c').read_text(), (k / 'AppleAgxWddmG17Render.c').read_text()
     disp, hdr = (k / 'AppleAgxWddmDisplay.c').read_text(), (k / 'AppleAgxWddm.h').read_text()
-    platform, session_h = (d / 'AppleDisplayJ813Platform.c').read_text(), (d / 'AppleDisplayJ813SessionCore.h').read_text()
+    platform, session_h = (d / 'AppleDisplayDirectPlatform.c').read_text(), (d / 'AppleDisplayDirectSessionCore.h').read_text()
     (o / 'full-start-kmd.inc').write_text('\n'.join([fn(g17, 'AgxwG17ConsumeUnifiedArm'),
                                                      fn(main_c, 'AgxwJ813StartFailedAfterArm'),
                                                      fn(main_c, 'AgxwG17BackendStart'),
@@ -103,8 +103,8 @@ def main():
             'STATUS_NOT_SUPPORTED' in preflight,
         'the KMD accepts exactly the display core session arms': accepted_kmd == accepted_dcp and len(accepted_dcp) == 7,
         'the display core still consumes its session and probe arms itself':
-            'J813ConsumeArm(PhysicalDeviceObject, L"J813DcpSessionArm"' in platform and
-            'J813ConsumeArm(PhysicalDeviceObject, L"J813DcpProbeArm"' in platform,
+            'J813ConsumeArm(PhysicalDeviceObject, L"DcpSessionArm"' in platform and
+            'J813ConsumeArm(PhysicalDeviceObject, L"DcpProbeArm"' in platform,
         'J813 flip start refuses a nominal interval that is not the mode refresh':
             'agxw_j813_cadence_matches(' in start_flip,
         'GetScanLine still refuses for J813 (no fabricated raster)': 'STATUS_NOT_SUPPORTED' in body(disp, 'AgxwGetScanLine')

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AppleDisplayJ813SessionV1 (REG_BINARY in the ACPI\\AURA8180 device
+"""Decode AppleDisplayDirectSessionV1 (REG_BINARY in the ACPI\\AURA8180 device
 key, written by the J813 DCP session gates 5b/5c) into JSON with a verdict.
 
-Layout: drivers/AppleDisplay/AppleDisplayJ813SessionCore.c
+Layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.c
 asi_j813_gate_record(). Input is the raw bytes or a hex string (as reg query
 prints it). With --expect FILE (JSON written by the replay test), every key
 in FILE must match the decoded value; exit status 1 otherwise."""
@@ -76,7 +76,7 @@ def decode_owner(data: bytes) -> dict:
     version = u32(data, 4) if len(data) >= 8 else 0
     size = {1: 0x60, 2: 0x80, 3: 0xC0, 4: 0xE0, 5: 0x500, 6: 0x900, 7: 0x1700}.get(version)
     if size is None or len(data) != size or u32(data, 8) != size:
-        raise ValueError("not an AppleDisplayJ813OwnerV1 record")
+        raise ValueError("not an AppleDisplayDirectOwnerV1 record")
     f = [u32(data, 0x0C + 4 * i) for i in range(10)]
     st = s32(f[9])
     return {"kind": "owner", "owner_version": version, "panel_on": bool(f[0]), "d3_requests": f[1],
@@ -289,7 +289,7 @@ def decode(data: bytes) -> dict:
         raise ValueError(f"record is {len(data)} bytes, needs {FIXED}")
     magic, version, total, arm = struct.unpack_from("<IIII", data, 0)
     if magic != MAGIC or version != 1:
-        raise ValueError(f"not an AppleDisplayJ813SessionV1 record ({magic:#x} v{version})")
+        raise ValueError(f"not an AppleDisplayDirectSessionV1 record ({magic:#x} v{version})")
     if total != len(data):
         raise ValueError(f"record says {total} bytes, got {len(data)}")
     out = {
@@ -455,11 +455,11 @@ def verdict(r: dict) -> tuple:
     if r["gate"] == "6":
         if not (s["started"] and s["step"] == "running"):
             return "fail", "gate 6 did not finish the IOMFB start"
-        return "pass", "panel owner started (see AppleDisplayJ813OwnerV1 for power cycles)"
+        return "pass", "panel owner started (see AppleDisplayDirectOwnerV1 for power cycles)"
     if r["gate"] == "7":
         if not (s["started"] and s["step"] == "running"):
             return "fail", "gate 7 did not finish the IOMFB start"
-        return "pass", ("panel owner started (AppleDisplayJ813OwnerV1 says whether "
+        return "pass", ("panel owner started (AppleDisplayDirectOwnerV1 says whether "
                         "Windows' buffer is attached and counts brightness sets)")
     if r["gate"] == "5c":
         cl = s["client"]

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * j813-display-record-flush: the J813 owner's record writes
- * (drivers/AppleDisplay/AppleDisplayJ813SessionPlatform.c), harness entry H-U3 of the 0.20.3.0 design (A0).
+ * (drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c), harness entry H-U3 of the 0.20.3.0 design (A0).
  *
  * run.py extracts, from the source and never rewritten:
  * - J813sWriteRecord and J813sWriteRecords;
@@ -190,9 +190,9 @@ static void run_init(void)
     run.Arm = ASI_J813_GATE_ARM_G; /* gate 6: an owner arm, so both records are written */
 }
 
-#define SESSION L"AppleDisplayJ813SessionV1"
-#define OWNER L"AppleDisplayJ813OwnerV1"
-#define CRASHLOG L"AppleDisplayJ813CrashlogV1"
+#define SESSION L"AppleDisplayDirectSessionV1"
+#define OWNER L"AppleDisplayDirectOwnerV1"
+#define CRASHLOG L"AppleDisplayDirectCrashlogV1"
 
 /* The harness entry itself: the extracted block decides like the thread (a dirty pass writes, a quiet pass inside
  * the period does not), and the extracted writers write both records once with balanced key handles. */
@@ -220,7 +220,7 @@ static void record_harness_reach(void)
           "the block serializes only when it writes, and unlocks and delivers on every pass");
     reg_reset();
     check(NT_SUCCESS(record_call_crashlog(&pdo, session_record, 0x200u)) && reg_writes(CRASHLOG) == 1u &&
-              reg_count == 1, "the crashlog call writes AppleDisplayJ813CrashlogV1 once");
+              reg_count == 1, "the crashlog call writes AppleDisplayDirectCrashlogV1 once");
     reg_reset();
     check(NT_SUCCESS(record_call_gate(&run)) && reg_writes(SESSION) == 1u && reg_writes(OWNER) == 1u,
           "the gate call writes the session and owner records once each");

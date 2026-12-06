@@ -11,7 +11,7 @@
 #include "agxw_j813_admission.h"
 
 /* Read-only: a DWORD under the driver key's Parameters subkey (where the
- * display core keeps J813DcpSessionArm/J813DcpProbeArm). */
+ * display core keeps DcpSessionArm/DcpProbeArm). */
 static BOOLEAN AgxwJ813ReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *Value)
 {
     UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
@@ -46,7 +46,7 @@ static BOOLEAN AgxwJ813ReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *Val
  * deleting an absent value is harmless. */
 VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter)
 {
-    static const PCWSTR names[] = {L"J813DcpSessionArm", L"J813DcpProbeArm"};
+    static const PCWSTR names[] = {L"DcpSessionArm", L"DcpProbeArm"};
     OBJECT_ATTRIBUTES attributes;
     UNICODE_STRING subkey, value;
     HANDLE key = NULL, parameters = NULL;
@@ -286,7 +286,7 @@ Done:
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJ813UnifiedArm", &armValue))
             arms.unified_arm = armValue;
         armValue = 0;
-        if (AgxwJ813ReadParameter(Adapter->PhysicalDeviceObject, L"J813DcpSessionArm", &armValue))
+        if (AgxwJ813ReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionArm", &armValue))
             arms.dcp_session_arm = armValue;
         admitted = agxw_j813_admit(&arms, &admission) == AGXW_J813_MODE_FULL_NO_PRODUCER;
         agxw_j813_admission_v2_fill(&admission, status, count, &arms, &recordV2);

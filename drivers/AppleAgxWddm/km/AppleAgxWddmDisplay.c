@@ -26,9 +26,9 @@
 #include "AppleAgxWddmFlipSwitch.h"
 #include "agxw_j813_snapshot_copy.h"
 #include "agxw_j813_refill_origin.h"
-#if APPLE_DISPLAY_J813_SESSION
-#include "AppleDisplayJ813SessionPlatform.h"
-#include "AppleDcpIomfbH17gCore.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
+#include "AppleDcpIomfbV26Core.h"
 #endif
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
@@ -4794,7 +4794,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                             ? NULL
                             : surface,
                         TRUE);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
                     if (AppleDisplayJ813OwnerHdrCapable() &&
                         surface != NULL && surface->Handle != NULL &&
                         (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE ||
@@ -5576,7 +5576,7 @@ static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
         view.Height == Adapter->DisplayScanoutCaps.height &&
         (view.Format == D3DDDIFMT_A8R8G8B8 ||
          view.Format == D3DDDIFMT_X8R8G8B8
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
          || (AppleDisplayJ813OwnerHdrCapable() &&
              view.Format == D3DDDIFMT_A2R10G10B10)
 #endif
@@ -5595,7 +5595,7 @@ static BOOLEAN AgxwMpo3AttributesSupported(
         return FALSE;
     colorOk = (Attributes->ColorSpaceType ==
                D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (!colorOk && AppleDisplayJ813OwnerHdrCapable()) {
         colorOk =
             Attributes->ColorSpaceType ==
@@ -5926,7 +5926,7 @@ NTSTATUS AgxwControlModeBehavior(
                               (LONG)Args->Request.Value);
     Args->Satisfied.Value = 0u;
     Args->NotSatisfied.Value = Args->Request.Value;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerHdrCapable() && Args->Request.PrioritizeHDR) {
         Args->Satisfied.PrioritizeHDR = 1u;
         Args->NotSatisfied.PrioritizeHDR = 0u;
@@ -5967,7 +5967,7 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
         return STATUS_INVALID_PARAMETER;
     }
     Args->MonitorLinkInfo.Capabilities.Value = 0u;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerHdrCapable()) {
         Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
         Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;

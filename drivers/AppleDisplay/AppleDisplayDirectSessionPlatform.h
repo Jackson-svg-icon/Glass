@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef APPLE_DISPLAY_J813_SESSION_PLATFORM_H
-#define APPLE_DISPLAY_J813_SESSION_PLATFORM_H
+#ifndef APPLE_DISPLAY_DIRECT_SESSION_PLATFORM_H
+#define APPLE_DISPLAY_DIRECT_SESSION_PLATFORM_H
 
 #include <ntddk.h>
 
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 #include "AppleDisplayGpuInterface.h"
 
 /*
@@ -12,15 +12,15 @@
  * sleep: blank, hold, restore of iBoot's scanout), kernel side. Failure
  * model: tests/J813-GATE-FAILURE-MODEL.md.
  *
- * Called by AppleDisplayJ813PlatformProbeStart at PASSIVE_LEVEL after the
+ * Called by AppleDisplayDirectPlatformProbeStart at PASSIVE_LEVEL after the
  * arm was consumed and the read-only probe ran (Probe is its result). Maps
  * the DCP registers and the three inherited DART roots, runs the portable
  * session core with spin polling, watches the mailbox for 2 s, writes
- * REG_BINARY AppleDisplayJ813SessionV1 to the device key and returns a
+ * REG_BINARY AppleDisplayDirectSessionV1 to the device key and returns a
  * failure status for StartDevice, so BasicDisplay keeps the panel. Memory
  * the DCP was given is never freed; the DCP is left adopted until reboot.
  *
- * Compiled only into AppleDisplay.sys (APPLE_DISPLAY_J813_SESSION).
+ * Compiled only into AppleDisplay.sys (APPLE_DISPLAY_DIRECT_SESSION).
  */
 NTSTATUS AppleDisplayJ813SessionGateRun(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
@@ -33,14 +33,14 @@ NTSTATUS AppleDisplayJ813SessionGateRunEx(
 /*
  * Gate 6 ('D13G'): the panel owner. Same start as 5c, then the session
  * lives on: a system thread services the mailbox every 2 ms and rewrites
- * AppleDisplayJ813SessionV1 and AppleDisplayJ813OwnerV1 every 10 s and after
+ * AppleDisplayDirectSessionV1 and AppleDisplayDirectOwnerV1 every 10 s and after
  * every power change. STATUS_SUCCESS means the DCP is up and StartDevice
  * may continue on the POST-only path; on failure everything is recorded and
  * StartDevice must fail. Failure model items 26-36.
  */
 /*
  * Arm 'D13L' (failure model item 74): copy the DCP's crashlog into REG_BINARY
- * AppleDisplayJ813CrashlogV1, read-only, adopting nothing (no RTKit, no DCP
+ * AppleDisplayDirectCrashlogV1, read-only, adopting nothing (no RTKit, no DCP
  * call, no mailbox write). Probe is this start's read-only probe; only a
  * range inside one of its walked sid-23 runs, outside OS RAM, is mapped.
  * The record (v2, items 80-86) also holds the 'CLGH' layout found, a second
@@ -50,9 +50,9 @@ NTSTATUS AppleDisplayJ813SessionGateRunEx(
 /* Read-only administrator COLLECT; every destructive experiment mode refused. */
 VOID AppleDisplayJ813OwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
                                   _In_ ULONG Size);
-#if APPLE_DISPLAY_J813_BURST
+#if APPLE_DISPLAY_DIRECT_BURST
 /*
- * Range build, item 6 (experiment version only). J813DcpBurstEnable = 1 was
+ * Range build, item 6 (experiment version only). DcpBurstEnable = 1 was
  * consumed at this StartDevice: the owner started next may run the burst.
  */
 VOID AppleDisplayJ813SetBurstArmed(_In_ BOOLEAN Armed);

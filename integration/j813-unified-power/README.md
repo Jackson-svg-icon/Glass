@@ -2,7 +2,7 @@
 
 Host workflow, offline. `run.py --out DIR` extracts the actual bodies listed
 in its docstring from this tree, compiles them with `e2e.c` (clang, ASan and
-UBSan, `APPLE_DISPLAY_J813_SESSION=1`) and writes `DIR/result.json`: the
+UBSan, `APPLE_DISPLAY_DIRECT_SESSION=1`) and writes `DIR/result.json`: the
 cases, the source checks that pin the mirrored preflight lines, the mutants
 and the sha256 of every input. `--before-m1` records a tree before the M1
 change (every case outside M1 passes; the M1 cases' failures are listed).

@@ -78,7 +78,7 @@ def flows(o):
         # repaired on codex/j813-harness-repair and merged (9e7978a).
         "agxw-host": ["sh", W / "drivers/AppleAgxWddm/tests/run-host-tests.sh", "--out", o / "agxw-host", "--m1n1-git", M1N1],
         # 29th, from 0.20.3.0 (design A0, harness entry H-U3): the J813 owner's record writes and their key flushes
-        # (AppleDisplayJ813SessionPlatform.c), which no other workflow reaches.
+        # (AppleDisplayDirectSessionPlatform.c), which no other workflow reaches.
         "record-flush": ["python3", I / "j813-display-record-flush/run.py", "--out", o / "record-flush"],
     }
 

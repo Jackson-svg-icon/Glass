@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "AppleDisplayJ813DmmCore.h"
+#include "AppleDisplayDirectDmmCore.h"
 
 #include <string.h>
 

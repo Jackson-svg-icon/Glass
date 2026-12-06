@@ -231,7 +231,7 @@ def main():
     inputs = [build_kmd.R / r for r in rels] + [H / n for n in ('run-present-recopy.py', 'build_kmd.py', 'slicer.py',
                                                                 'shim.h', 'model-kmd.c', 'dcp-model.c', 'dcp-model.h',
                                                                 'present-e2e.c')]
-    inputs += build_kmd.display_cores() + [build_kmd.R / 'drivers/AppleDisplay/tests/AppleDisplayJ813SessionCoreTests.c']
+    inputs += build_kmd.display_cores() + [build_kmd.R / 'drivers/AppleDisplay/tests/AppleDisplayDirectSessionCoreTests.c']
     inputs += [ORIGIN_DECODER]
     before = {str(p): pin(p) for p in inputs}
     head = subprocess.run(['git', '-C', str(build_kmd.R), 'rev-parse', 'HEAD'], capture_output=True, text=True,

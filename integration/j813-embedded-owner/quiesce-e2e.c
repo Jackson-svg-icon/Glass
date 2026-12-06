@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Reuse the complete owning DCP/DART fixture; no duplicated protocol model. */
 #define main original_session_main
-#include "AppleDisplayJ813SessionCoreTests.c"
+#include "AppleDisplayDirectSessionCoreTests.c"
 #undef main
 
 /* Actual platform orchestration over the same real core/session fixture.

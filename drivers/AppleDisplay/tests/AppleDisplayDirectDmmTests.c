@@ -20,7 +20,7 @@
  * only as good as those rows; the commit itself is proven by the step-2
  * hardware gate.
  */
-#include "../AppleDisplayJ813DmmCore.h"
+#include "../AppleDisplayDirectDmmCore.h"
 
 #include <stdio.h>
 #include <stdlib.h>

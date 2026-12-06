@@ -5,7 +5,7 @@
 #include "agxw_j813_noprod.h"
 #include <string.h>
 
-/* The display core's SessionArms[] (AppleDisplayJ813Platform.c), by value:
+/* The display core's SessionArms[] (AppleDisplayDirectPlatform.c), by value:
  * 'D13B' 'D13C' 'D13D' 'D13G' 'D13H' 'D13I' 'D13L'. full-start-run.py checks
  * these values against the display core's list. */
 static const uint32_t dcp_session_arms[] = {

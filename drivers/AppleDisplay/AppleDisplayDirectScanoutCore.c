@@ -2,7 +2,7 @@
 #ifdef _KERNEL_MODE
 #include <ntddk.h>
 #endif
-#include "AppleDisplayJ813ScanoutCore.h"
+#include "AppleDisplayDirectScanoutCore.h"
 #include <string.h>
 #define PAGE ASI_J813_SESSION_PAGE_SIZE
 #define WINDOW ((uint64_t)NTASI_DART_HANDOFF_TABLE_ENTRIES * PAGE)

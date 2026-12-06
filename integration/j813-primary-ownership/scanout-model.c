@@ -6,7 +6,7 @@
  * DCP's page and byte validation of every external surface are the same code
  * the display workflows run. Only the caller below is new. */
 #define main apple_display_session_tests_main
-#include "tests/AppleDisplayJ813SessionCoreTests.c"
+#include "tests/AppleDisplayDirectSessionCoreTests.c"
 #undef main
 #include "scanout-model.h"
 

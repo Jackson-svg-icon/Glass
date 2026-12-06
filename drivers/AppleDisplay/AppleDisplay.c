@@ -25,12 +25,12 @@
 
 #include "AppleDisplay.h"
 #include "AppleDisplayCursorCore.h"
-#include "AppleDisplayJ813Platform.h"
-#if APPLE_DISPLAY_J813_SESSION
-#include "AppleDisplayJ813SessionPlatform.h"
-#include "AppleDisplayJ813SessionCore.h" /* ASI_J813_BURST_* */
+#include "AppleDisplayDirectPlatform.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
+#include "AppleDisplayDirectSessionCore.h" /* ASI_J813_BURST_* */
 /* J813 gate 7: brightness goes through the panel owner, not the J414s DAC. */
-#define APPLE_DISPLAY_J813_BRIGHTNESS() AppleDisplayJ813OwnerBrightnessEnabled()
+#define APPLE_DISPLAY_DIRECT_BRIGHTNESS() AppleDisplayJ813OwnerBrightnessEnabled()
 static VOID AppleDisplayJ813Attach(_In_ PAPPLE_DISPLAY_DEVICE Device);
 /* A normalized inventory is reversible until the first platform entry. Once
  * the probe/session can have touched firmware, this owner is retained for the
@@ -92,7 +92,7 @@ static NTSTATUS AppleDisplayJ813EmbeddedRemoveComplete(PAPPLE_DISPLAY_DEVICE Dev
 }
 
 #else
-#define APPLE_DISPLAY_J813_BRIGHTNESS() FALSE
+#define APPLE_DISPLAY_DIRECT_BRIGHTNESS() FALSE
 #endif
 #include "AppleDisplayTransactionCore.h"
 #if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
@@ -628,7 +628,7 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
     }
     if (!asi_disp_fb_is_j414s_native(Info->Width, Info->Height,
                                        Info->Pitch)
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         /* J813 / J516c gate 6: board native framebuffer. */
         && !(AppleDisplayJ813OwnerActive() &&
              (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
@@ -1112,13 +1112,13 @@ static NTSTATUS AppleDisplayBrightnessApplyDesiredLocked(
     NTSTATUS Status;
 
     if (!Device->Started || Device->ScanoutQuiescing ||
-        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_J813_BRIGHTNESS()) ||
+        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_DIRECT_BRIGHTNESS()) ||
         !Device->BrightnessInterfaceEnabled) {
         return STATUS_DEVICE_NOT_READY;
     }
     AppleDisplayBrightnessMarkPendingLocked(Device);
-#if APPLE_DISPLAY_J813_SESSION
-    if (APPLE_DISPLAY_J813_BRIGHTNESS()) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+    if (APPLE_DISPLAY_DIRECT_BRIGHTNESS()) {
         /* Gate 7 items 38-40: a brightness swap, or remembered while the
          * panel is off. Clear the J414s Rtkit pending mirror so
          * RecordAccepted advances AppliedBrightnessNits/Percent truthfully. */
@@ -1601,7 +1601,7 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
             Device->FullscreenPresentPending = TRUE;
         }
         Device->SourceVisible = TRUE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         if (AppleDisplayJ813OwnerActive())
             AppleDisplayJ813CursorSetSourceVisible(TRUE);
 #endif
@@ -1646,7 +1646,7 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
         asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     }
     Device->SourceVisible = FALSE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive())
         AppleDisplayJ813CursorSetSourceVisible(FALSE);
 #endif
@@ -1977,14 +1977,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         return Status;
     }
 
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Device == AppleDisplayJ813EmbeddedDevice) {
         BOOLEAN J813Handled = TRUE;
         /* Mark before entering any probe/session code, including failure
          * paths. OwnerActive()==FALSE does not prove that no MMIO occurred. */
         Status = AppleDisplayJ813EmbeddedEnter(Device);
         if (!NT_SUCCESS(Status)) return Status;
-        Status = AppleDisplayJ813PlatformProbeInventoryStart(
+        Status = AppleDisplayDirectPlatformProbeInventoryStart(
             Device->PhysicalDeviceObject, AppleDisplayJ813EmbeddedMemory,
             ASI_J813_RESOURCE_COUNT, &J813Handled);
         if (J813Handled || !NT_SUCCESS(Status)) return Status;
@@ -1996,7 +1996,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         /* J813 (ACPI\AURA8180) stage 1: the read-only DCP probe. It always
          * fails StartDevice before AcquirePostDisplayOwnership, so the J813
          * keeps BasicDisplay. See J813-H17G-PLAN.md. */
-        Status = AppleDisplayJ813PlatformProbeStart(
+        Status = AppleDisplayDirectPlatformProbeStart(
             Device->PhysicalDeviceObject,
             Device->DeviceInfo.TranslatedResourceList, &J813Handled);
         if (J813Handled) {
@@ -2006,7 +2006,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             return Status;
         }
     }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive()) {
         /* J813 gate 6 owns the DCP: no J414s resource parsing and no second
          * RTKit boot; continue on the resourceless inherited-framebuffer
@@ -2536,7 +2536,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * panel to 120 Hz via A500/A463. */
     {
         BOOLEAN J516cOwner = FALSE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoardPre =
             AppleDisplayJ813OwnerBoard();
         if (OwnerBoardPre != NULL &&
@@ -2545,7 +2545,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         }
 #endif
         if (J516cOwner) {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
             RefreshHz = Fixed120Enabled ? AppleDisplayJ813OwnerRefreshHz() : 60u;
 #else
             RefreshHz = 60u;
@@ -2580,7 +2580,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         uint32_t PanelWidthMm = ASI_DISP_J414S_WIDTH_MM;
         uint32_t PanelHeightMm = ASI_DISP_J414S_HEIGHT_MM;
         int EdidRc;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoard =
             AppleDisplayJ813OwnerBoard();
         if (OwnerBoard != NULL &&
@@ -2626,7 +2626,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                        : Status;
         }
         if (
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
             /* J813 / J516c gate 6: the raster of its own geometry. */
             ((OwnerBoard != NULL &&
               OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
@@ -2656,7 +2656,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     }
     Device->ActiveRefreshMilliHz = RefreshHz * 1000u;
     Device->ActiveRefreshHz = RefreshHz;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     Device->ActiveDcpTimingFps16_16 =
         TakeoverActive
             ? Device->DcpPlatform.Rtkit.SelectedTimingFps16_16
@@ -2736,19 +2736,19 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * re-checks DcpepReady/IbootReady/PanelPowered itself and caches when the
      * firmware epoch is down. */
     Device->BrightnessInterfaceEnabled =
-        (TakeoverActive || APPLE_DISPLAY_J813_BRIGHTNESS()) &&
+        (TakeoverActive || APPLE_DISPLAY_DIRECT_BRIGHTNESS()) &&
         BrightnessV1Enabled;
     if (Device->BrightnessInterfaceEnabled)
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
     AppleDisplayInterfaceOpenAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     /* J813 gate 7 (item 37): show the buffer Windows draws into through the
      * DCP, in place of iBoot's scanout that Aura copies it to. PASSIVE, no
      * AppleDisplay lock held; a failure keeps iBoot's scanout. */
     AppleDisplayJ813Attach(Device);
-    if (APPLE_DISPLAY_J813_BRIGHTNESS()) {
+    if (APPLE_DISPLAY_DIRECT_BRIGHTNESS()) {
         ULONG LiveNits = AppleDisplayJ813OwnerGetBrightness();
         if (LiveNits >= ASI_DISP_BRIGHTNESS_MIN_NITS &&
             LiveNits <= Device->BrightnessMaximumNits) {
@@ -2862,7 +2862,7 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     Status = AppleDisplayJ813OwnerTryStop();
     if (!NT_SUCCESS(Status))
         return Status;
@@ -2954,7 +2954,7 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     Status = AppleDisplayJ813OwnerTryStop();
     if (!NT_SUCCESS(Status))
         return Status;
@@ -3020,7 +3020,7 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
 
         if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             return STATUS_INVALID_DEVICE_STATE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         Status = AppleDisplayJ813EmbeddedRemoveBegin(Device);
         if (!NT_SUCCESS(Status))
             return Status;
@@ -3078,7 +3078,7 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
         AppleDisplayUnmapFrameBuffer(Device);
         if (!AppleDisplayReleaseAsyncOwner(Device))
             return STATUS_DEVICE_BUSY;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         Status = AppleDisplayJ813EmbeddedRemoveComplete(Device);
         if (!NT_SUCCESS(Status))
             return Status;
@@ -3372,8 +3372,8 @@ static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
     Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
-#if APPLE_DISPLAY_J813_SESSION
-#include "AppleDisplayJ813DmmCore.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectDmmCore.h"
 C_ASSERT(ASI_DISP_SIGNAL_NOTSPECIFIED == D3DKMDT_FREQUENCY_NOTSPECIFIED);
 C_ASSERT(ASI_DISP_SIGNAL_NOTSPECIFIED == D3DKMDT_DIMENSION_NOTSPECIFIED);
 C_ASSERT(ASI_DISP_J813_DMM_PUBLISHES_EDID == 1); /* QueryDeviceDescriptor */
@@ -3386,7 +3386,7 @@ C_ASSERT(ASI_DISP_J813_DMM_PUBLISHES_EDID == 1); /* QueryDeviceDescriptor */
  * J414s standalone path keeps the explicit signal (no J813 owner).
  *
  * The full-WDDM2 AppleAgxWddm build compiles this file too (as the embedded
- * library, with APPLE_DISPLAY_J813_SESSION defined since 53bee1e). Full
+ * library, with APPLE_DISPLAY_DIRECT_SESSION defined since 53bee1e). Full
  * WDDM2 rejects the NOTSPECIFIED target (AppleAgxWddm 0.1.155) and accepts
  * and commits the explicit one (0.1.221+), so there this predicate is FALSE
  * and every site that reads it publishes or expects the explicit signal: the
@@ -3438,7 +3438,7 @@ static VOID AppleDisplayJ813FillDmmSignalInfo(
 /* Gate 8 ('D13I', failure model items 55-67): the second scanout buffer,
  * write-combined, 16-KiB aligned for the DART, below the DCP's 42-bit DMA
  * limit, kept for the boot (item 65). NULL: gate 7's single buffer. */
-#define APPLE_DISPLAY_J813_DART_PAGE 0x4000u
+#define APPLE_DISPLAY_DIRECT_DART_PAGE 0x4000u
 static PUCHAR AppleDisplayJ813BackVa;
 
 /* Gate 7 and 8 attach (items 37, 61, 69, 70). Gate 8 first allocates the
@@ -3455,20 +3455,20 @@ static VOID AppleDisplayJ813Attach(_In_ PAPPLE_DISPLAY_DEVICE Device)
     if (AppleDisplayJ813OwnerFlipArmed() && Device->FrameBuffer.base != NULL &&
         AppleDisplayJ813BackVa == NULL) {
         Length = ((SIZE_T)Device->FrameBuffer.stride * Device->FrameBuffer.height +
-                  APPLE_DISPLAY_J813_DART_PAGE - 1u) &
-                 ~(SIZE_T)(APPLE_DISPLAY_J813_DART_PAGE - 1u);
+                  APPLE_DISPLAY_DIRECT_DART_PAGE - 1u) &
+                 ~(SIZE_T)(APPLE_DISPLAY_DIRECT_DART_PAGE - 1u);
         Lowest.QuadPart = 0;
         Highest.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
         Boundary.QuadPart = 0;
         Raw = MmAllocateContiguousMemorySpecifyCache(
-            Length + APPLE_DISPLAY_J813_DART_PAGE - 1u, Lowest, Highest,
+            Length + APPLE_DISPLAY_DIRECT_DART_PAGE - 1u, Lowest, Highest,
             Boundary, MmWriteCombined);
         if (Raw != NULL) {
             Physical = MmGetPhysicalAddress(Raw);
-            Skip = (SIZE_T)((APPLE_DISPLAY_J813_DART_PAGE -
+            Skip = (SIZE_T)((APPLE_DISPLAY_DIRECT_DART_PAGE -
                              ((ULONG64)Physical.QuadPart &
-                              (APPLE_DISPLAY_J813_DART_PAGE - 1u))) &
-                            (APPLE_DISPLAY_J813_DART_PAGE - 1u));
+                              (APPLE_DISPLAY_DIRECT_DART_PAGE - 1u))) &
+                            (APPLE_DISPLAY_DIRECT_DART_PAGE - 1u));
             Aligned.QuadPart = Physical.QuadPart + (LONGLONG)Skip;
             (VOID)AppleDisplayJ813OwnerAttachSurfaces(
                 Device->PostDisplayInfo.PhysicAddress, Aligned,
@@ -4558,7 +4558,7 @@ static NTSTATUS AppleDisplayAddSingleTargetMode(
 
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         /* J813: the sample-shaped mode is the "NOTSPECIFIED" slot; the
          * explicit one was not attempted. */
         if (AppleDisplayJ813DmmDisplayOnly()) {
@@ -5574,7 +5574,7 @@ static NTSTATUS AppleDisplayRecommendMonitorModesInner(
     }
     Interface = pRecommendMonitorModes->pMonitorSourceModeSetInterface;
 
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     /* J813 (item 49): the EDID's DTD is explicit and can never equal the
      * display-only target, so recommend the KMDOD sample's monitor mode
      * (AddSingleMonitorMode: driver origin, preferred, sRGB, 8 bits per
@@ -6044,7 +6044,7 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
     _In_ const HANDLE hAdapter,
     _In_ const DXGKARG_PRESENT_DISPLAYONLY *pPresentDisplayOnly)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813ScanoutExclusive())
         return STATUS_DEVICE_BUSY;
 #endif
@@ -6135,7 +6135,7 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
                    : D3DKMDT_VPPR_IDENTITY;
     CoreRotation = AppleDisplayCoreRotation(Rotation);
     FullscreenPresent = Device->FullscreenPresentPending;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813BackVa != NULL &&
         CoreRotation == ASI_DISP_ROTATE_IDENTITY) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
@@ -6305,7 +6305,7 @@ static NTSTATUS AppleDisplaySystemDisplayEnable(
     _In_ PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags, _Out_ UINT *Width,
     _Out_ UINT *Height, _Out_ D3DDDIFORMAT *ColorFormat)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813ScanoutExclusive())
         return STATUS_UNSUCCESSFUL;
 #endif
@@ -6350,7 +6350,7 @@ static VOID AppleDisplaySystemDisplayWrite(_In_ PVOID MiniportDeviceContext,
                                            _In_ UINT SourceStride,
                                            _In_ UINT PositionX, _In_ UINT PositionY)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813ScanoutExclusive())
         return ;
 #endif
@@ -7609,7 +7609,7 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_SUCCESS;
     }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive()) {
         /* J813 gate 6: the internal panel's monitor power blanks and
          * restores it through the DCP; adapter power leaves the DCP alone
@@ -7924,7 +7924,7 @@ Exit:
             Device, L"AgxDiagRefreshResumeStatus", (ULONG)Status, TRUE);
     }
     AppleDisplayDrainPresentCallbacks(Device);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive())
         AppleDisplayJ813OwnerDeliverPending();
 #endif
@@ -7956,7 +7956,7 @@ NTSTATUS AppleDisplayBeginScanoutQuiesce(
         AppleDisplayDrainPresentCallbacks(Device);
         return STATUS_SUCCESS;
     }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813ScanoutSelected()) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         QuiesceStatus = AppleDisplayJ813OwnerQuiesce();
@@ -8007,7 +8007,7 @@ static VOID AppleDisplayResetDevice(_In_ const PVOID MiniportDeviceContext)
 
 static VOID AppleDisplayUnload(VOID)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     AppleDisplayJ813OwnerStop(); /* item 27: never leave the thread behind */
 #endif
 }
@@ -8189,7 +8189,7 @@ static NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->RuntimeTelemetry.brightness_set_calls++;
     if (!Device->Started || Device->ScanoutQuiescing ||
-        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_J813_BRIGHTNESS()) ||
+        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_DIRECT_BRIGHTNESS()) ||
         !Device->BrightnessInterfaceEnabled) {
         Status = STATUS_DEVICE_NOT_READY;
     } else {
@@ -8197,7 +8197,7 @@ static NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
         Device->DesiredBrightnessNits = Nits;
         Device->DesiredBrightnessDac = Dac;
         AppleDisplayBrightnessMarkPendingLocked(Device);
-        if (APPLE_DISPLAY_J813_BRIGHTNESS() ||
+        if (APPLE_DISPLAY_DIRECT_BRIGHTNESS() ||
             (Device->DcpPlatform.Rtkit.DcpepReady &&
              Device->DcpPlatform.Rtkit.IbootReady &&
              Device->DcpPlatform.Rtkit.PanelPowered &&
@@ -8217,7 +8217,7 @@ static NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
         APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
     AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive())
         AppleDisplayJ813OwnerDeliverPending();
 #endif
@@ -8312,7 +8312,7 @@ static NTSTATUS AppleDisplayBrightnessApplyNitsLocked(
         return STATUS_INVALID_PARAMETER;
     }
     if (!Device->Started || Device->ScanoutQuiescing ||
-        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_J813_BRIGHTNESS()) ||
+        (!Device->DcpTakeoverActive && !APPLE_DISPLAY_DIRECT_BRIGHTNESS()) ||
         !Device->BrightnessInterfaceEnabled) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -8320,7 +8320,7 @@ static NTSTATUS AppleDisplayBrightnessApplyNitsLocked(
     Device->DesiredBrightnessNits = Nits;
     Device->DesiredBrightnessDac = Dac;
     AppleDisplayBrightnessMarkPendingLocked(Device);
-    if (APPLE_DISPLAY_J813_BRIGHTNESS() ||
+    if (APPLE_DISPLAY_DIRECT_BRIGHTNESS() ||
         (Device->DcpPlatform.Rtkit.DcpepReady &&
          Device->DcpPlatform.Rtkit.IbootReady &&
          Device->DcpPlatform.Rtkit.PanelPowered &&
@@ -8354,7 +8354,7 @@ static NTSTATUS AppleDisplayBrightnessRecord(
         APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
     AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive())
         AppleDisplayJ813OwnerDeliverPending();
 #endif
@@ -8831,7 +8831,7 @@ static NTSTATUS AppleDisplayMapScanoutV3(
     _Out_ APPLE_DISPLAY_SCANOUT_HANDLE *OutHandle,
     _Out_ uint64_t *OutDva)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Context != NULL && AppleDisplayJ813ScanoutSelected())
         return AppleDisplayJ813ScanoutMap(PhysicalPageAddresses, PageCount, Width, Height, Stride, Format, OutHandle, OutDva);
 #endif
@@ -9033,7 +9033,7 @@ static VOID AppleDisplayProbeSwapCompletion(
 static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     _In_ PVOID Context, _Out_ struct apple_display_scanout_caps_v3 *OutCaps)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Context != NULL && AppleDisplayJ813ScanoutSelected())
         return AppleDisplayJ813ScanoutCaps(OutCaps);
 #endif
@@ -9149,7 +9149,7 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
     _In_ PVOID Context, _In_opt_ APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     _Out_ uint32_t *OutSwapId)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Context != NULL && AppleDisplayJ813ScanoutSelected())
         return AppleDisplayJ813ScanoutPresent(Handle, OutSwapId);
 #endif
@@ -9288,7 +9288,7 @@ static NTSTATUS AppleDisplayRegisterPresentCompletion(
     _In_opt_ APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK Callback,
     _In_opt_ PVOID CallbackContext)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Context != NULL && AppleDisplayJ813ScanoutSelected())
         return AppleDisplayJ813ScanoutRegister(Callback, CallbackContext);
 #endif
@@ -9324,7 +9324,7 @@ static NTSTATUS AppleDisplayQuerySurfaceRetired(
     _In_ PVOID Context, _In_ APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     _Out_ uint32_t *OutRetired)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Context != NULL && AppleDisplayJ813ScanoutSelected())
         return AppleDisplayJ813ScanoutRetired(Handle, OutRetired);
 #endif
@@ -9368,7 +9368,7 @@ static NTSTATUS AppleDisplayQuerySurfaceRetired(
 static NTSTATUS AppleDisplayUnmapScanout(
     _In_ PVOID Context, _In_ APPLE_DISPLAY_SCANOUT_HANDLE Handle)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Context != NULL && AppleDisplayJ813ScanoutSelected())
         return AppleDisplayJ813ScanoutUnmap(Handle);
 #endif
@@ -9733,7 +9733,7 @@ static NTSTATUS AppleDisplaySetPointerPosition(
     }
     if (!Policy.apply)
         return STATUS_SUCCESS;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive()) {
         return AppleDisplayJ813CursorSetPosition(
             pSetPointerPosition->X, pSetPointerPosition->Y,
@@ -10043,7 +10043,7 @@ static NTSTATUS AppleDisplaySetPointerShape(
         return STATUS_NOT_SUPPORTED;
     if (!Device->Committed)
         return STATUS_SUCCESS;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive()) {
         return AppleDisplayJ813CursorSetShape(
             pSetPointerShape->pPixels, pSetPointerShape->Width,
@@ -10240,7 +10240,7 @@ static NTSTATUS AppleDisplayEscape(_In_ const HANDLE hAdapter,
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     /* Range build, item 6: exactly one fixed-size input, "J8BU" first.
      * Every other input falls through to the code below unchanged. */
     if (pEscape->PrivateDriverDataSize == ASI_J813_BURST_IO_SIZE) {
@@ -10252,7 +10252,7 @@ static NTSTATUS AppleDisplayEscape(_In_ const HANDLE hAdapter,
             return GetExceptionCode();
         }
         if (*(UNALIGNED ULONG *)Io == ASI_J813_BURST_MAGIC) {
-#if APPLE_DISPLAY_J813_BURST
+#if APPLE_DISPLAY_DIRECT_BURST
             AppleDisplayJ813OwnerBurst(Io, sizeof(Io));
 #else
             AppleDisplayJ813OwnerCollect(Io, sizeof(Io));
@@ -10364,7 +10364,7 @@ NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(
 NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(
     PAPPLE_DISPLAY_DEVICE Device, const struct asi_j813_range *Memory, SIZE_T Count)
 {
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     struct asi_j813_range Normalized[ASI_J813_RESOURCE_COUNT];
     const struct asi_dcp_board_config *Board;
     if (Device == NULL || Device->Started || Device->EmbeddedResourceInventoryReady ||
@@ -10405,7 +10405,7 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
     size_t interrupt_count;
     size_t index;
 
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Device == AppleDisplayJ813EmbeddedDevice) return STATUS_INVALID_DEVICE_STATE;
 #endif
     if (Device == NULL || Inventory == NULL || Device->Started) {
@@ -10545,7 +10545,7 @@ BOOLEAN AppleDisplayLibraryHardwareCursorReady(_In_ const PVOID Context)
 
     if (Device == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL)
         return FALSE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive())
         return AppleDisplayJ813CursorReady();
 #endif
@@ -10564,7 +10564,7 @@ BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context)
 
     if (Device == NULL)
         return FALSE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayJ813OwnerActive())
         return AppleDisplayJ813OwnerPanelOn();
 #endif

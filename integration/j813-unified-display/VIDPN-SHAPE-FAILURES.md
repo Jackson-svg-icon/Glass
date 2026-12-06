@@ -8,7 +8,7 @@ aligned to it). Workflow `vidpn-shape-run.py`; its OPTION constant selects
 the expectations of the commit it ships in.
 
 Evidence each item leans on (dxgkrnl cannot run on the host, so its rules are
-modelled one row per hardware observation, AppleDisplayJ813DmmTests.c:6-20):
+modelled one row per hardware observation, AppleDisplayDirectDmmTests.c:6-20):
 display-only + explicit target: STATUS_GRAPHICS_INVALID_FREQUENCY (J813 boot
 73, J414s 0.5.1.0); display-only + NOTSPECIFIED: accepted, commits
 (BasicDisplay on the J813; AppleDisplay 0.7.1.0 boots 84-86: target add 0,
@@ -48,7 +48,7 @@ VS5. DescribeAllocation reports a different refresh from the target.
      Case: AppleDisplayLibraryGetVSyncFrequency = the target's VSyncFreq
      (3342125/55704).
 VS6. The standalone display-only build changes. Check: AppleDisplay.c
-     preprocessed with the standalone flags (APPLE_DISPLAY_J813_SESSION=1,
+     preprocessed with the standalone flags (APPLE_DISPLAY_DIRECT_SESSION=1,
      no APPLE_DISPLAY_EMBEDDED_LIBRARY) is byte-identical before and after;
      the harness built without the embedded macro gives the same trace
      before and after, byte for byte (sample target accepted under the

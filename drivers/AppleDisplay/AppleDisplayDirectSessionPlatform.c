@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-#include "AppleDisplayJ813SessionPlatform.h"
-#include "AppleDisplayJ813SessionCore.h"
-#include "AppleDisplayJ813ScanoutCore.h"
+#include "AppleDisplayDirectSessionPlatform.h"
+#include "AppleDisplayDirectSessionCore.h"
+#include "AppleDisplayDirectScanoutCore.h"
 #include "AppleDisplayCursorCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
@@ -1071,7 +1071,7 @@ typedef struct _J813S_RUN {
     volatile LONG TimerFired;
     uint64_t LastVBlankUs;
     J813S_CURSOR_STATE Cursor;
-    /* Runtime IRQ & cursor telemetry (persisted to AppleDisplayJ813RuntimeStatsV1). */
+    /* Runtime IRQ & cursor telemetry (persisted to AppleDisplayDirectRuntimeStatsV1). */
     uint32_t D590IrqCount;
     uint32_t D590PollCount;
     uint32_t D590LastLatencyUs;
@@ -1309,7 +1309,7 @@ static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
                                           Data, Read, &Extra, Record,
                                           J813S_CRASHLOG_RECORD_MAX);
     Status = RecordSize != 0
-                 ? J813sWriteRecord(Pdo, L"AppleDisplayJ813CrashlogV1", Record,
+                 ? J813sWriteRecord(Pdo, L"AppleDisplayDirectCrashlogV1", Record,
                                     (ULONG)RecordSize, TRUE)
                  : STATUS_BUFFER_TOO_SMALL;
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
@@ -1348,8 +1348,8 @@ NTSTATUS AppleDisplayJ813CrashlogDump(
 static VOID J813sCaptureAfterCrash(struct _J813S_RUN *Run);
 
 static PJ813S_RUN J813sOwner; /* the one AURA8180 owner of this boot */
-#if APPLE_DISPLAY_J813_BURST
-static BOOLEAN J813sBurstArmed; /* J813DcpBurstEnable consumed at this start */
+#if APPLE_DISPLAY_DIRECT_BURST
+static BOOLEAN J813sBurstArmed; /* DcpBurstEnable consumed at this start */
 #endif
 
 static VOID J813sIrqWakeDpcRoutine(
@@ -2051,17 +2051,17 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     if (Platform == ASI_J813_GATE_OK) {
         Run->SessionUsed = TRUE;
         Gate->start_status = asi_j813_session_start(Run->Session);
-        if (Board->board_id == ASI_DCP_BOARD_J516C && Run->Pdo != NULL) {
+        if (Run->Session->client.timings.modes_seen > 0u && Run->Pdo != NULL) {
             HANDLE RegKey = NULL;
             if (NT_SUCCESS(IoOpenDeviceRegistryKey(
                     Run->Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE,
                     &RegKey)) &&
                 RegKey != NULL) {
                 static const PCWSTR Names[7] = {
-                    L"J516cTimingModesSeen",  L"J516cTimingComplete",
-                    L"J516cActiveRefreshHz",  L"J516cModeSwitchStatus",
-                    L"J516cModeSwitchRet",    L"J516cTimingModeId",
-                    L"J516cColorModeId"
+                    L"DcpTimingModesSeen",  L"DcpTimingComplete",
+                    L"DcpActiveRefreshHz",  L"DcpModeSwitchStatus",
+                    L"DcpModeSwitchRet",    L"DcpTimingModeId",
+                    L"DcpColorModeId"
                 };
                 ULONG Vals[7] = {
                     Run->Session->client.timings.modes_seen,
@@ -2133,14 +2133,14 @@ static NTSTATUS J813sWriteRecords(PJ813S_RUN Run, SIZE_T Size, BOOLEAN Flush)
     NTSTATUS Status;
 
     Status = Size != 0 ? J813sWriteRecord(Run->Pdo,
-                                          L"AppleDisplayJ813SessionV1",
+                                          L"AppleDisplayDirectSessionV1",
                                           Run->Record, (ULONG)Size, Flush)
                        : STATUS_BUFFER_TOO_SMALL;
     if (J813S_OWNER_ARM(Run->Arm)) {
-        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectOwnerV1",
                                Run->OwnerRecord, sizeof(Run->OwnerRecord),
                                Flush);
-        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813RuntimeStatsV1",
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectRuntimeStatsV1",
                                (const UCHAR *)&Run->RuntimeStats,
                                (ULONG)sizeof(Run->RuntimeStats), Flush);
     }
@@ -2262,13 +2262,13 @@ static VOID J813sRecordWriteWorker(PVOID Context)
     BOOLEAN Flush = Run->RecordWriteFlush;
 
     if (Size != 0 && Run->RecordWriteBuf != NULL)
-        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813SessionV1",
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectSessionV1",
                                Run->RecordWriteBuf, (ULONG)Size, Flush);
     if (J813S_OWNER_ARM(Run->Arm)) {
-        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectOwnerV1",
                                Run->OwnerWriteBuf,
                                sizeof(Run->OwnerWriteBuf), Flush);
-        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813RuntimeStatsV1",
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectRuntimeStatsV1",
                                (const UCHAR *)&Run->RuntimeStatsWriteBuf,
                                (ULONG)sizeof(Run->RuntimeStatsWriteBuf), Flush);
     }
@@ -2596,7 +2596,7 @@ NTSTATUS AppleDisplayJ813OwnerStartEx(
         J813sClose(Run);
         return STATUS_DEVICE_CONFIGURATION_ERROR; /* item 26 */
     }
-#if APPLE_DISPLAY_J813_BURST
+#if APPLE_DISPLAY_DIRECT_BURST
     Run->Owner.burst_enabled = J813sBurstArmed ? 1u : 0u;
     J813sBurstArmed = FALSE;
 #endif
@@ -2618,7 +2618,7 @@ NTSTATUS AppleDisplayJ813OwnerStart(
 /* ntifs.h only; exported by ntoskrnl. */
 NTKERNELAPI BOOLEAN SeTokenIsAdmin(_In_ PACCESS_TOKEN Token);
 
-#if APPLE_DISPLAY_J813_BURST
+#if APPLE_DISPLAY_DIRECT_BURST
 VOID AppleDisplayJ813SetBurstArmed(_In_ BOOLEAN Armed)
 {
     J813sBurstArmed = Armed;
@@ -2686,7 +2686,7 @@ VOID AppleDisplayJ813OwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
         if (Run->Session->dart_collect.status == 0 &&
             asi_j813_owner_record(&Run->Owner, Run->Gate, Run->Session,
                 Run->BurstRecord, sizeof(Run->BurstRecord)) != 0 &&
-            NT_SUCCESS(J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
+            NT_SUCCESS(J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectOwnerV1",
                 Run->BurstRecord, sizeof(Run->BurstRecord), TRUE)))
             Result = 0;
         else
@@ -2699,7 +2699,7 @@ out:
     *(UNALIGNED ULONG *)(Io + 0x20) = Sequence;
 }
 
-#if APPLE_DISPLAY_J813_BURST
+#if APPLE_DISPLAY_DIRECT_BURST
 VOID AppleDisplayJ813OwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
                                 _In_ ULONG Size)
 {
@@ -2727,7 +2727,7 @@ VOID AppleDisplayJ813OwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
      * registry write outside the lock. */
     if (asi_j813_owner_record(&Run->Owner, Run->Gate, Run->Session,
                               Run->BurstRecord, sizeof(Run->BurstRecord)) != 0)
-        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayDirectOwnerV1",
                                Run->BurstRecord, sizeof(Run->BurstRecord),
                                TRUE);
     J813sUnlock(Run);

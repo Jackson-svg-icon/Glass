@@ -72,7 +72,7 @@ static void bind(ALLOC *a)
         r->Lookup.PhysicalAddress = r->Backing.PhysicalPages[0];
     }
 }
-/* The simulated DCP's byte pattern (AppleDisplayJ813SessionCoreTests.c). */
+/* The simulated DCP's byte pattern (AppleDisplayDirectSessionCoreTests.c). */
 static uint32_t ext_word(uint32_t seed, uint32_t page, uint32_t word)
 {
     return seed ^ (page * 0x01010101u) ^ (word * 0x9e3779b9u);

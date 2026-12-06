@@ -6,14 +6,14 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdatomic.h>
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 #define _Inout_
 #define _In_
 #define VOID void
 #define TRUE true
 #define FALSE false
 #define PASSIVE_LEVEL 0
-#define APPLE_DISPLAY_J813_SESSION 1
+#define APPLE_DISPLAY_DIRECT_SESSION 1
 #define STATUS_SUCCESS 0
 #define STATUS_INVALID_DEVICE_STATE -1
 #define STATUS_DEVICE_CONFIGURATION_ERROR -2

@@ -90,8 +90,8 @@ static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a){return a&&a->J813UnifiedR
 static int AgxwSelectHardwareProfile(PAGXW_ADAPTER a){a->profile.uat.l0_bit=42;return effect(1,"profile");}
 static struct profile *AgxwHardwareProfile(PAGXW_ADAPTER a){return &a->profile;}
 static int agxw_start_policy_for_mode(int m,int*p){*p=m;return 0;}
-/* Registry arms (FP23-FP25): driver key AgxwJ813UnifiedArm, Parameters\J813DcpSessionArm and
- * Parameters\J813DcpProbeArm; 0 = absent. */
+/* Registry arms (FP23-FP25): driver key AgxwJ813UnifiedArm, Parameters\DcpSessionArm and
+ * Parameters\DcpProbeArm; 0 = absent. */
 static uint32_t reg_unified,reg_session,reg_probe;
 #define AGXW_G17_STATUS_NOT_ARMED STATUS_DEVICE_NOT_READY
 #define AGXW_G17_STATUS_ARM_STUCK STATUS_ACCESS_DENIED

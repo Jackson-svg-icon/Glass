@@ -18,12 +18,12 @@ AgxwTdrTransientOwnerMask, AgxwQuiesceGpuDmaFailStop, AgxwSetPowerState;
 AppleAgxWddm.h AgxwIsJ813UnifiedOwner, AgxwNoteFirmwareDownAt, the KMD wait
 helpers; AppleAgxWddmG17.c AgxwG17ConsumeUnifiedArm, AgxwG17SessionStopRetained
 and the arm statuses; agxw_g17_boot.c's retained stop; AppleDisplay.c (built
-with APPLE_DISPLAY_J813_SESSION=1 as build-macos.sh builds it) the J813
+with APPLE_DISPLAY_DIRECT_SESSION=1 as build-macos.sh builds it) the J813
 embedded claim statics, AppleDisplayJ813EmbeddedRemoveBegin/Complete,
 AppleDisplayRemoveDeviceCommon, AppleDisplayLibraryRemoveEmbedded,
 AppleDisplayLibrarySetJ813ResourceInventory, AppleDisplaySetPowerState;
-AppleDisplayJ813SessionPlatform.c AppleDisplayJ813OwnerActive and
-AppleDisplayJ813OwnerSetPanelPower; AppleDisplayJ813Core.c's window table and
+AppleDisplayDirectSessionPlatform.c AppleDisplayJ813OwnerActive and
+AppleDisplayJ813OwnerSetPanelPower; AppleDisplayDirectCore.c's window table and
 asi_j813_resources_validate; AppleAgxWddmJ813.c AgxwJ813UnifiedPreflight with
 its identity, parameter and RAM-overlap helpers; the cores agxw_lifecycle.c,
 agxw_tdr_policy.c, agxw_j813_resources.c, agxw_j813_admission.c and
@@ -54,8 +54,8 @@ FILES = {"AppleAgxWddm.c": KM / "AppleAgxWddm.c", "AppleAgxWddm.h": KM / "AppleA
          "AppleAgxWddmG17.c": KM / "AppleAgxWddmG17.c",
          "AppleAgxWddmJ813.c": KM / "AppleAgxWddmJ813.c",
          "AppleDisplay.c": DISP / "AppleDisplay.c",
-         "AppleDisplayJ813Core.c": DISP / "AppleDisplayJ813Core.c",
-         "AppleDisplayJ813SessionPlatform.c": DISP / "AppleDisplayJ813SessionPlatform.c",
+         "AppleDisplayDirectCore.c": DISP / "AppleDisplayDirectCore.c",
+         "AppleDisplayDirectSessionPlatform.c": DISP / "AppleDisplayDirectSessionPlatform.c",
          "agxw_g17_boot.c": CORE / "agxw_g17_boot.c"}
 
 FAILED_START = ["failed_start_remove_" + s for s in ("arm_stuck", "marker", "pool", "gpu_boot",
@@ -169,7 +169,7 @@ MUTANTS = {
         SHUTDOWN),
     # M2: the owner's BUSY guard on a held external scanout gone: child D3 swaps.
     "m2_external_busy_gone": (
-        "AppleDisplayJ813SessionPlatform.c", "if (Run->External.active) {", "if (0) {",
+        "AppleDisplayDirectSessionPlatform.c", "if (Run->External.active) {", "if (0) {",
         SHUTDOWN + ["monitor_off_on"]),
     # M2: AppleDisplay's J813 owner branch gone: the owner never sees panel power.
     "m2_owner_branch_gone": (
@@ -219,15 +219,15 @@ def extract(src):
     parts += [nfd + "\n" + h.split(nfd, 1)[1].split("\n", 2)[1]]
     parts += [fn(h, n) for n in ("AgxwKmdWaitBegin", "AgxwKmdWaitExpired", "AgxwKmdWaitStep",
                                  "AgxwKmdWaitDone")]
-    parts += ["/* AppleDisplayJ813SessionPlatform.c */"]
-    parts += [fn(src["AppleDisplayJ813SessionPlatform.c"], n)
+    parts += ["/* AppleDisplayDirectSessionPlatform.c */"]
+    parts += [fn(src["AppleDisplayDirectSessionPlatform.c"], n)
               for n in ("AppleDisplayJ813OwnerActive", "AppleDisplayJ813OwnerSetPanelPower")]
     parts += ["/* AppleDisplay.c */"]
     i = d.index("static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;")
     parts += [d[i:d.index("};\n", i) + 3]]
-    core = src["AppleDisplayJ813Core.c"]
+    core = src["AppleDisplayDirectCore.c"]
     w = core.index("static const struct asi_j813_range j813_windows")
-    parts += ["/* AppleDisplayJ813Core.c */", core[w:core.index("};\n", w) + 3],
+    parts += ["/* AppleDisplayDirectCore.c */", core[w:core.index("};\n", w) + 3],
               fn(core, "asi_j813_resources_validate"), "/* AppleDisplay.c */"]
     parts += [fn(d, n) for n in ("AppleDisplayJ813EmbeddedRemoveBegin",
                                  "AppleDisplayJ813EmbeddedRemoveComplete",
@@ -337,7 +337,7 @@ def build_and_run(src, out):
     cmd = [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
            "-Wno-unused-parameter", "-Wno-unused-but-set-variable", "-Wno-unused-variable",
            "-Wno-unused-label", "-fsanitize=address,undefined", "-g",
-           "-DAPPLE_DISPLAY_J813_SESSION=1", "-I" + str(CORE), "-I" + str(DISP), "-I" + str(out),
+           "-DAPPLE_DISPLAY_DIRECT_SESSION=1", "-I" + str(CORE), "-I" + str(DISP), "-I" + str(out),
            "-I" + str(H),
            "-I" + str(R / "drivers/AppleAgxGpu/cores/agx-uat-core"),
            "-o", str(out / "workflow"), str(H / "e2e.c"), str(CORE / "agxw_lifecycle.c"),
@@ -378,7 +378,7 @@ def main():
         CORE / "agxw_tdr_policy.c", CORE / "agxw_tdr_policy.h", CORE / "agxw_kmd_wait.h",
         CORE / "agxw_j813_resources.c", CORE / "agxw_j813_resources.h",
         CORE / "agxw_j813_admission.c", CORE / "agxw_j813_admission.h",
-        CORE / "agxw_j813_noprod.c", CORE / "agxw_j813_noprod.h", DISP / "AppleDisplayJ813Core.h",
+        CORE / "agxw_j813_noprod.c", CORE / "agxw_j813_noprod.h", DISP / "AppleDisplayDirectCore.h",
         H / "e2e.c", H / "run.py", H / "README.md"]
     before = {str(p.relative_to(R)): pin(p) for p in inputs}
     result = build_and_run(src, out / "run")
@@ -436,7 +436,7 @@ def main():
                    "AgxwStartDevice's three-line FULL dispatch is mirrored (pinned in "
                    "source_checks); the preflight itself is actual, fed a modelled 16-entry "
                    "translated resource list built from the agxw_g17_boot.h and "
-                   "AppleDisplayJ813Core.h constants.",
+                   "AppleDisplayDirectCore.h constants.",
                    "The owner's swaps (asi_j813_session_blank / present_scanout) are recorded "
                    "at asi_j813_owner_panel_power, not run.",
                    "That PnP removes the device after a failed start and the restart runs "

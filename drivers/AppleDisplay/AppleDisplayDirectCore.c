@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 
 #include "../AppleDart/AppleDartCore.h"
 #include "../AppleDart/AppleDartInheritedLookupCore.h"

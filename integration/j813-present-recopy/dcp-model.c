@@ -8,7 +8,7 @@
  * their page list (up to two), and each present names the byte pattern the
  * DCP must find, so a stale slot is a DCP-side violation. */
 #define main apple_display_session_tests_main
-#include "tests/AppleDisplayJ813SessionCoreTests.c"
+#include "tests/AppleDisplayDirectSessionCoreTests.c"
 #undef main
 #include "dcp-model.h"
 

@@ -141,13 +141,13 @@ def main():
               k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddm.h', c / 'agxw_j813_cadence.c', c / 'agxw_j813_admission.h',
               c / 'agxw_profile.h', c / 'agxw_startmode.h', c / 'agxw_contract.h', d / 'AppleDisplayGpuInterface.h',
               d / 'AppleDisplayModeCore.c', d / 'AppleDisplayModeCore.h', d / 'AppleDisplay.c',
-              d / 'AppleDisplayJ813SessionCore.h']
+              d / 'AppleDisplayDirectSessionCore.h']
     before = {str(p): pin(p) for p in inputs}
     disp, hdr = (k / 'AppleAgxWddmDisplay.c').read_text(), (k / 'AppleAgxWddm.h').read_text()
     fields = generate(o, disp, hdr)
 
     # Facts the model does not run (FP21's two numbers come from one RefreshHz; FP22's cookie writers).
-    adisp, session_h = (d / 'AppleDisplay.c').read_text(), (d / 'AppleDisplayJ813SessionCore.h').read_text()
+    adisp, session_h = (d / 'AppleDisplay.c').read_text(), (d / 'AppleDisplayDirectSessionCore.h').read_text()
     writers = {}
     for p in sorted(k.glob('*.c')):
         t = p.read_text()

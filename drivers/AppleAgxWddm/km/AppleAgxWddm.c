@@ -13,8 +13,8 @@
 #include "AppleAgxWddm.h"
 #include "agxw_scheduler_notification.h"
 #include "agxw_tdr_policy.h"
-#if APPLE_DISPLAY_J813_SESSION
-#include "AppleDisplayJ813SessionPlatform.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
 #endif
 
 #define AGXW_MAILBOX_RING_TAG 'RMWA'
@@ -1529,7 +1529,7 @@ _Use_decl_annotations_
  * the G17 firmware instead of the G14 stages. A failure keeps everything:
  * firmware-visible memory is retained until reboot. */
 /* Stage E (FP23): once the unified arm has been consumed, a failed start
- * leaves no DCP arm set either (Parameters\J813DcpSessionArm/ProbeArm). */
+ * leaves no DCP arm set either (Parameters\DcpSessionArm/ProbeArm). */
 static VOID AgxwJ813StartFailedAfterArm(PAGXW_ADAPTER adapter, BOOLEAN Unified)
 {
     if (Unified)
@@ -1554,7 +1554,7 @@ static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
     ZwClose(key);
 }
 
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
 static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
 {
     if (Adapter == NULL)
@@ -1677,7 +1677,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             AgxwJ813StartFailedAfterArm(adapter, Unified);
             return status;
         }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         /* Pre-arm DCP mailbox DIRQL SPSC ring when ACPI exposes DCP IRQ
          * (J813: 3rd IRQ GSIV 779 -> AIC 779; J516c: 2nd IRQ GSIV 993 -> AIC 1032)
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
@@ -1800,7 +1800,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * handoff to runtime ISR->DPC->worker wakeups, draining any messages queued
      * during boot. */
     (VOID)InterlockedExchange(&adapter->G17IrqInBoot, 0);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (Unified && AgxwHasDcpInterrupt(adapter))
         AppleDisplayJ813IrqEnterRuntime();
 #endif
@@ -3593,7 +3593,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
         if (AgxwUsesG17Backend(adapter) && AgxwG17IrqRingHasPending(adapter)) {
             (void)AgxwCompletionWakeFromG17Irq(adapter);
         }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
         if (AgxwHasDcpInterrupt(adapter)) {
             AppleDisplayJ813DpcRoutine();
         }

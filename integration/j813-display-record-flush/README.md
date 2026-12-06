@@ -1,7 +1,7 @@
 # j813-display-record-flush: which J813 owner record writes flush the key
 
 This is harness entry H-U3 of the 0.20.3.0 design (A0). No other workflow
-reaches `AppleDisplayJ813SessionPlatform.c`'s record writes:
+reaches `AppleDisplayDirectSessionPlatform.c`'s record writes:
 `j813-unified-power` stubs `ZwFlushKey` and takes only two other functions.
 
 ```
@@ -12,7 +12,7 @@ reaches `AppleDisplayJ813SessionPlatform.c`'s record writes:
 `run.py` extracts the following from the source text and never rewrites it:
 - `J813sWriteRecord`, `J813sWriteRecords` and `J813sClampUs`;
 - the macros `J813S_OWNER_ARM` and `J813S_RECORD_PERIOD_US`;
-- the gate-arm constants from `AppleDisplayJ813SessionCore.h`;
+- the gate-arm constants from `AppleDisplayDirectSessionCore.h`;
 - the service thread's record block, from the `Dirty` exchange through
   `LastRecord = Now;`;
 - the record-write call expression of each other caller, taken from its own

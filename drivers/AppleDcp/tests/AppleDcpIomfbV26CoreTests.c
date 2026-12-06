@@ -5,7 +5,7 @@
  * driver runs (MIT option of iomfb_template.c, iomfb_h17p.c, plane.c at
  * e50ba38). They never use the codec's offsets or byte helpers.
  * Failure cases are listed in H17G-FAILURE-MODEL.md. */
-#include "../AppleDcpIomfbH17gCore.h"
+#include "../AppleDcpIomfbV26Core.h"
 #include "H17GLinuxReference.h"
 #include <stdio.h>
 #include <stdlib.h>

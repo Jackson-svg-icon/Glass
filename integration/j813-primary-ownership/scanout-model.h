@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Stage E (blocker 1): the DCP side of the standard-primary scanout E2E.
  * Implemented by scanout-model.c on the actual J813 session and scanout cores
- * with the AppleDisplay simulated DCP (tests/AppleDisplayJ813SessionCoreTests.c);
+ * with the AppleDisplay simulated DCP (tests/AppleDisplayDirectSessionCoreTests.c);
  * plain C types only, so the KMD side (standard-scanout-e2e.c) links against it
  * from its own Windows-modeled translation unit. */
 #ifndef SCANOUT_MODEL_H

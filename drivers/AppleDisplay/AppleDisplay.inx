@@ -50,21 +50,21 @@ Provider = %ProviderName%
 ; ADST v4. The standalone package still defaults DCP takeover off.
 ; 0.5.7.0: also binds ACPI\AURA8180, the J813 (Mac17,3) DCP device. On J813
 ; StartDevice only runs the one-shot read-only DCP probe (armed by
-; Parameters\J813DcpProbeArm = 0x44313350), records AppleDisplayJ813ProbeV1 in
+; Parameters\DcpProbeArm = 0x44313350), records AppleDisplayDirectProbeV1 in
 ; the device key and fails, so BasicDisplay keeps the panel.
-; 0.5.8.0: adds the one-shot J813 DCP session gates (Parameters\J813DcpSessionArm
+; 0.5.8.0: adds the one-shot J813 DCP session gates (Parameters\DcpSessionArm
 ; = 0x44313342 for 5b, RTKit only, or 0x44313343 for 5c, IOMFB start through
 ; A412). Each runs the probe first, adopts the DCP only if it is clean, records
-; AppleDisplayJ813SessionV1 and still fails StartDevice.
-; 0.5.9.0: adds gate 5d (J813DcpSessionArm = 0x44313344): the 5c start, then
+; AppleDisplayDirectSessionV1 and still fails StartDevice.
+; 0.5.9.0: adds gate 5d (DcpSessionArm = 0x44313344): the 5c start, then
 ; Linux's H17G blank (clear swap, 0 nits), a 5 s hold, and a restore present
 ; of iBoot's own X2R10G10B10 scanout (L10R) with the previous brightness.
-; 0.6.0.0: adds gate 6 (J813DcpSessionArm = 0x44313347): the DCP session
+; 0.6.0.0: adds gate 6 (DcpSessionArm = 0x44313347): the DCP session
 ; stays up and AppleDisplay starts on its POST-only path, owning the J813
 ; panel for the boot; the panel's monitor D3/D0 blanks and restores it.
 ; 0.6.1.0: gate 6 accepts the J813 framebuffer (2560x1664, stride 10240) and
 ; builds its timing from that geometry (boot 67 stopped at FRAMEBUFFER_MAP).
-; 0.7.0.0: adds gate 7 (J813DcpSessionArm = 0x44313348): the gate 6 owner
+; 0.7.0.0: adds gate 7 (DcpSessionArm = 0x44313348): the gate 6 owner
 ; also presents Windows' framebuffer through DCP swaps and takes Windows'
 ; brightness through the brightness interface.
 ; 0.7.1.0: while the J813 owner is active (arms 'D13G' and 'D13H') the
@@ -73,7 +73,7 @@ Provider = %ProviderName%
 ; the shape BasicDisplay commits with on the J813 with this same EDID. Boot 73
 ; (0.7.0.0): dxgkrnl rejected the explicit target with
 ; STATUS_GRAPHICS_INVALID_FREQUENCY, so no VidPN was committed.
-; 0.8.0.0: adds gate 8 (J813DcpSessionArm = 0x44313349, 'D13I'): gate 7 plus
+; 0.8.0.0: adds gate 8 (DcpSessionArm = 0x44313349, 'D13I'): gate 7 plus
 ; a second, driver-allocated scanout buffer. Presents are copied into the
 ; buffer the DCP is not showing and flipped in with a swap; the next present
 ; waits (bounded) for that swap's D590, so the panel never shows a buffer
@@ -93,7 +93,7 @@ Provider = %ProviderName%
 ; record keeps the crash time (item 72).
 ; 0.8.3.0: the DCP crashlog, read-only (items 74-76). Arm 'D13L' adopts
 ; nothing: it runs the read-only probe, then copies the crashlog the probe's
-; sid-23 walk locates (outside OS RAM) into AppleDisplayJ813CrashlogV1, with
+; sid-23 walk locates (outside OS RAM) into AppleDisplayDirectCrashlogV1, with
 ; a SHA-256, marked captured only if it parses as an RTKit crashlog. The
 ; owner (gates 6-8) does the same once after a recognised crash.
 ; 0.8.4.0 (items 73, 77-79): a swap call abandoned at its deadline is owed,
@@ -106,8 +106,8 @@ Provider = %ProviderName%
 ; v2.4 DART records, syslog lines and ep 0x20 records; every stream-0
 ; invalidate on disp0 in Linux's range form over the chunk just mapped
 ; (never the whole stream); read-only DART snapshots in owner record v6.
-; EXPERIMENT ONLY: the burst escape (J813DcpBurstEnable), compiled in by
-; APPLE_DISPLAY_J813_BURST=1; the next version compiles it out.
+; EXPERIMENT ONLY: the burst escape (DcpBurstEnable), compiled in by
+; APPLE_DISPLAY_DIRECT_BURST=1; the next version compiles it out.
 ; 0.8.6.0: smoothness telemetry, sid16 fault records; burst escape compiled out.
 ; 0.8.7.0: J813 v3 external scanout backend; no VSync or unified GPU registration.
 DriverVer = 11/10/2026,0.8.7.0

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Replay of the J813 read-only DCP probe against a scripted register file
  * and synthetic T8110 page tables. Cases follow J813-PROBE-FAILURE-MODEL.md. */
-#include "../AppleDisplayJ813Core.h"
+#include "../AppleDisplayDirectCore.h"
 #include "../../AppleDart/AppleDartCore.h"
 #include "../../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
