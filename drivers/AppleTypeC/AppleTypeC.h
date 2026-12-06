@@ -47,6 +47,32 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
 
+typedef struct _APPLE_TYPEC_SOC_PROFILE {
+    uint32_t    ChipId;
+    const char *Name;
+    /* SPMI controller register layout */
+    uint32_t    SpmiStatusOff;
+    uint32_t    SpmiCmdOff;
+    uint32_t    SpmiReplyOff;
+    uint32_t    SpmiRxEmptyMask;
+    uint32_t    SpmiTxEmptyMask;
+    uint8_t     SpmiBusCount;        /* 1 = nub-spmi-a0, 2 = nub-spmi-a0 + a1 */
+    /* PIPEHANDLER mux register layout & quirks */
+    uint32_t    PipeMuxClkMask;
+    uint32_t    PipeMuxClkShift;
+    uint32_t    PipeMuxDataMask;
+    uint32_t    PipeMuxReadbackMask;
+    uint32_t    PipeMuxUsb3Expected;
+    uint32_t    PipeMuxUsb4Expected;
+    BOOLEAN     ClearBootHold;
+    BOOLEAN     ParkPipeUnlocked;
+    BOOLEAN     WakeAndRcalAllModes;
+    BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
+    /* Per-port Ace3 HPM SPMI bus and USID mapping */
+    uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
+    uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];
+} APPLE_TYPEC_SOC_PROFILE, *PAPPLE_TYPEC_SOC_PROFILE;
+
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupts[2];
@@ -56,8 +82,8 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
 
-    /* Shared MMIO windows from ACPI\AURA8158 (J813) or ACPI\AURA6038 (J516c) */
-    volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (T6031 only) */
+    /* Shared MMIO windows from ACPI (\_SB.TYPC) */
+    volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
     ULONG             SpmiLen[2];
     volatile uint8_t *PmgrNubBase;
     ULONG             PmgrNubLen;
@@ -67,7 +93,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     ULONG             HandoffLen;
 
     BOOLEAN         HandoffValid;
-    BOOLEAN         IsT6031;
+    const APPLE_TYPEC_SOC_PROFILE *Profile;
     uint32_t        ChipId;
     uint32_t        BoardId;
     uint32_t        GuestPortMask;

@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleTypeC.sys - Apple Silicon (T8142 / J813 M5) USB-C PD (Ace3 over Gen 4 SPMI),
+ * AppleTypeC.sys - Multi-SoC Apple Silicon USB-C PD (Ace3 over SPMI),
  * ATCPHY (USB 2.0 / USB 3.0 5G / USB 3.1 Gen 2 10G / USB4 40G), and PIPEHANDLER driver.
  *
- * Binds ACPI\AURA8158 (\_SB.TYPC) published dynamically by Mu AuraJ813UsbDevices.c.
+ * Binds \_SB.TYPC (ACPI\AURA8158, ACPI\AURA6038, etc.) published dynamically by Mu.
  * Zero proprietary tunables are compiled into this driver: every ATCPHY/USB2/DWC3
  * tunable is loaded at runtime from Mu's CRC32-verified 'AUCT' EfiReservedMemoryType
  * handoff table extracted from live iBoot ADT.
  *
  * Strict host-proxy safety: only guest-owned ports listed in Hdr.GuestPortMask are
- * ever touched on SPMI or ATCPHY; Aura's debug proxy port (ATC1 / hpm1 USID 0x0A
- * when proxy is on USB1) is never accessed.
+ * ever touched on SPMI or ATCPHY; Aura's debug proxy port is never accessed.
  */
 
 #include "AppleTypeC.h"
@@ -204,16 +203,67 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define USB2PHY_MISCTUNE            0x1Cu
 #define USB2PHY_MISCTUNE_CLK_GATES  ((1u << 29) | (1u << 30))
 
-/* Ace3 HPM topology:
- * - J813 (T8142): single Gen-4 SPMI bus (nub-spmi-a0), p0=0x0C, p1=0x0A.
- * - J516c (T6031): dual Gen-3 SPMI buses:
- *     p0 (USB0, left-back)  -> nub-spmi-a0 (bus 0), USID 0x0C
- *     p1 (USB1, left-front) -> nub-spmi-a0 (bus 0), USID 0x0A
- *     p2 (USB2, right)      -> nub-spmi-a1 (bus 1), USID 0x08
- *   MagSafe 3 (hpm5, USID 0x06 on bus 0) and the Aura proxy port are never touched. */
-static const uint8_t gJ813HpmUsids[APPLE_TYPEC_MAX_PORTS]  = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu };
-static const uint8_t gJ516cHpmBus[APPLE_TYPEC_MAX_PORTS]   = { 0u,    0u,    1u,    0u    };
-static const uint8_t gJ516cHpmUsids[APPLE_TYPEC_MAX_PORTS] = { 0x0Cu, 0x0Au, 0x08u, 0xFFu };
+/* Declarative SoC profiles (selected at runtime from AUCT handoff ChipId).
+ * MagSafe 3 (USID 0x06) and any Aura proxy port are excluded via GuestPortMask. */
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8142 = {
+    .ChipId              = 0x8142u,
+    .Name                = "T8142 (Apple M5)",
+    .SpmiStatusOff       = SPMI_GEN4_STATUS,
+    .SpmiCmdOff          = SPMI_GEN4_CMD,
+    .SpmiReplyOff        = SPMI_GEN4_REPLY,
+    .SpmiRxEmptyMask     = SPMI_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 1u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8142,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8142,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8142,
+    .PipeMuxReadbackMask = 0x73u,
+    .PipeMuxUsb3Expected = 0x10u,
+    .PipeMuxUsb4Expected = 0x21u,
+    .ClearBootHold       = TRUE,
+    .ParkPipeUnlocked    = FALSE,
+    .WakeAndRcalAllModes = TRUE,
+    .HasLioaAperture     = TRUE,
+    .HpmBus              = { 0u,    0u,    0u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
+};
+
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
+    .ChipId              = 0x6031u,
+    .Name                = "T6031 (Apple M3 Max)",
+    .SpmiStatusOff       = SPMI_GEN3_STATUS,
+    .SpmiCmdOff          = SPMI_GEN3_CMD,
+    .SpmiReplyOff        = SPMI_GEN3_REPLY,
+    .SpmiRxEmptyMask     = SPMI_GEN3_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_GEN3_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 2u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8122,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8122,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8122,
+    .PipeMuxReadbackMask = 0x3Fu,
+    .PipeMuxUsb3Expected = 0x08u,
+    .PipeMuxUsb4Expected = 0x11u,
+    .ClearBootHold       = FALSE,
+    .ParkPipeUnlocked    = TRUE,
+    .WakeAndRcalAllModes = FALSE,
+    .HasLioaAperture     = FALSE,
+    .HpmBus              = { 0u,    0u,    1u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
+};
+
+static const APPLE_TYPEC_SOC_PROFILE *
+AppleTypeCSelectProfile(uint32_t ChipId)
+{
+    switch (ChipId) {
+    case 0x8142u:
+        return &kTypecProfileT8142;
+    case 0x6031u:
+    case 0x6034u:
+        return &kTypecProfileT6031;
+    default:
+        return NULL;
+    }
+}
 
 /* -------------------------------------------------------------------------
  * MMIO & delay helpers
@@ -316,14 +366,19 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         return;
     }
 
+    Ctx->Profile = AppleTypeCSelectProfile(hdr->ChipId);
+    if (Ctx->Profile == NULL) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
+        return;
+    }
+
     Ctx->HandoffValid = TRUE;
     Ctx->ChipId = hdr->ChipId;
     Ctx->BoardId = hdr->BoardId;
-    Ctx->IsT6031 = (Ctx->ChipId == 0x6031u || Ctx->ChipId == 0x6034u) ? TRUE : FALSE;
     Ctx->GuestPortMask = hdr->GuestPortMask;
     Ctx->HandoffSections = hdr->SectionCount;
-    TYPEC_LOG(DPFLTR_INFO_LEVEL, "AUCT handoff valid: chip=0x%x board=0x%x guest_mask=0x%x sections=%u\n",
-              Ctx->ChipId, Ctx->BoardId, Ctx->GuestPortMask, Ctx->HandoffSections);
+    TYPEC_LOG(DPFLTR_INFO_LEVEL, "AUCT handoff valid: %s (chip=0x%x board=0x%x guest_mask=0x%x sections=%u)\n",
+              Ctx->Profile->Name, Ctx->ChipId, Ctx->BoardId, Ctx->GuestPortMask, Ctx->HandoffSections);
 }
 
 static ULONG ApplyHandoffSection(
@@ -370,18 +425,16 @@ static ULONG ApplyHandoffSection(
  * ------------------------------------------------------------------------- */
 
 static void SpmiDrainRx(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus) {
-    if (Bus >= 2u || Ctx->SpmiBase[Bus] == NULL) {
+    if (Bus >= 2u || Ctx->SpmiBase[Bus] == NULL || Ctx->Profile == NULL) {
         return;
     }
+    const APPLE_TYPEC_SOC_PROFILE *prof = Ctx->Profile;
     volatile uint8_t *base = Ctx->SpmiBase[Bus];
-    uint32_t statusOff = Ctx->IsT6031 ? SPMI_GEN3_STATUS : SPMI_GEN4_STATUS;
-    uint32_t replyOff  = Ctx->IsT6031 ? SPMI_GEN3_REPLY  : SPMI_GEN4_REPLY;
-    uint32_t rxEmpty   = Ctx->IsT6031 ? SPMI_GEN3_STATUS_RX_EMPTY : SPMI_STATUS_RX_EMPTY;
     for (int i = 0; i < 64; i++) {
-        if (RegRead32(base, statusOff) & rxEmpty) {
+        if (RegRead32(base, prof->SpmiStatusOff) & prof->SpmiRxEmptyMask) {
             break;
         }
-        (void)RegRead32(base, replyOff);
+        (void)RegRead32(base, prof->SpmiReplyOff);
     }
 }
 
@@ -397,16 +450,17 @@ static NTSTATUS SpmiRawCommand(
     size_t LenOut
     )
 {
-    if (Bus >= 2u || Ctx->SpmiBase[Bus] == NULL || Usid > 15 || LenOut > 16 || LenIn > 16) {
+    if (Bus >= 2u || Ctx->SpmiBase[Bus] == NULL || Ctx->Profile == NULL || Usid > 15 || LenOut > 16 || LenIn > 16) {
         return STATUS_INVALID_PARAMETER;
     }
 
+    const APPLE_TYPEC_SOC_PROFILE *prof = Ctx->Profile;
     volatile uint8_t *base = Ctx->SpmiBase[Bus];
-    uint32_t statusOff = Ctx->IsT6031 ? SPMI_GEN3_STATUS : SPMI_GEN4_STATUS;
-    uint32_t cmdOff    = Ctx->IsT6031 ? SPMI_GEN3_CMD    : SPMI_GEN4_CMD;
-    uint32_t replyOff  = Ctx->IsT6031 ? SPMI_GEN3_REPLY  : SPMI_GEN4_REPLY;
-    uint32_t rxEmpty   = Ctx->IsT6031 ? SPMI_GEN3_STATUS_RX_EMPTY : SPMI_STATUS_RX_EMPTY;
-    uint32_t txEmpty   = Ctx->IsT6031 ? SPMI_GEN3_STATUS_TX_EMPTY : SPMI_STATUS_TX_EMPTY;
+    uint32_t statusOff = prof->SpmiStatusOff;
+    uint32_t cmdOff    = prof->SpmiCmdOff;
+    uint32_t replyOff  = prof->SpmiReplyOff;
+    uint32_t rxEmpty   = prof->SpmiRxEmptyMask;
+    uint32_t txEmpty   = prof->SpmiTxEmptyMask;
 
     SpmiDrainRx(Ctx, Bus);
     if (!PollReg32(base, statusOff, txEmpty, txEmpty, 5000)) {
@@ -607,9 +661,10 @@ static BOOLEAN PipeClearStaleLock(PAPPLE_TYPEC_PORT_STATE Port, ULONG TimeoutUs)
 }
 
 static void PipeSetMux(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint32_t DataSel, uint32_t ClkSel) {
-    uint32_t clkMask  = Ctx->IsT6031 ? PIPE_MUX_CLK_MASK_T8122  : PIPE_MUX_CLK_MASK_T8142;
-    uint32_t clkShift = Ctx->IsT6031 ? PIPE_MUX_CLK_SHIFT_T8122 : PIPE_MUX_CLK_SHIFT_T8142;
-    uint32_t dataMask = Ctx->IsT6031 ? PIPE_MUX_DATA_MASK_T8122 : PIPE_MUX_DATA_MASK_T8142;
+    const APPLE_TYPEC_SOC_PROFILE *prof = Ctx->Profile;
+    uint32_t clkMask  = prof->PipeMuxClkMask;
+    uint32_t clkShift = prof->PipeMuxClkShift;
+    uint32_t dataMask = prof->PipeMuxDataMask;
 
     RegMask32(Port->Pipe, PIPE_MUX_CTRL, clkMask, PIPE_MUX_CLK_OFF << clkShift);
     DelayUs(10);
@@ -620,9 +675,7 @@ static void PipeSetMux(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE 
 }
 
 static void PipeEnableDummyPhy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
-    /* T8142: clear_boot_hold = true, park_dummy_phy = true;
-     * T6031 (T8122): clear_boot_hold = false, park_dummy_phy = true (Linux atc.c:7943). */
-    if (!Ctx->IsT6031) {
+    if (Ctx->Profile->ClearBootHold) {
         RegClear32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_BOOT_HOLD);
     }
     RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_DUMMY_PHY_EN);
@@ -632,8 +685,7 @@ static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_
     if (Port->Pipe == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
-    /* atcphy_hw_t8122 sets park_pipe_unlocked = true (Linux atc.c:7942). */
-    BOOLEAN doLock = Lock && !Ctx->IsT6031;
+    BOOLEAN doLock = Lock && !Ctx->Profile->ParkPipeUnlocked;
     if (!PipeClearStaleLock(Port, 2000)) {
         TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: stale pipehandler lock before DUMMY\n", Port->PortIndex);
     }
@@ -760,8 +812,8 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYP
         TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler unlock timeout after USB3\n", Port->PortIndex);
     }
 
-    uint32_t muxMask = Ctx->IsT6031 ? 0x3Fu : 0x73u;
-    uint32_t muxExp  = Ctx->IsT6031 ? 0x08u : 0x10u;
+    uint32_t muxMask = Ctx->Profile->PipeMuxReadbackMask;
+    uint32_t muxExp  = Ctx->Profile->PipeMuxUsb3Expected;
     uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & muxMask;
     if (mux != muxExp) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 mux readback 0x%x != 0x%x\n", Port->PortIndex, mux, muxExp);
@@ -794,8 +846,8 @@ static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_T
     RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
     (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 6000);
 
-    uint32_t muxMask = Ctx->IsT6031 ? 0x3Fu : 0x73u;
-    uint32_t muxExp  = Ctx->IsT6031 ? 0x11u : 0x21u;
+    uint32_t muxMask = Ctx->Profile->PipeMuxReadbackMask;
+    uint32_t muxExp  = Ctx->Profile->PipeMuxUsb4Expected;
     uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & muxMask;
     if (mux != muxExp) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB4 mux readback 0x%x != 0x%x\n", Port->PortIndex, mux, muxExp);
@@ -950,9 +1002,7 @@ static NTSTATUS AtcPhyConfigureMode(
         nLn += ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_LANE1_CIO, p, Port->Core, Port->CoreLen);
     }
 
-    /* T8122 (T6031) only wakes common & calibrates RCAL1 for USB3 PIPE (Linux atc.c:2873,4298);
-     * T8142 wakes common & calibrates in every mode. */
-    BOOLEAN wakeAndRcal = (!Ctx->IsT6031 || Mode == APPLE_TYPEC_MODE_USB3);
+    BOOLEAN wakeAndRcal = (Ctx->Profile->WakeAndRcalAllModes || Mode == APPLE_TYPEC_MODE_USB3);
     if (wakeAndRcal) {
         AtcPhyWakeCommonT8122(Port);
     }
@@ -1355,11 +1405,12 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    const APPLE_TYPEC_SOC_PROFILE *prof = ctx->Profile;
     ULONG idx = 4;
-    ULONG perPortMems = 7;
-    if (ctx->IsT6031) {
+    if (prof->SpmiBusCount > 1u) {
         if (memCount < 5) {
-            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6031 expected >= 5 shared memory resources, got %lu\n", memCount);
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "%s expected >= 5 shared memory resources, got %lu\n",
+                      prof->Name, memCount);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         ctx->SpmiBase[1] = MapMmio(mems[4].u.Memory.Start, mems[4].u.Memory.Length, FALSE);
@@ -1368,8 +1419,8 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         idx = 5;
-        perPortMems = 6; /* T6031 has no LIOA aperture */
     }
+    ULONG perPortMems = prof->HasLioaAperture ? 7u : 6u;
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         if ((ctx->GuestPortMask & (1u << p)) == 0) {
@@ -1384,15 +1435,15 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         RtlZeroMemory(port, sizeof(*port));
         port->Present    = TRUE;
         port->PortIndex  = p;
-        port->SpmiBus    = ctx->IsT6031 ? gJ516cHpmBus[p] : 0u;
-        port->HpmUsid    = ctx->IsT6031 ? gJ516cHpmUsids[p] : gJ813HpmUsids[p];
+        port->SpmiBus    = prof->HpmBus[p];
+        port->HpmUsid    = prof->HpmUsid[p];
         port->Core       = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
         port->CoreLen    = mems[idx].u.Memory.Length;
         idx++;
         port->Axi2af     = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
         port->Axi2afLen  = mems[idx].u.Memory.Length;
         idx++;
-        if (!ctx->IsT6031) {
+        if (prof->HasLioaAperture) {
             port->Lioa    = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
             port->LioaLen = mems[idx].u.Memory.Length;
             idx++;
@@ -1410,7 +1461,7 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         port->DrdCfgLen  = mems[idx].u.Memory.Length;
         idx++;
 
-        if (!port->Core || !port->Axi2af || (!ctx->IsT6031 && !port->Lioa) ||
+        if (!port->Core || !port->Axi2af || (prof->HasLioaAperture && !port->Lioa) ||
             !port->Usb2Phy || !port->Usb2Evt || !port->Pipe || !port->DrdCfg) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
