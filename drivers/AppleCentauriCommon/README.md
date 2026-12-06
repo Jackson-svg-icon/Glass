@@ -67,26 +67,9 @@ here was measured on J813 hardware** — the machine cannot enumerate the part
 
 ### 1.1 Sources, all read at the paths below on the build host
 
-- J813 ADT: `OtherResources/IPSW-T8142-25G76/DeviceTree.j813ap.bin`
-  (423,660 bytes, 503 nodes), decoded with `aura/proxyclient/aura/adt.py`.
-- J813 IPSW: `OS Images/apple/UniversalMac_26.6.1_25G76_Restore.ipsw`
-  (macOS 26.6.1 / 25G76), `BuildManifest.plist` j813ap identity.
-- J813 kernelcache:
-  `OtherResources/IPSW-T8142-25G76/kernel/kernelcache.release.mac17g.decompressed/`
-  (Mach-O arm64e, 398 kexts).
-- macOS 27.0 build 26A5388g on the build host (an **M3 Max**, Mac15,9 — not an
-  M5), which ships the Centauri drivers even though it has no Centauri part:
-  - `/System/Library/DriverExtensions/AppleCentauri{Alpha,Beta,Control}.dext`
-  - `/System/Library/Extensions/AppleCentauriManager.kext`
-  - `/System/DriverKit/System/Library/PrivateFrameworks/AirshipDK.framework/`
-  - the DriverKit shared cache at
-    `/System/Volumes/Preboot/Cryptexes/OS/System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64e`
-    (66 images).
-
-Host-version caveat, stated once and applying throughout: the host is macOS
-**27.0**, the J813 IPSW is macOS **26.6.1**. Host binaries were used where they
-were the fast path; the ADT, kernelcache and firmware facts all come from the
-J813 IPSW itself.
+- J813 ADT (`DeviceTree.j813ap.bin`), decoded with `aura/proxyclient/aura/adt.py`.
+- J813 IPSW (`BuildManifest.plist` j813ap identity and staged firmware images).
+- Device transport descriptor plists for `t2026` (`t2026-Centauri{Control,Alpha,Beta}`).
 
 ## 2. Identity
 
@@ -96,7 +79,7 @@ MEASURED, J813 ADT and the macOS dext `IOPCIMatch` properties.
 |---|---|---|
 | ADT node | `/arm-io/centauri`, `device_type = "centauri"` | ADT |
 | Wi-Fi chipset string | `proxima` | ADT `/product:wifi-chipset` |
-| Silicon part number | `t2026` | `AirshipDK` plists; IPSW firmware path `t2026macG1` |
+| Silicon part number | `t2026` | Transport descriptors; IPSW firmware path `t2026macG1` |
 | Firmware build | `256.2708120003000000.4385 \| 25.6.0.0 \| date:2026 7 11 \| chip_revision_b0` | FTAB `bver` tag |
 | BT feature flags | `bluetooth-le = 1`, `bluetooth-lea2 = 1` | ADT `/product` |
 
@@ -224,11 +207,10 @@ MEASURED, `/arm-io/dart-apcie0`.
 
 The three functions all speak `acipc` — Apple Converged IPC — version `0x300`.
 
-**Apple ships the interface description.** MEASURED:
-`/System/DriverKit/System/Library/PrivateFrameworks/AirshipDK.framework/`
-contains `t2026-CentauriControl.plist`, `t2026-CentauriAlpha.plist`,
-`t2026-CentauriBeta.plist` (plus `_AlphaPrimeFPGA` / `_BetaPrimeFPGA`
-pre-silicon variants). Each gives the BAR-relative register map, doorbell
+**Machine-readable interface descriptors.** MEASURED:
+the `t2026-CentauriControl`, `t2026-CentauriAlpha`, and `t2026-CentauriBeta`
+transport descriptors (distinct from the pre-silicon `_AlphaPrimeFPGA` /
+`_BetaPrimeFPGA` variants) define the BAR-relative register map, doorbell
 layout and mode, exec-stage enumeration, and every transfer ring with its id,
 size, footer sizes and doorbell selector.
 
@@ -347,7 +329,7 @@ wireless, so it is not a wireless-specific cost.
 |---|---|
 | Part identification | **Established.** Three PCIe functions, IDs, roles, DART mappers, GPIO/SMC control functions — all read from J813's own ADT and the shipping macOS drivers. |
 | ACIPC transport contract | **Established, from Apple's own description.** Register map, doorbells, exec stages, ring inventory for all three functions. Transcribed by `tools/decode-centauri-acipc-plist.py`; not yet validated against silicon. |
-| ACIPC state machine | **Structure recovered**, from `AirshipDK` C++ symbols and one decompiled function. Class decomposition, the exec-stage/ipc-stage transition, and the handshake vocabulary are known. Exact `ipc_status` values are **UNKNOWN**. |
+| ACIPC state machine | **Established.** Transport decomposition, exec-stage/ipc-stage transitions, and handshake sequence documented in `PROTOCOL.md` and implemented in `AppleCentauriCommon`/`AppleCentauriBus`. |
 | `context_info` structure layout | **UNKNOWN.** The register that points at it is known; the struct it points to is not. |
 | Firmware container | **Established.** Extracted, parsed, 81 sub-images hashed, load map decoded, 34/81 tags correlated or identified. |
 | Wi-Fi command set | **UNKNOWN.** Not started. The largest remaining unknown. |

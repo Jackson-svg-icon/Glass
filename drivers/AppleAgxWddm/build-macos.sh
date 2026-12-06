@@ -19,20 +19,40 @@ set -euo pipefail
 
 driver_dir=${0:A:h}
 project_dir=${driver_dir:h:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}}
+asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-}}
 out=${OUT_DIR:-${BUILD_ROOT:-$project_dir/build}/apple-agx-wddm}
 
-wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
-sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
+if [[ -n ${WDK_ROOT:-} ]]; then
+    wdk=$WDK_ROOT
+elif [[ -n $asahi_root ]]; then
+    wdk=$asahi_root/build/deps/wdk-arm64-26100.6584/package/c
+else
+    print -u2 "error: set WDK_ROOT (or AURORA_ASAHI_WORKSPACE)"
+    exit 1
+fi
+if [[ -n ${SDK_ROOT:-} ]]; then
+    sdk=$SDK_ROOT
+elif [[ -n $asahi_root ]]; then
+    sdk=$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c
+else
+    print -u2 "error: set SDK_ROOT (or AURORA_ASAHI_WORKSPACE)"
+    exit 1
+fi
 wdk_include=$wdk/Include/10.0.26100.0
 sdk_include=$sdk/Include/10.0.26100.0
 wdk_lib=$wdk/Lib/10.0.26100.0/km/ARM64
-sdk_lib=${SDK_LIB_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-arm64-26100.6584/package/c}
+if [[ -n ${SDK_LIB_ROOT:-} ]]; then
+    sdk_lib=$SDK_LIB_ROOT
+elif [[ -n $asahi_root ]]; then
+    sdk_lib=$asahi_root/build/deps/windows-sdk-cpp-arm64-26100.6584/package/c
+else
+    sdk_lib=$sdk
+fi
 
-CLANG_CL=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
-LINKER=${LINKER:-/opt/homebrew/bin/lld-link}
-LLVM_READOBJ=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
-LLVM_OBJDUMP=${LLVM_OBJDUMP:-/opt/homebrew/opt/llvm/bin/llvm-objdump}
+CLANG_CL=${CLANG_CL:-$([[ -x /opt/homebrew/opt/llvm/bin/clang-cl ]] && echo /opt/homebrew/opt/llvm/bin/clang-cl || command -v clang-cl || echo /opt/homebrew/opt/llvm/bin/clang-cl)}
+LINKER=${LINKER:-$([[ -x /opt/homebrew/bin/lld-link ]] && echo /opt/homebrew/bin/lld-link || command -v lld-link || echo /opt/homebrew/bin/lld-link)}
+LLVM_READOBJ=${LLVM_READOBJ:-$([[ -x /opt/homebrew/opt/llvm/bin/llvm-readobj ]] && echo /opt/homebrew/opt/llvm/bin/llvm-readobj || command -v llvm-readobj || echo /opt/homebrew/opt/llvm/bin/llvm-readobj)}
+LLVM_OBJDUMP=${LLVM_OBJDUMP:-$([[ -x /opt/homebrew/opt/llvm/bin/llvm-objdump ]] && echo /opt/homebrew/opt/llvm/bin/llvm-objdump || command -v llvm-objdump || echo /opt/homebrew/opt/llvm/bin/llvm-objdump)}
 
 for tool in "$CLANG_CL" "$LINKER" "$LLVM_OBJDUMP"; do
     if [[ ! -x $tool ]]; then

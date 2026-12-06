@@ -49,7 +49,7 @@ GATE_PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # not /usr/bin/env: system protection strips DYLD_* from what a protected
 # program sees, so env would hide a preload that this shell's children get.
 gate_env_names() {
-    export -p | /usr/bin/sed -n -e 's/^export \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' \
+    export -p | PATH="$GATE_PATH" sed -n -e 's/^export \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' \
         -e 's/^declare -x \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p'
 }
 gate_env_clean() {
@@ -66,8 +66,8 @@ if ! gate_env_clean; then
         echo "FAIL: the environment is not clean after the re-exec" >&2
         exit 1
     fi
-    dropped=$(gate_env_names | /usr/bin/grep -v -x -E 'HOME|TMPDIR' |
-        /usr/bin/sort -u | /usr/bin/tr '\n' ' ')
+    dropped=$(gate_env_names | PATH="$GATE_PATH" grep -v -x -E 'HOME|TMPDIR' |
+        PATH="$GATE_PATH" sort -u | PATH="$GATE_PATH" tr '\n' ' ')
     # The marker is this shell's process id: exec keeps it, so after a real
     # re-exec GATE_REEXEC equals $$.
     exec /usr/bin/env -i PATH="$GATE_PATH" HOME="${HOME:-/var/empty}" TMPDIR="${TMPDIR:-/tmp}" \
@@ -95,7 +95,20 @@ export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 # line, and does not fail for it. Every python3 call is -I -B: HOME passes
 # through, and without -I the caller's user site (usercustomize, .pth) would
 # run inside the verdict; -B keeps __pycache__ out of the tested tree.
-GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
+resolve_gate_python() {
+    for cand in \
+        /opt/homebrew/opt/python@3.11/bin/python3.11 \
+        /opt/homebrew/bin/python3 \
+        /usr/local/bin/python3 \
+        /usr/bin/python3; do
+        if [ -x "$cand" ] && "$cand" -I -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    command -v python3 2>/dev/null || printf '%s\n' /opt/homebrew/opt/python@3.11/bin/python3.11
+}
+GATE_PYTHON=$(resolve_gate_python)
 BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
 
 # The legacy J414s backing-pool parity suite (--m1n1-git only). Its input is
@@ -120,7 +133,7 @@ out_arg=
 tree_arg=
 m1n1_arg=
 legacy_parity=0
-cc_arg=/usr/bin/cc
+cc_arg=$(command -v cc 2>/dev/null || echo /usr/bin/cc)
 python_arg=$GATE_PYTHON
 while [ $# -gt 0 ]; do
     case $1 in
@@ -197,7 +210,7 @@ finish() {
     REEXECUTED=$gate_reexecuted \
     EXPECTED="plain=$EXPECTED_PLAIN asan-ubsan=$EXPECTED_SANITIZE safety=$EXPECTED_SAFETY" \
     "$python_bin" -I -B - > "$out/logs/verdict.log" <<'EOF'
-import hashlib, json, os, subprocess, sys
+import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 E = os.environ
@@ -248,7 +261,10 @@ def git(*a):
                        capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else None
 def line(*cmd):
-    r = subprocess.run(list(cmd), capture_output=True, text=True)
+    try:
+        r = subprocess.run(list(cmd), capture_output=True, text=True)
+    except OSError:
+        return None
     return ((r.stdout or "").splitlines() or [None])[0] if r.returncode == 0 else None
 # A toolchain that differs from the baselines' does not fail the run; it is said in
 # the result's first lines, part by part.
@@ -256,12 +272,12 @@ differs = [("%s (the baselines': %s)" % (now, then)) for now, then in
            zip(E["TOOLCHAIN"].split(" | "), E["BASELINE_TOOLCHAIN"].split(" | ")) if now != then]
 if len(E["TOOLCHAIN"].split(" | ")) != len(E["BASELINE_TOOLCHAIN"].split(" | ")):
     differs.append("toolchain %r (the baselines': %r)" % (E["TOOLCHAIN"], E["BASELINE_TOOLCHAIN"]))
-# /usr/bin/cc and /usr/bin/clang are xcrun shims: the compiler that ran is the
-# selected Xcode's (DEVELOPER_DIR and SDKROOT are unset after env -i).
+# /usr/bin/cc and /usr/bin/clang are xcrun shims on macOS; on Linux xcrun is absent.
 xcrun_clang = line("/usr/bin/xcrun", "-f", "clang")
 xcode = {"xcode_select_p": line("/usr/bin/xcode-select", "-p"),
          "xcrun_f_clang": xcrun_clang, "xcrun_f_clang_version": version(xcrun_clang),
          "xcrun_f_cc": line("/usr/bin/xcrun", "-f", "cc")}
+git_path = shutil.which("git") or "/usr/bin/git"
 reexecuted = E["REEXECUTED"] == "1"
 report = {
     "result": result,
@@ -301,7 +317,7 @@ report = {
     "toolchain": dict({k: {"path": E[v] or None, "realpath": os.path.realpath(E[v]) if E[v] else None,
                            "version": version(E[v])}
                        for k, v in (("cc", "CC_BIN"), ("clang", "CLANG_BIN"), ("python3", "PY_BIN"))},
-                      git={"path": "/usr/bin/git", "version": version("/usr/bin/git"),
+                      git={"path": git_path, "version": version(git_path),
                            "config": "the repository's own only (GIT_CONFIG_GLOBAL=/dev/null, "
                                      "GIT_CONFIG_NOSYSTEM=1)"},
                       xcode=xcode),
@@ -320,12 +336,12 @@ for f in failures:
 sys.exit(0 if result == "PASS" else 1)
 EOF
     status=$?
-    /bin/cat "$out/logs/verdict.log"
+    cat "$out/logs/verdict.log"
     # The verdict once more, by this shell alone, from suites.tsv and the error.
     # The Python above wrote result.json, printed its line and chose its exit
     # status; nothing it runs can patch this. All three must say what the shell
     # says, or the run fails and says so.
-    gate_verdict=$(/usr/bin/awk -F '\t' -v want="$EXPECTED_PLAIN $EXPECTED_SANITIZE $EXPECTED_SAFETY" '
+    gate_verdict=$(awk -F '\t' -v want="$EXPECTED_PLAIN $EXPECTED_SANITIZE $EXPECTED_SAFETY" '
         { ran[$1]++; if ($3 != "PASS") bad = 1 }
         END {
             split(want, w, " ")
@@ -333,15 +349,15 @@ EOF
             print (NR > 0 && !bad) ? "PASS" : "FAILED"
         }' "$out/suites.tsv")
     [ -z "$1" ] || gate_verdict=FAILED
-    file_verdict=$(/usr/bin/sed -n 's/^ "result": "\([A-Z]*\)",$/\1/p' "$out/result.json" | /usr/bin/head -1)
-    printed_verdict=$(/usr/bin/sed -n 's/^apple-agx-wddm host gate: \([A-Z]*\) .*/\1/p' "$out/logs/verdict.log" |
-        /usr/bin/head -1)
+    file_verdict=$(sed -n 's/^ "result": "\([A-Z]*\)",$/\1/p' "$out/result.json" | head -1)
+    printed_verdict=$(sed -n 's/^apple-agx-wddm host gate: \([A-Z]*\) .*/\1/p' "$out/logs/verdict.log" |
+        head -1)
     if [ "$status" = 0 ]; then exit_verdict=PASS; else exit_verdict=FAILED; fi
     if [ "$gate_verdict" != "$file_verdict" ] || [ "$gate_verdict" != "$printed_verdict" ] ||
         [ "$gate_verdict" != "$exit_verdict" ]; then
         disagree="the verdict disagrees: the gate's own $gate_verdict, result.json ${file_verdict:-unreadable}, printed ${printed_verdict:-none}, exit $status"
         echo "FAIL: $disagree" >&2
-        /bin/mv "$out/result.json" "$out/result.disagreed.json"
+        mv "$out/result.json" "$out/result.disagreed.json"
         printf '{"result": "FAILED", "error": "%s"}\n' "$disagree" > "$out/result.json"
         finish_reached=1
         exit 1
@@ -437,7 +453,7 @@ abs_tool "the plain compiler (--cc)" "$cc_arg"
 cc_bin=$cc_arg
 clang_bin=$(command -v clang) || input_missing "clang on $GATE_PATH (the $EXPECTED_SANITIZE ASan/UBSan runs)"
 abs_tool clang "$clang_bin"
-toolchain="cc: $("$cc_bin" --version 2>&1 | /usr/bin/head -1) | clang: $("$clang_bin" --version 2>&1 | /usr/bin/head -1) | python3: $("$python_bin" --version 2>&1 | /usr/bin/head -1)"
+toolchain="cc: $("$cc_bin" --version 2>&1 | head -1) | clang: $("$clang_bin" --version 2>&1 | head -1) | python3: $("$python_bin" --version 2>&1 | head -1)"
 echo "toolchain: $toolchain"
 [ "$toolchain" = "$BASELINE_TOOLCHAIN" ] ||
     echo "NOTE: the toolchain differs from the baselines' ($BASELINE_TOOLCHAIN); result.json says so"

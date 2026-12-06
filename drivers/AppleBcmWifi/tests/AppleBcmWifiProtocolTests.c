@@ -1020,9 +1020,8 @@ TestConnectSequenceRsnIeAndMfp(void)
  * THE TRANSITION-MODE RSNE: MFP + "bip" + the hint (0.99.0.0).
  * ==========================================================================
  *
- * The RSNE below is the byte-for-byte beacon element of the user's own
- * WPA2/WPA3-transition AP ("Welcome 89", captured live): group CCMP, one
- * pairwise CCMP, TWO AKMs (PSK + SAE), RSN caps 0x0080 (MFPC only), an
+ * The RSNE below is a captured WPA2/WPA3-transition AP beacon element: group
+ * CCMP, one pairwise CCMP, TWO AKMs (PSK + SAE), RSN caps 0x0080 (MFPC only), an
  * empty PMKID list, and the BIP-CMAC-128 group management cipher suite
  * 00-0F-AC:6. The reference behavior being pinned is cfg80211.c:2011-2022:
  * once mfp is on, the group-mgmt suite bytes go to firmware verbatim as the

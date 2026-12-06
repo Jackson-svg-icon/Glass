@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Original C. Format and oracle follow the private j813-linux tools
- * (gpu/build-m5-graphics-bundle.py, linux/tools/aurora/j813/m5-drm-render.c). */
+/* Original C. Format and oracle follow the M5GFXR01 capture bundle format. */
 #include "agxw_agx3_bundle.h"
 #include <string.h>
 

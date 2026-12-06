@@ -894,18 +894,16 @@ AppleBcmWifiWdiCompleteScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 /*
  * Send WDI_INDICATION_LINK_STATE_CHANGE for the current association
  * (0.107.0.0, factored out in 0.110.0.0 so it can be sent both before and
- * after the CONNECT_COMPLETE M4). Disassembly of the shipping WifiCx.sys
- * (26100 ARM64): the only function that raises NDIS_STATUS_LINK_STATE
- * (0x40010017, MediaConnectState=Connected, Xmit/RcvLinkSpeed = the WDI kbps
- * values x1000) is at RVA 0x6fd20, and its only caller in the entire binary
- * is the WDI_INDICATION_LINK_STATE_CHANGE handler (RVA 0x69b70, reached from
- * the station indication jump table for ids 51..62 at RVA 0x7bb8). The same
- * handler is also the only source of NDIS_STATUS_DOT11_LINK_QUALITY
- * (0x4003000C). Neither the association result nor CONNECT_COMPLETE touches
- * the NDIS link state, and the client's own NetAdapterSetLinkState is
- * overridden by WiFiCx's model -- hardware-verified: without this indication
- * the interface stayed oper-Down/media-Disconnected after a successful
- * association, so the OS never transmitted and never accepted RX.
+ * after the CONNECT_COMPLETE M4). Under Windows 11 WiFiCx (26100 ARM64),
+ * NDIS_STATUS_LINK_STATE (0x40010017, MediaConnectState=Connected,
+ * Xmit/RcvLinkSpeed = the WDI kbps values x1000) and
+ * NDIS_STATUS_DOT11_LINK_QUALITY (0x4003000C) are only raised in response to
+ * WDI_INDICATION_LINK_STATE_CHANGE. Neither the association result nor
+ * CONNECT_COMPLETE touches the NDIS link state, and the client's own
+ * NetAdapterSetLinkState is overridden by WiFiCx's model -- hardware-verified:
+ * without this indication the interface stayed oper-Down/media-Disconnected
+ * after a successful association, so the OS never transmitted and never
+ * accepted RX.
  *
  * The handler looks up the peer by PeerMACAddress for the quality leg, so
  * this must run AFTER WifiAdapterAddPeer -- guaranteed because the connect
@@ -977,24 +975,21 @@ WdiSendLinkStateChangeBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId
     }
     /*
      * LINKQUALITY IS THE MEDIA-CONNECT GATE (0.122.0.0) -- this is the field the
-     * whole "medium never latches" bug turned on. Static RE of WifiCx.sys
-     * 26100.8972: the WDI link-state-change up-indication that marks the OS WiFi
-     * port Connected and releases the controlled port for EAPOL (NDIS
-     * 0x4003000C, raised at WifiCx+0x69fd8 -> 0x2c798, carrying the peer MAC)
-     * is gated at WifiCx+0x69f98: it fires only when the parsed LinkQuality
-     * (WDI key 4, a BYTE at params+0x10) DIFFERS from the value cached at
-     * SD+0x1e0 on the previous LINK_STATE_CHANGE (w23, compared at 0x69e40 via
-     * getter 0x44160), OR a per-peer LinkQuality list is present (w0 via
-     * 0x6f958, which a single-station LSC never carries). The Tx/RxLinkSpeed
-     * nonce above only ever moved the SECONDARY report (0x6fd20); it NEVER
-     * touched this gate. With LinkQuality pinned to a constant, the peer-present
-     * LSC matched the cache -> gate bailed at 0x69f98 -> 0x4003000C never fired
-     * -> medium stayed Disconnected -> EAPOL M2 could not TX -> 4-way timed out
-     * (the exact hardware symptom through 0.121). WifiCx never clears the
-     * SD+0x1e0 cache on disconnect, so a one-off value is not enough: ROTATE it
-     * every send so the peer-present send always differs from whatever the prior
-     * send cached. 55..99 keeps the UI signal band "good"; consecutive nonce
-     * values always differ (by 1, or 99->55 at the wrap), so w23=1 every time.
+     * whole "medium never latches" bug turned on. Observed on WiFiCx 26100:
+     * the WDI link-state-change up-indication that marks the OS Wi-Fi port
+     * Connected and releases the controlled port for EAPOL (NDIS 0x4003000C,
+     * carrying the peer MAC) only fires when LinkQuality (WDI key 4) DIFFERS
+     * from the cached value from the previous LINK_STATE_CHANGE (or when a
+     * per-peer LinkQuality list is present, which a single-station LSC does not
+     * carry). The Tx/RxLinkSpeed nonce above only updates link speed; it does
+     * not open this gate. With LinkQuality pinned to a constant, a peer-present
+     * LSC matches the cache, 0x4003000C never fires, the medium stays
+     * Disconnected, EAPOL M2 cannot TX, and the 4-way handshake times out
+     * (the exact hardware symptom through 0.121). WiFiCx does not clear its
+     * cached LinkQuality on disconnect, so a one-off value is not enough:
+     * ROTATE it every send so each peer-present send differs from the prior
+     * value. 55..99 keeps the UI signal band "good"; consecutive nonce values
+     * always differ (by 1, or 99->55 at the wrap).
      */
     linkChange.LinkStateChangeParameters.LinkQuality =
         (UINT8)(55u + (wdi->LinkStateSpeedNonce % 45u));
@@ -1094,30 +1089,20 @@ WdiSendLinkStateChange(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId)
  * (id 55) send that 0.119/0.120 fired here was an ACTIVE REGRESSION.
  *
  * The 0.119 theory was that id 55 populates the station port's per-link peer
- * collection at [SD+0x1d8] == [PORT+0x360] -- the collection the
- * LINK_STATE_CHANGE handler (WifiCx+0x69ca0) searches (memcmp at
- * WifiCx+0x85340) before taking the media-CONNECT branch. That was WRONG on
- * two counts, both proven by instruction-level RE of the shipping
- * WifiCx.sys 26100.8972:
+ * table that the LINK_STATE_CHANGE handler searches before taking the
+ * media-CONNECT branch. Observed WiFiCx 26100 behavior showed the opposite:
  *
- *   1. id 55's handler (WifiCx+0x68e78) does NOT insert into that collection.
- *      It does a find-by-MAC (vtable[2]=0x85340) and, ON A HIT, a REMOVE
- *      (vtable[1]=0x85170 -> 0x85050 clears element[0], freeing the slot).
- *      So sending id 55 with the associated AP's BSSID DELETES that peer.
- *   2. WifiAdapterAddPeer IS the unique populator of [SD+0x1d8]: its internal
- *      handler (WifiCx+0xb0ad0) inserts via vtable[0]=0x84e60 -> 0x85268
- *      (writes MAC to element+1..+6, element[0]=1) into the SAME peer-manager
- *      object the LINK_STATE_CHANGE handler reads (selected by link id via
- *      WifiCx+0x2c090). The old note's "AddPeer fills a different PORT+0x420
- *      table" was mistaken -- 0xb0ad0 does the +0x460 peer-pointer store AND
- *      the collection insert back-to-back.
+ *   1. Indication id 55 does NOT insert into the active peer table; on a MAC
+ *      match it REMOVES that peer slot. Sending id 55 with the associated AP's
+ *      BSSID therefore DELETES that peer.
+ *   2. WifiAdapterAddPeer IS the unique populator of the active peer table read
+ *      by the LINK_STATE_CHANGE handler.
  *
  * Net effect of the old code: AppleBcmWifiServicePendingPeer runs
  * WifiAdapterAddPeer (adds the AP peer), then AppleBcmWifiWdiCompleteConnect
  * fired id 55 (removed that same peer), then the LINK_STATE_CHANGE lookup
  * missed and the handler bailed -- exactly the "authenticating ->
- * disconnected, medium never connects" symptom, and exactly the freed
- * (valid=0, MAC=00:00:..) slot seen in live reads. The Microsoft reference
+ * disconnected, medium never connects" symptom observed on hardware. The Microsoft reference
  * IHV STA driver connects using ONLY WifiAdapterAddPeer and never sends
  * id 55. So the fix is to NOT send it: rely on the AddPeer already issued by
  * AppleBcmWifiServicePendingPeer, which lands the AP BSSID in the collection
@@ -2964,8 +2949,8 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         }
 
         /*
-         * DO NOT HOLD the request (0.137.0.0 -- reverts the 0.126 hold). RE of
-         * WifiCx.sys shows the port state machine treats M3-completion as "task
+         * DO NOT HOLD the request (0.137.0.0 -- reverts the 0.126 hold). The
+         * WiFiCx port state machine treats M3-completion as "task
          * accepted" (advance to the connecting sub-state) and the later
          * unsolicited CONNECT_COMPLETE (M4) as the result that drives the port
          * to operational. Holding M3 for ~3s and then completing it MICROSECONDS
@@ -3728,36 +3713,18 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     /*
      * 802.11w (0.99.0.0; RE-ENABLED 0.101.0.0) -- THE TRANSITION-AP GATE.
      *
-     * ROOT CAUSE, proven from the shipping wificx.sys (26100.4202) itself,
-     * not inferred: the connect candidate is chosen INSIDE WiFiCx by
-     * CBSSListManager::FindMatchingBSSEntriesForConnect ->
-     * CBSSEntry::IsMatchingBssEntryForConnect. That is the function whose
-     * empty result makes the connect job (CConnectJob::PickCandidates ->
-     * CheckAndUpdateCandidates) issue a couple of directed WDI_TASK_SCANs,
-     * then WDI_ABORT_TASK, and NEVER generate WDI_TASK_CONNECT -- exactly the
-     * ledger we see. Its cipher leg is CBSSEntry::IsMatchingCipherAlgorithms-
-     * ForConnect, and it enforces (disassembly @ wificx+0x7835b):
-     *
-     *     grpMgmt = bssEntry->GroupMgmtCipher;   // CBSSEntry+0xB0
-     *     if (grpMgmt != 0 && grpMgmt not in criteria.CipherList) return NO_MATCH;
-     *
-     * CBSSEntry::SetRsnAkmsAndCiphers (@ wificx+0x7B404) writes +0xB0 =
-     * Dot11ConvertCipherSuite(RSNE group-mgmt suite) UNCONDITIONALLY whenever
-     * the beacon RSNE carries a group-management cipher -- i.e. for every
-     * MFP-capable AP, adapter MFP support notwithstanding. "Welcome 89" is
-     * MFPC with BIP group-mgmt, so its entry always has +0xB0 = BIP. The
-     * connect criteria's cipher list only gains BIP when the profile is
-     * MFP-aware, and the profile is MFP-aware only when THIS station
-     * advertises MFP. With MFPCapable=0 / no multicast-mgmt pair (the 0.100
-     * revert), BIP is never in the criteria, the group-mgmt leg fails for
-     * *every* PMF-capable AP, and the BSS is judged un-associable -> "the
-     * specific network is not available" (event 8002, RSSI 255). This is why
-     * a modern Intel/Qualcomm adapter -- which all advertise MFP+BIP --
-     * connects to this same AP and this driver did not. (The freshness leg of
-     * the same matcher compares the host's own CSystem::get_CurrentTime
-     * receive-stamp, NOT the driver's WDI_TLV_BSS_ENTRY_AGE_INFO, because the
-     * host owns the BSS list; a missing age TLV therefore does not gate the
-     * connect. The GCMP-128 shown in event 11000 is the profile's nominal top
+     * ROOT CAUSE, verified against WiFiCx 26100 behavior: when a beacon RSNE
+     * advertises a group-management cipher (such as BIP on any PMF/MFPC AP),
+     * WiFiCx requires the connect criteria's cipher list to include that
+     * group-management cipher. The criteria only include BIP when the adapter
+     * advertises MFP support. With MFPCapable=0 / no multicast-mgmt pair (the
+     * 0.100 revert), BIP is omitted from the criteria, the group-mgmt check
+     * rejects every PMF-capable AP, and the BSS is judged un-associable ->
+     * "the specific network is not available" (event 8002, RSSI 255). This is
+     * why modern adapters -- which advertise MFP+BIP -- connect to PMF-capable
+     * APs while this driver did not. (Beacon freshness is tracked using host
+     * receive timestamps rather than WDI_TLV_BSS_ENTRY_AGE_INFO, so a missing
+     * age TLV does not gate connect. The GCMP-128 shown in event 11000 is the profile's nominal top
      * cipher and is cosmetic: the matcher only requires the BSS's OWN ciphers
      * to be a subset of the criteria, so an extra unsupported GCMP in the
      * criteria never rejects a CCMP BSS.)

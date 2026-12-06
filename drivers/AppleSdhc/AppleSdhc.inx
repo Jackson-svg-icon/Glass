@@ -19,9 +19,8 @@
 ; SPSVCINST_ASSOCSERVICE) and AppleSdhc is layered on top of it.  Same
 ; mechanism as drivers/NtasiUsbBot/NtasiUsbBot.inx, which chains usbstor.inf.
 ;
-; Section names are anchored to the shipped ARM64 sdbus.inf
-; (DriverVer 06/21/2006,10.0.26100.7920, the INF that pairs with the
-; sdbus.sys this filter was disassembled from):
+; Section names are anchored to the Windows ARM64 sdbus.inf
+; (DriverVer 06/21/2006,10.0.26100.7920):
 ;
 ;   [Generic.NTarm64] %PCI\CC_080501.DeviceDesc% = SDHost, PCI\CC_080501
 ;   [SDHost]          CopyFiles = CSCopyFiles / AddReg = SDBUSReg
@@ -123,7 +122,7 @@ Provider = %ProviderName%
 ; 0xC00000A3 is the exhaustion exit of a 100-iteration poll of the SD host
 ; controller's SOFTWARE RESET (0x2F) or CLOCK CONTROL (0x2C) register, over
 ; MMIO to the mapped BAR.  Nothing about a card, a polarity or an interrupt.
-; The full disassembly trail is in AppleSdhcTelemetry.h above
+; The full diagnosis notes are in AppleSdhcTelemetry.h above
 ; `lower_start_status` and in AppleSdhc.c's header.
 ;
 ; Two changes, and only two:

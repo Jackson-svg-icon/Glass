@@ -1,10 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Third, independent encoding of the triangle command: the real Linux uapi
- * header (asahi_drm.h at e50ba38, extracted from the private j813-linux tree
- * at build time, never committed) filled exactly like
- * linux/tools/aurora/j813/m5-drm-render.c lines 292-311 with relocation = 0
- * (--native-va), the mode the bundle was captured in.
+ * Third, independent encoding of the triangle command: the Linux UAPI
+ * header (asahi_drm.h, supplied externally at build time, never committed)
+ * filled with relocation = 0 (--native-va), matching the captured bundle.
  *
  * Built only when the header is available; otherwise G17TC_NO_LINUX_UAPI is
  * defined and the host test records the check as skipped.

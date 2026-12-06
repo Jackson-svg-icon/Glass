@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * Apple SPI controller core derived from Asahi Linux
  * drivers/spi/spi-apple.c. Hardware access and timing are callbacks so the

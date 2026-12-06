@@ -9,11 +9,11 @@ DirectShow clients.
 
 | Area | State |
 | --- | --- |
-| ARM64 AVStream binary | Built and linked against `ks.sys`. |
-| DART adoption, power, firmware handshake, IPC, sensor and capture configuration | Implemented and host-tested where portable. |
-| Frame pool, `BUF_H2T`/`BUF_T2H` exchange, KS `Process` handler | Implemented. |
-| Target topology | Checked against the J414s ADT fixture when available. |
-| Hardware execution | Not yet verified. No frame has been produced by this code. |
+| ARM64 AVStream binary | Built and linked against `ks.sys` (`build-macos.sh`). |
+| Shared runtime (`AppleIspDirect`) & backend vtable | Implemented and host-tested (`tests/run-host-tests.sh`). |
+| **J813 (`T8142` ISP17a + IMX958)** | **Hardware-verified** — streams FaceTime HD NV12 frames to Windows Media Foundation & Camera app (`isp_2224_01XX.dat`). |
+| **J516c (`T6031` ISP15 + IMX558, `AURA6037`)** | **Active bring-up** — driver loads (`State=Running`), consumes `isp_1921_01XX.dat`, full capture streaming validation ongoing. |
+| **J414s (`T6020` / `NTAS0090`)** | Topology checked against ADT fixture; hardware capture unverified. |
 
 The driver stays loaded after a staged bring-up failure so its telemetry can be
 read, and the pin refuses to leave ACQUIRE with the phase number it stopped at

@@ -5,8 +5,8 @@
  * J516c (T6031, M3 Max, G15C, macOS 27.2 / 26B123 / RTKit-3514.41.1)
  * single-ASC GPU firmware startup and runtime transport, polled and WDK-free.
  *
- * Uses the exact T6031 G15C 26B123 firmware ABI verified from live J516c
- * firmware dumps (gfx-text.elf) and public Linux asahi g15/g16 backends
+ * Uses the exact T6031 G15C 26B123 firmware ABI verified on live J516c
+ * hardware and public Linux asahi g15/g16 backends
  * (GPL-2.0-only OR MIT, MIT option used).
  */
 #include <stddef.h>

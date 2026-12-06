@@ -3,7 +3,7 @@
  * J516c (T6031, M3 Max, G15C, macOS 27.2 / 26B123 / RTKit-3514.41.1)
  * render & compute job engine, WDK-free and polled.
  *
- * Byte-verified against live J516c gfx-text.elf (26B123) and public Linux
+ * Byte-verified against live J516c 26B123 hardware/firmware ABI and public Linux
  * asahi g15/g16/m3 backends (GPL-2.0-only OR MIT, MIT option used):
  *   - QueueInfo 26B123: +0x18=qinfo+0x80, +0x44=2, +0x48=0xffffffff, +0x4c=uuid, +0x78=sched_ctx
  *   - PB manager 26B123: +0x00=0, +0x08=slot, +0x0c=id, +0x10=0, +0x14=0,
@@ -862,7 +862,7 @@ static void init_pb_shared(struct agxw_g15_job_state *gs, uint64_t heap_gva)
     /* counter at +0x200: 1 */
     put64(rec, 0x200u, 1u);
 
-    /* J516c 26B123 pb_manager verified directly in gfx-text.elf (0x21d1c & 0x2fbc4). */
+    /* J516c 26B123 pb_manager layout. */
     put32(rec, 0x00u, 0u);
     put32(rec, 0x08u, 0u); /* slot = 0 (single shared PB manager) */
     put32(rec, 0x0cu, 0u); /* parameter_id = 0 */
@@ -891,8 +891,8 @@ static void encode_initbm(uint8_t *out, uint32_t ctx, uint32_t param_id, uint64_
     put32(out, 0x00u, 6u); /* INIT_BM */
     put32(out, 0x04u, ctx);
     put32(out, 0x08u, param_id);
-    put32(out, 0x0cu, 0u); /* start_block = 0 (loaded at 0x21d60 -> 0x2fc48) */
-    put32(out, 0x10u, 0u); /* mode = 0 (full rebuild via 0x2fbc4) */
+    put32(out, 0x0cu, 0u); /* start_block = 0 */
+    put32(out, 0x10u, 0u); /* mode = 0 (full rebuild) */
     put64(out, 0x14u, pb_mgr_va);
     put32(out, 0x1cu, target_stamp);
 }
@@ -918,7 +918,7 @@ static void init_queue_26b123(struct g15_queue *q, uint64_t sched_ctx_va, uint32
     uint8_t *jl = q->job_list.mem.cpu;
 
     memset(qi, 0, QINFO_SIZE);
-    /* Verified directly in live J516c gfx-text.elf (0x1e4f4, 0x154f4..0x1554c):
+    /* J516c 26B123 QueueInfo header layout:
      * +0x00 state, +0x08 ring, +0x10 job_list, +0x18 qinfo+0x80,
      * +0x2c 0xffffffff, +0x30 2, +0x34 2, +0x38 0xffff000000000000,
      * +0x44 2, +0x48 0xffffffff, +0x4c uuid, +0x78 sched_ctx. */
@@ -1364,8 +1364,8 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(q, 0x84u, work + 0xbf0u);
     put32(q, 0xa0u, uuid);
     encode_inline_uma(q, 0x1b0u, gs->r_descriptor.va, ru->aux.va, fs_counter, 1u);
-    /* J516c 26B123 gfx-text.elf (0x19fb8): FS_START advances by 4 + 0x1e0 = 0x1e4,
-     * FS_FINALIZE at 0x280 advances by 0xb4 (0x1b828) -> END at 0x334. */
+    /* J516c 26B123 microsequence: FS_START advances by 4 + 0x1e0 = 0x1e4,
+     * FS_FINALIZE at 0x280 advances by 0xb4 -> END at 0x334. */
     encode_render_timestamps(q, 0x1e4u, work, gs->q_fs.qinfo.va, uuid, 1u, FS_AUXILIARY_OFF);
     {
         size_t f = FS_FINALIZE_OFF;

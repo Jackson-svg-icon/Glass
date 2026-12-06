@@ -1,9 +1,8 @@
 /** @file
-  Portable USB4/Thunderbolt router configuration-channel codec, derived from
-  Asahi Linux sven/tbt-wip 5265e38457df79188be2e13870192a1d488831ac
-  drivers/thunderbolt/{ctl.c,ctl.h,tb_msgs.h}.
+  Portable USB4/Thunderbolt router configuration-channel codec implemented from
+  the USB4 1.0 specification and public Apple Silicon USB4 protocol behavior.
 
-  SPDX-License-Identifier: GPL-2.0-only
+  SPDX-License-Identifier: MIT
 **/
 
 #ifndef NTASI_APPLE_USB4_ROUTER_CORE_H

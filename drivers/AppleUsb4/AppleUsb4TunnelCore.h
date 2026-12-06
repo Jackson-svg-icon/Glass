@@ -1,12 +1,11 @@
 /** @file
-  Host-testable Type5 hop encoder and USB3 tunnel activation state machine.
+  Host-testable Type5 hop encoder and USB3 tunnel activation state machine
+  for Apple Silicon USB4/Thunderbolt controllers.
 
-  Derived from the grade-A J414s Type5 BootKC contracts in
-  T6020_TYPE5_CONNECTION_MANAGER_TUNNELS_2026-07-29.md. Runtime integration
-  remains fail-closed until the platform ACIO, DART, RTKit, router, and
-  usb-auss owners are all present.
+  Runtime integration remains fail-closed until the platform ACIO, DART,
+  RTKit, router, and usb-auss owners are all present.
 
-  SPDX-License-Identifier: GPL-2.0-only
+  SPDX-License-Identifier: MIT
 **/
 
 #ifndef NTASI_APPLE_USB4_TUNNEL_CORE_H

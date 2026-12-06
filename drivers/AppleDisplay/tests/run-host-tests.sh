@@ -27,7 +27,7 @@ GATE_PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # not /usr/bin/env: system protection strips DYLD_* from what a protected
 # program sees, so env would hide a preload that this shell's children get.
 gate_env_names() {
-    export -p | /usr/bin/sed -n -e 's/^export \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' \
+    export -p | PATH="$GATE_PATH" sed -n -e 's/^export \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' \
         -e 's/^declare -x \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p'
 }
 gate_env_clean() {
@@ -46,8 +46,8 @@ if ! gate_env_clean; then
         exit 1
     fi
     dropped=$(gate_env_names |
-        /usr/bin/grep -v -x -E 'HOME|TMPDIR|J813_SESSION_REPLAY_DIR|J813_CRASHLOG_CAPTURE' |
-        /usr/bin/sort -u | /usr/bin/tr '\n' ' ')
+        PATH="$GATE_PATH" grep -v -x -E 'HOME|TMPDIR|J813_SESSION_REPLAY_DIR|J813_CRASHLOG_CAPTURE' |
+        PATH="$GATE_PATH" sort -u | PATH="$GATE_PATH" tr '\n' ' ')
     # The marker is this shell's process id: exec keeps it, so after a real
     # re-exec GATE_REEXEC equals $$.
     exec /usr/bin/env -i PATH="$GATE_PATH" HOME="${HOME:-/var/empty}" TMPDIR="${TMPDIR:-/tmp}" \
@@ -77,7 +77,20 @@ export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 # (toolchain_matches_baseline, toolchain_differs) and in the verdict line, and
 # does not fail for it. Every python3 call is -I -B (no user site, no
 # PYTHON* variables, no __pycache__ written).
-GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
+resolve_gate_python() {
+    for cand in \
+        /opt/homebrew/opt/python@3.11/bin/python3.11 \
+        /opt/homebrew/bin/python3 \
+        /usr/local/bin/python3 \
+        /usr/bin/python3; do
+        if [ -x "$cand" ] && "$cand" -I -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    command -v python3 2>/dev/null || printf '%s\n' /opt/homebrew/opt/python@3.11/bin/python3.11
+}
+GATE_PYTHON=$(resolve_gate_python)
 BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
 
 EXPECTED_PLAIN=20
@@ -87,7 +100,7 @@ script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 tools=$(CDPATH= cd -- "$script_root/../.." && pwd)/tools
 out_arg=
 tree_arg=
-cc_arg=/usr/bin/cc
+cc_arg=$(command -v cc 2>/dev/null || echo /usr/bin/cc)
 python_arg=$GATE_PYTHON
 while [ $# -gt 0 ]; do
     case $1 in
@@ -139,13 +152,14 @@ write_result() { # result error
         BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=$gate_dropped \
         REEXECUTED=$gate_reexecuted \
         "$python_bin" -I -B - <<'EOF'
-import hashlib, json, os, subprocess, time
+import hashlib, json, os, shutil, subprocess, time
 from pathlib import Path
 E = os.environ
+git_path = shutil.which("git") or "/usr/bin/git"
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).is_file() else None
 def git(*a):
-    r = subprocess.run(["/usr/bin/git", "--no-optional-locks", "-C", E["SCRIPT_ROOT"]] + list(a),
+    r = subprocess.run([git_path, "--no-optional-locks", "-C", E["SCRIPT_ROOT"]] + list(a),
                        capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else None
 def version(p):
@@ -154,7 +168,10 @@ def version(p):
     r = subprocess.run([p, "--version"], capture_output=True, text=True)
     return ((r.stdout or r.stderr).splitlines() or [None])[0]
 def line(*cmd):
-    r = subprocess.run(list(cmd), capture_output=True, text=True)
+    try:
+        r = subprocess.run(list(cmd), capture_output=True, text=True)
+    except OSError:
+        return None
     return ((r.stdout or "").splitlines() or [None])[0] if r.returncode == 0 else None
 tree = Path(E["TREE_DIR"]) if E["TREE_DIR"] else None
 # A toolchain that differs from the baselines' does not fail the run; it is said in
@@ -200,7 +217,7 @@ report = {
     "toolchain": dict({k: {"path": E[v] or None, "realpath": os.path.realpath(E[v]) if E[v] else None,
                            "version": version(E[v])}
                        for k, v in (("cc", "CC_BIN"), ("clang", "CLANG_BIN"), ("python3", "PY_BIN"))},
-                      git={"path": "/usr/bin/git", "version": version("/usr/bin/git"),
+                      git={"path": git_path, "version": version(git_path),
                            "config": "the repository's own only (GIT_CONFIG_GLOBAL=/dev/null, "
                                      "GIT_CONFIG_NOSYSTEM=1)"},
                       xcode=xcode),
@@ -210,11 +227,11 @@ report = {
 EOF
         # The file must say what the shell decided: the shell holds the
         # verdict, and the Python above only writes it down.
-        file_verdict=$(/usr/bin/sed -n 's/^ "result": "\([A-Za-z]*\)",$/\1/p' "$out/result.json" | /usr/bin/head -1)
+        file_verdict=$(sed -n 's/^ "result": "\([A-Za-z]*\)",$/\1/p' "$out/result.json" | head -1)
         if [ "$file_verdict" != "$1" ]; then
             disagree="the verdict disagrees: the suite's own $1, result.json ${file_verdict:-unreadable}"
             echo "FAIL: $disagree" >&2
-            /bin/mv "$out/result.json" "$out/result.disagreed.json"
+            mv "$out/result.json" "$out/result.disagreed.json"
             printf '{"result": "FAILED", "error": "%s"}\n' "$disagree" > "$out/result.json"
             return 1
         fi
@@ -260,7 +277,7 @@ clang_bin=$(command -v clang) || input_missing "clang on $GATE_PATH (the $EXPECT
 abs_tool clang "$clang_bin"
 abs_tool "python3 (the record decoders, --python)" "$python_arg"
 python_bin=$python_arg
-toolchain="cc: $("$cc_bin" --version 2>&1 | /usr/bin/head -1) | clang: $("$clang_bin" --version 2>&1 | /usr/bin/head -1) | python3: $("$python_bin" --version 2>&1 | /usr/bin/head -1)"
+toolchain="cc: $("$cc_bin" --version 2>&1 | head -1) | clang: $("$clang_bin" --version 2>&1 | head -1) | python3: $("$python_bin" --version 2>&1 | head -1)"
 for t in decode-apple-display-direct-session-v7.py decode-apple-display-direct-crashlog.py; do
     [ -f "$tools/$t" ] || input_missing "tools/$t"
 done

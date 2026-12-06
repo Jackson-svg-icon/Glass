@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * Host tests for the ported USB4 router config-channel codec and USB3 tunnel
  * encoder.

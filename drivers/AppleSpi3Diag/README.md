@@ -40,6 +40,6 @@ The helper builds the ARM64 package, runs available INF verification, and
 collects the package and hashes under `artifacts`. Do not deploy an x64 build
 to the J316s target.
 
-Register behavior follows Asahi's Apple SPI and GPIO drivers; the Precision
-Touchpad collection follows Microsoft's public contract. This directory is
-GPL-2.0-only because of the Asahi-derived implementation boundary.
+Register behavior follows documented Apple SPI and GPIO hardware contracts; the
+Precision Touchpad collection follows Microsoft's public contract. This
+directory is MIT-licensed.

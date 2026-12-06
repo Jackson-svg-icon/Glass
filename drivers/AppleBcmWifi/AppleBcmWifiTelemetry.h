@@ -3382,7 +3382,7 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t conn_last_security;     /* wdi->ConnectSecurity at last connect */
     uint32_t conn_last_mfp;          /* wdi->ConnectMfp at last connect      */
     /*
-     * Version 59 (2026-08-14): EAPOL datapath trace. Association to Welcome 89
+     * Version 59 (2026-08-14): EAPOL datapath trace. Association to test AP
      * now succeeds (LINK up), but no WDI_SET_ADD_CIPHER_KEYS ever arrives -- the
      * WPA2 4-way handshake never completes. The prime suspect is the TX flow
      * ring, which is bound to the BROADCAST destination at adapter-create and
@@ -3415,11 +3415,11 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t peer_add_calls;         /* WifiAdapterAddPeer calls made            */
     uint32_t peer_remove_calls;      /* WifiAdapterRemovePeer calls made         */
     /*
-     * Version 61 (2026-08-15): the link-state / datapath-start trace. WifiCx
-     * (26100 ARM64, disassembled) raises NDIS_STATUS_LINK_STATE with
-     * MediaConnectStateConnected from exactly one place -- the
-     * WDI_INDICATION_LINK_STATE_CHANGE handler (RVA 0x69b70 -> 0x6fd20) --
-     * so a station stays oper-Down/media-Disconnected, transmits nothing and
+     * Version 61 (2026-08-15): the link-state / datapath-start trace. Under
+     * WiFiCx (26100 ARM64), NDIS_STATUS_LINK_STATE with
+     * MediaConnectStateConnected is raised only upon receiving
+     * WDI_INDICATION_LINK_STATE_CHANGE -- so a station stays
+     * oper-Down/media-Disconnected, transmits nothing and
      * has its RX queue left unserviced until the miniport sends that
      * indication after a successful association. link_state_ind_sent proves
      * we sent it (and link_state_ind_status carries the TLV-generate result

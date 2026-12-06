@@ -213,13 +213,11 @@ Reference snapshot:
 | Linux `drivers/net/wireless/apple/centauri/centauri_wifi.c` (GPL-2.0-only) | `83dcbd3ff09d39d1a8eff61c33dc7a8de09a3d7407d2ee77e2638e7a3171e259` |
 | Linux `drivers/net/wireless/apple/centauri/centauri_ipc.c` (GPL-2.0-only) | `a74d36556bf7e891927344e15bbc8cec7d4156453acc554540d07b84358c8842` |
 
-Primary local behavioral evidence is `j813-linux/N1-DATA-RINGS.md` and
-`j813-linux/N1-BLUETOOTH.md` in the enclosing workspace, including the later
-pairing/encryption sections that supersede the older Bluetooth top summary.
-The canonical Linux source is the `j813-linux/linux` worktree, not the older
-`j813-linux/n1` prototype. The Broadcom MIT sources at the AuroraSilicon revision
-above supplied Windows API usage patterns, not their transport, boot or DART
-implementation. Those existing files and notices remain unchanged.
+Behavioral evidence comes from hardware traces and the Linux Centauri wireless
+and Bluetooth driver references (`aurora-silicon/linux.git` above). The Broadcom
+MIT sources at the AuroraSilicon revision above supplied Windows API usage
+patterns, not their transport, boot or DART implementation. Those existing files
+and notices remain unchanged.
 
 Microsoft API references used for the Windows boundary:
 

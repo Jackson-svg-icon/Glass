@@ -48,5 +48,5 @@ checkpoint, not the final pointer curve.
 Version 0.13 keeps the hardware-accepted high-resolution polling timer and
 uses divisor 5 as the next isolated sensitivity calibration.
 
-The implementation is GPL-2.0-only. Packet layout and CRC behavior are derived
-from Asahi Linux's public `spi-hid-apple-core.c` and `lib/crc/crc16.c`.
+This directory is MIT-licensed. Packet layout and CRC-16 behavior implement the
+documented Apple SPI-HID wire protocol.

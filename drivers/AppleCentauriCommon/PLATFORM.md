@@ -19,8 +19,8 @@ unchanged. See the
 
 ## Reference and scope
 
-Reference: Linux `78828af3d92757f15a2fae3eeac3ed1e31d17970`, read from
-`j813/j813-linux/linux` without changing it. Relevant files are
+Reference: Linux `78828af3d92757f15a2fae3eeac3ed1e31d17970` (Aurora Linux tree).
+Relevant files are
 `drivers/net/wireless/apple/centauri/{centauri_pci,centauri_ipc,centauri_port}.c`,
 `arch/arm64/boot/dts/apple/t8142-j813-wifi.dts`, and
 `drivers/iommu/{apple-dart,io-pgtable-dart}.c`.

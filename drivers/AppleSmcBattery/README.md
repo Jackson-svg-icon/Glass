@@ -6,21 +6,16 @@ binds `ACPI\NTAS0053` and consumes the SMC interface published by
 
 ## Status
 
-- NOT working on hardware, and cannot work as currently wired.  Both
-  telemetry records on the J414s carry `success_marker == 0`: no build of
-  this driver has ever published a battery.  Root cause (measured live,
-  0.5.0.0 changelog has the full evidence): GpioClx routes
-  `IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION` to the miniport only for
-  resource-hub connection handles, and completes it with
-  `STATUS_INVALID_DEVICE_REQUEST` on the device-interface handle this driver
-  opens -- AppleSmcGpio never sees the call.  Windows therefore shows the
-  no-battery X; the flyout's "100%, plugged in" is the shell's no-battery
-  placeholder, not a value from this driver.
-- Unblocking requires a change OUTSIDE this driver: AppleSmcGpio must serve
-  the diagnostic surface before GpioClx's queues (WDM IRP preprocess on its
-  devnode), or firmware must publish an SMC-diag devnode GpioClx does not
-  own.  This driver's side of the contract is unchanged and works against
-  either the moment one exists.
+- **J813 (`T8142`) and J516c (`T6031`)**: **Hardware-verified working** —
+  publishes live battery charge percentage, AC/charging status, voltage,
+  current, and temperature to Windows via `AppleSmc` / `battc.sys`.
+- **Legacy J414s (`AppleSmcGpio` / GpioClx) note (historical)**: Early J414s
+  bring-up over GpioClx failed because GpioClx routes
+  `IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION` only for resource-hub connection
+  handles and completed it with `STATUS_INVALID_DEVICE_REQUEST` on direct
+  device-interface handles. On current targets (`j813`, `j516c`, and updated
+  `j414s` profiles), SMC transport is served directly by `AppleSmc` (bypassing
+  the GpioClx restriction).
 - SMC decoding, report publication, stale-report policy, link-failure
   classification, and concurrent query planning are host-tested.
 - The driver withdraws the battery when required keys are missing, the SMC

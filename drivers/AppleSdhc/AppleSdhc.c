@@ -7,7 +7,7 @@
  * the first USHORT of the RAW interrupt descriptor's union -- a GSIV for a
  * line-based resource, but u.MessageInterrupt.Raw.Group (zero) for the
  * message-signalled resource this platform is obliged to grant.  See
- * AppleSdhcCore.h for the full disassembly trail and README.md section 5
+ * AppleSdhcCore.h for the full start-gate analysis and README.md section 5
  * item 6 for why the two alternative remedies are worse.
  *
  * This driver attaches above sdbus and, for the duration of one START IRP,
@@ -73,13 +73,10 @@
  *
  * The translated-affinity narrowing also stays OFF.
  * IoConnectInterruptEx(CONNECT_FULLY_SPECIFIED) does not just use the caller's
- * affinity: ntoskrnl 10.0.26100 IoConnectInterruptEx (rva 0x83a2a0) calls
- * IopGetInterruptConnectionData (rva 0x83add0) and, when that succeeds,
- * requires the caller's Vector, Irql, Mode, Group AND 8-byte
- * ProcessorEnableMask to match an INTERRUPT_VECTOR_DATA entry the ARBITER
- * recorded -- returning the literal at rva 0x83a54c, 0xC00000BB
- * STATUS_NOT_SUPPORTED, when nothing matches.  A filter that narrows that mask
- * guarantees a mismatch.
+ * affinity: Windows requires the caller's Vector, Irql, Mode, Group AND 8-byte
+ * ProcessorEnableMask to match an interrupt vector entry recorded by the PnP
+ * arbiter -- returning STATUS_NOT_SUPPORTED (0xC00000BB) when nothing matches.
+ * A filter that narrows that mask guarantees a mismatch.
  *
  * WHAT 0.8.0.0 CHANGED, AND WHY
  * -----------------------------
@@ -94,30 +91,25 @@
  *   rewrite_applied 0   STATUS_SUCCESS.  rewrite_reverted 0.
  *   lower_start_status  0xC00000A3.
  *
- * So THE RAW-GROUP REWRITE WORKS.  sdbus is past the gate at 0x140040adc that
+ * So THE RAW-GROUP REWRITE WORKS.  sdbus is past the raw-Group gate that
  * this driver was written for -- the status is no longer 0xC0000001 -- and the
  * remaining failure is a different one, further into sdbus's start path.
  *
  * WHAT 0xC00000A3 ACTUALLY IS.  Not a card-level retry loop; that claim was in
- * this comment and in AppleSdhcTelemetry.h and it is wrong.  The literal
- * occurs seven times in the shipped ARM64 sdbus.sys and six of them are the
- * exhaustion exit of a 100-iteration poll of an SD HOST CONTROLLER register:
- * .text+0x37dc/+0x3808 after writing 0x02 and then 0x04 to register 0x2F
- * (SOFTWARE RESET: bit 1 SRST_CMD, bit 2 SRST_DAT) and polling those bits
- * clear, and .text+0x1c83c after polling bit 1 of register 0x2C (CLOCK
- * CONTROL: INTERNAL CLOCK STABLE).  Both go through sdbus's MMIO accessors at
- * .text+0x3050/+0x3158/+0x17160, which take the mapped register base from its
- * device extension +0x228 -- filled by MmMapIoSpaceEx over the
- * CmResourceTypeMemory descriptor whose ordinal matches the slot number, at
- * .text+0x1e0cc and .text+0x30e5c.  No card can influence either register.
+ * this comment and in AppleSdhcTelemetry.h and it is wrong.  0xC00000A3 is the
+ * exhaustion exit of a bounded poll of SD HOST CONTROLLER registers: writing
+ * 0x02 and 0x04 to register 0x2F (SOFTWARE RESET: bit 1 SRST_CMD, bit 2
+ * SRST_DAT) and polling those bits clear, and polling bit 1 of register 0x2C
+ * (CLOCK CONTROL: INTERNAL CLOCK STABLE) over MMIO mapped from the slot's
+ * CmResourceTypeMemory descriptor.  No card can influence either register.
  *
  * That leaves exactly three candidates, and they are indistinguishable from
  * the status alone:
  *
- *   (a) the BAR was never mapped for the slot sdbus was starting.  The byte
- *       reader returns a hardcoded 0xFF when +0x228 is NULL (.text+0x30b4),
- *       0xFF has SRST_CMD set, and the poll cannot terminate.  The way this
- *       happens with one granted BAR is a SLOT INFORMATION register (PCI
+ *   (a) the BAR was never mapped for the slot sdbus was starting.  An unmapped
+ *       byte read returns 0xFF, which has SRST_CMD set, and the poll cannot
+ *       terminate.  The way this happens with one granted BAR is a SLOT
+ *       INFORMATION register (PCI
  *       config 0x40) claiming more than one slot, so read that first.
  *   (b) the BAR was mapped and reads come back all-ones -- the same symptom,
  *       from the fabric rather than from a NULL pointer.

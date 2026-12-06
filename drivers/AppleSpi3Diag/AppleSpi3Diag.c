@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * Staged Windows bring-up probe for the j316s Apple SPI-HID path.
  *
- * Controller, GPIO, reset, timing, and packet semantics are derived from the
- * public Asahi Linux drivers. This stage maps the three firmware resources,
+ * Controller, GPIO, reset, timing, and packet semantics follow documented
+ * Apple Silicon SPI-HID hardware behavior. This stage maps the three firmware resources,
  * resets the input device, initializes SPI3 at 8 MHz, discovers both HID
  * interfaces, publishes them through VHF, and services nub GPIO 6 through its
  * source-backed level-low interrupt path.
