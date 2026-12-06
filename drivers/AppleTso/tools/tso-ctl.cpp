@@ -7,13 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../AppleM5TsoIoctl.h"
+#include "AppleTsoIoctl.h"
 
 static uint32_t field_u4(uint64_t reg, unsigned shift) {
     return (uint32_t)((reg >> shift) & 0xFULL);
 }
 
-static void decode_isa(const M5TSO_CPU_INFO *c) {
+static void decode_isa(const APPLE_TSO_CPU_INFO *c) {
     printf("  ID_AA64PFR0 = 0x%016llx  FP=%u AdvSIMD=%u GIC=%u SVE=%u DIT=%u CSV2=%u\n",
            (unsigned long long)c->IdAa64Pfr0,
            field_u4(c->IdAa64Pfr0, 16), field_u4(c->IdAa64Pfr0, 20),
@@ -104,18 +104,18 @@ static void dump_pf_flags(void) {
 }
 
 static HANDLE open_drv(void) {
-    HANDLE h = CreateFileA(APPLE_M5TSO_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(APPLE_TSO_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                            0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "Failed to open %s (err=%lu)\n", APPLE_M5TSO_USER_PATH, GetLastError());
+        fprintf(stderr, "Failed to open %s (err=%lu)\n", APPLE_TSO_USER_PATH, GetLastError());
     }
     return h;
 }
 
 static void dump_refcount_state(HANDLE h) {
-    M5TSO_STATE_OUT st = {};
+    APPLE_TSO_STATE_OUT st = {};
     DWORD bytes = 0;
-    if (!DeviceIoControl(h, IOCTL_M5TSO_GET_STATE, NULL, 0, &st, sizeof(st), &bytes, NULL)) {
+    if (!DeviceIoControl(h, IOCTL_APPLE_TSO_GET_STATE, NULL, 0, &st, sizeof(st), &bytes, NULL)) {
         return;
     }
     printf("Refcount: effective=%u manual=%u handle=%u auto=%u (watcher=%u enabled=%u) "
@@ -127,16 +127,16 @@ static void dump_refcount_state(HANDLE h) {
 }
 
 static int do_query(HANDLE h, int verbose_isa) {
-    M5TSO_QUERY_OUT out;
+    APPLE_TSO_QUERY_OUT out;
     DWORD bytes = 0;
-    if (!DeviceIoControl(h, IOCTL_M5TSO_QUERY, NULL, 0, &out, sizeof(out), &bytes, NULL)) {
-        fprintf(stderr, "IOCTL_M5TSO_QUERY failed (err=%lu)\n", GetLastError());
+    if (!DeviceIoControl(h, IOCTL_APPLE_TSO_QUERY, NULL, 0, &out, sizeof(out), &bytes, NULL)) {
+        fprintf(stderr, "IOCTL_APPLE_TSO_QUERY failed (err=%lu)\n", GetLastError());
         return 1;
     }
     printf("CPUs=%u TSO_ENABLED=%u/%u\n", out.CpuCount, out.TsoEnabledCount, out.CpuCount);
     dump_refcount_state(h);
     for (uint32_t i = 0; i < out.CpuCount; i++) {
-        const M5TSO_CPU_INFO *c = &out.Cpu[i];
+        const APPLE_TSO_CPU_INFO *c = &out.Cpu[i];
         uint32_t part = (uint32_t)((c->MidrEl1 >> 4) & 0xFFF);
         int tso_on = (c->ActlrEl1 & APPLE_ACTLR_EL1_TSO_BIT) ? 1 : 0;
         int naa = (c->SctlrEl1 & (1ULL << 6)) ? 1 : 0;
@@ -146,11 +146,22 @@ static int do_query(HANDLE h, int verbose_isa) {
                (unsigned long long)c->ActlrEl1, tso_on, naa);
     }
     if (verbose_isa && out.CpuCount > 0) {
-        printf("\nISA Registers (CPU0 - E-core):\n");
-        decode_isa(&out.Cpu[0]);
-        if (out.CpuCount > 6) {
-            printf("\nISA Registers (CPU6 - P-core):\n");
-            decode_isa(&out.Cpu[6]);
+        uint32_t seenParts[8];
+        uint32_t seenCount = 0;
+        for (uint32_t i = 0; i < out.CpuCount; i++) {
+            uint32_t part = (uint32_t)((out.Cpu[i].MidrEl1 >> 4) & 0xFFF);
+            int dup = 0;
+            for (uint32_t j = 0; j < seenCount; j++) {
+                if (seenParts[j] == part) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup && seenCount < 8) {
+                seenParts[seenCount++] = part;
+                printf("\nISA Registers (CPU%u, part=0x%03x):\n", i, part);
+                decode_isa(&out.Cpu[i]);
+            }
         }
         dump_pf_flags();
     }
@@ -158,11 +169,11 @@ static int do_query(HANDLE h, int verbose_isa) {
 }
 
 static int do_set(HANDLE h, uint32_t enable, uint64_t mask) {
-    M5TSO_SET_IN in = { enable, 0, mask };
-    M5TSO_SET_OUT out;
+    APPLE_TSO_SET_IN in = { enable, 0, mask };
+    APPLE_TSO_SET_OUT out;
     DWORD bytes = 0;
-    if (!DeviceIoControl(h, IOCTL_M5TSO_SET_TSO, &in, sizeof(in), &out, sizeof(out), &bytes, NULL)) {
-        fprintf(stderr, "IOCTL_M5TSO_SET_TSO failed (err=%lu)\n", GetLastError());
+    if (!DeviceIoControl(h, IOCTL_APPLE_TSO_SET_TSO, &in, sizeof(in), &out, sizeof(out), &bytes, NULL)) {
+        fprintf(stderr, "IOCTL_APPLE_TSO_SET_TSO failed (err=%lu)\n", GetLastError());
         return 1;
     }
     printf("SET TSO=%u (mask=0x%llx) -> TSO_ENABLED=%u/%u\n",
@@ -205,11 +216,11 @@ int main(int argc, char **argv) {
             rc = do_query(h, 0);
         }
     } else if (strcmp(cmd, "auto") == 0 && argc > 2) {
-        M5TSO_CONFIG_IN cfg = { (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0) ? 1u : 0u, 0u };
-        M5TSO_STATE_OUT st = {};
+        APPLE_TSO_CONFIG_IN cfg = { (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0) ? 1u : 0u, 0u };
+        APPLE_TSO_STATE_OUT st = {};
         DWORD bytes = 0;
-        if (!DeviceIoControl(h, IOCTL_M5TSO_SET_CONFIG, &cfg, sizeof(cfg), &st, sizeof(st), &bytes, NULL)) {
-            fprintf(stderr, "IOCTL_M5TSO_SET_CONFIG failed (err=%lu)\n", GetLastError());
+        if (!DeviceIoControl(h, IOCTL_APPLE_TSO_SET_CONFIG, &cfg, sizeof(cfg), &st, sizeof(st), &bytes, NULL)) {
+            fprintf(stderr, "IOCTL_APPLE_TSO_SET_CONFIG failed (err=%lu)\n", GetLastError());
             rc = 1;
         } else {
             printf("Auto-watch set to %u (watcher=%u effective=%u auto=%u)\n",

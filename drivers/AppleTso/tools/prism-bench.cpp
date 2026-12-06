@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * prism-bench.cpp - Comprehensive Native ARM64 vs x64-under-Prism M5 Benchmark Suite.
+ * prism-bench.cpp - Comprehensive Native ARM64 vs x64-under-Prism Apple Silicon Benchmark Suite.
  *
  * Compile twice:
  *   aarch64-w64-mingw32-clang++ -O2 -static -o prism-bench-arm64.exe prism-bench.cpp

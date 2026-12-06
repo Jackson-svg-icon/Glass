@@ -2,7 +2,7 @@
 /*
  * x64-tso-safety.cpp - Comprehensive x86-64 memory-model & LOCK atomicity verifier.
  *
- * Tests whether Prism's ARM64SINGLECORESPECIFIC layer + Apple M5 hardware TSO
+ * Tests whether Prism's ARM64SINGLECORESPECIFIC layer + Apple Silicon hardware TSO
  * preserves ALL x86-64 hardware guarantees across multiple physical cores:
  *   1. LOCK ADD 64-bit atomicity (4 P-cores)
  *   2. LOCK XADD 64-bit atomicity & unique ticket check (4 P-cores)
