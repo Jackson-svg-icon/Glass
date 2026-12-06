@@ -36,6 +36,7 @@ includes=(
     /I "$sdk_include/shared"
     /I "$sdk_include/ucrt"
     /I "$driver"
+    /I "$project_dir/common/adt"
     /I "$driver/../AppleDart"
 )
 flags=(

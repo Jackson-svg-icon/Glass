@@ -435,15 +435,15 @@ static NTSTATUS T6031LoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 
     /* ARM64: map EL2 ADT cacheable (PAGE_READONLY) to avoid alignment faults */
     adtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, APPLE_ADT_MAP_BYTES_T6031, PAGE_READONLY);
+    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, APPLE_ADT_MAP_BYTES_LARGE, PAGE_READONLY);
     if (adtMap == NULL) {
         NTASI_ISP_ERR("T6031: failed to map Aura EL2 ADT at 0x%I64x", APPLE_ADT_AURA_EL2_PA);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlZeroMemory(&s->Adt, sizeof(s->Adt));
-    int ok = AppleAdtParseBuffer(adtMap, APPLE_ADT_MAP_BYTES_T6031, APPLE_ADT_AURA_EL2_PA, &s->Adt);
-    MmUnmapIoSpace(adtMap, APPLE_ADT_MAP_BYTES_T6031);
+    int ok = AppleAdtParseBuffer(adtMap, APPLE_ADT_MAP_BYTES_LARGE, APPLE_ADT_AURA_EL2_PA, &s->Adt);
+    MmUnmapIoSpace(adtMap, APPLE_ADT_MAP_BYTES_LARGE);
 
     if (!ok || !s->Adt.Valid || !s->Adt.IspFound) {
         NTASI_ISP_ERR("T6031: live ADT missing /arm-io/isp0 segment-ranges");

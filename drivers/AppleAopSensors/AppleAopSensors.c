@@ -32,6 +32,7 @@
 #include <vhf.h>
 #include <stdint.h>
 
+#include "AppleAdtCore.h"
 #include "AppleAopSensorsIoctl.h"
 #include "AppleAopSensorsHid.h"
 
@@ -46,11 +47,6 @@
 #define AOP_AFK_EP_COUNT           0x11u /* 0x20..0x30 */
 #define AOP_MAX_SERVICES           32u
 #define AOP_MAX_CAL_BYTES          128u
-
-/* Aura EL2 live ADT window */
-#define AOP_ADT_PA                 0x5300000000ULL
-#define AOP_ADT_MAP_BYTES_J813     0x7C000u
-#define AOP_ADT_MAP_BYTES_T6031    0x98000u
 
 /* AOP SRAM bootargs descriptor offsets */
 #define AOP_SRAM_BOOTARGS_OFF      0x22Cu
@@ -633,140 +629,104 @@ static BOOLEAN AopExtractLoc0Packet(
     return FALSE;
 }
 
-static size_t AopAdtWalkNode(
-    PAOP_DEVICE_CONTEXT Dev,
-    const uint8_t *Buf,
-    size_t BufLen,
-    size_t Off,
+static int AopAdtPropCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
     uint32_t Depth,
-    BOOLEAN InAopNub)
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx)
 {
-    uint32_t nProps, nChildren, i;
-    size_t cur;
-    char nodeName[32];
-    BOOLEAN isAop = FALSE;
-    BOOLEAN isAopNub = FALSE;
-    BOOLEAN isDartAop = FALSE;
-    BOOLEAN isAccel = FALSE;
-    BOOLEAN isGyro = FALSE;
+    PAOP_DEVICE_CONTEXT Dev = (PAOP_DEVICE_CONTEXT)UserCtx;
+    const char *nodeName = Path[Depth];
+    uint32_t nodeNameLen = PathLen[Depth];
+    BOOLEAN inAopNub = FALSE;
+    uint32_t d;
 
-    if (Depth > 12u || Off + 8u > BufLen)
-        return BufLen;
-
-    nProps = Le32(Buf + Off);
-    nChildren = Le32(Buf + Off + 4u);
-    cur = Off + 8u;
-    RtlZeroMemory(nodeName, sizeof(nodeName));
-
-    /* First pass: find node name */
-    {
-        size_t scan = cur;
-        for (i = 0; i < nProps; i++) {
-            uint32_t plen, padded;
-            if (scan + 36u > BufLen)
-                return BufLen;
-            plen = Le32(Buf + scan + 32u) & 0x7FFFFFFFu;
-            padded = (plen + 3u) & ~3u;
-            if (scan + 36u + padded > BufLen)
-                return BufLen;
-            if (AopAsciiEq((const char *)(Buf + scan), "name") && plen > 0u) {
-                uint32_t copyLen = plen < 31u ? plen : 31u;
-                RtlCopyMemory(nodeName, Buf + scan + 36u, copyLen);
-                nodeName[copyLen] = '\0';
-            }
-            scan += 36u + padded;
-        }
-    }
-
-    if (AopAsciiEq(nodeName, "aop"))
-        isAop = TRUE;
-    if (AopAsciiEq(nodeName, "iop-aop-nub"))
-        isAopNub = TRUE;
-    if (AopAsciiEq(nodeName, "dart-aop"))
-        isDartAop = TRUE;
-    if (InAopNub && AopAsciiEq(nodeName, "accel"))
-        isAccel = TRUE;
-    if (InAopNub && AopAsciiEq(nodeName, "gyro"))
-        isGyro = TRUE;
-
-    /* Second pass: extract calibration, AOP DRAM firmware segments, and DAPF windows */
-    for (i = 0; i < nProps; i++) {
-        const char *pname = (const char *)(Buf + cur);
-        uint32_t plen = Le32(Buf + cur + 32u) & 0x7FFFFFFFu;
-        uint32_t padded = (plen + 3u) & ~3u;
-        const uint8_t *pval = Buf + cur + 36u;
-
-        if ((isAop || isAopNub) && AopAsciiEq(pname, "segment-ranges") && (plen % 32u) == 0u) {
-            uint32_t cnt = plen / 32u;
-            uint32_t s;
-            for (s = 0; s < cnt && Dev->FwSegCount < AOP_MAX_FW_SEGS; s++) {
-                const uint8_t *e = pval + (size_t)s * 32u;
-                uint64_t phys = (uint64_t)Le32(e + 0u) | ((uint64_t)Le32(e + 4u) << 32);
-                uint64_t remap = (uint64_t)Le32(e + 16u) | ((uint64_t)Le32(e + 20u) << 32);
-                uint32_t sz = Le32(e + 24u);
-                if (phys >= 0x10000000000ULL && sz > 0u) {
-                    Dev->FwSegs[Dev->FwSegCount].Phys = phys;
-                    Dev->FwSegs[Dev->FwSegCount].Remap = remap;
-                    Dev->FwSegs[Dev->FwSegCount].Size = sz;
-                    Dev->FwSegCount++;
-                }
-            }
-        } else if (isDartAop && AopAsciiEq(pname, "dapf-instance-0") &&
-                   ((plen % 52u) == 0u || (plen % 56u) == 0u)) {
-            uint32_t stride = ((plen % 52u) == 0u) ? 52u : 56u;
-            uint32_t cnt = plen / stride;
-            uint32_t s;
-            for (s = 0; s < cnt && Dev->DapfWinCount < AOP_MAX_DAPF_WINS; s++) {
-                const uint8_t *e = pval + (size_t)s * stride;
-                uint64_t start = (uint64_t)Le32(e + 0u) | ((uint64_t)Le32(e + 4u) << 32);
-                uint64_t end = (uint64_t)Le32(e + 8u) | ((uint64_t)Le32(e + 12u) << 32);
-                if (start > 0ULL && end >= start && start < 0x10000000000ULL) {
-                    Dev->DapfWins[Dev->DapfWinCount].Start = start;
-                    Dev->DapfWins[Dev->DapfWinCount].End = end;
-                    Dev->DapfWinCount++;
-                }
-            }
-        } else if (isAccel) {
-            if (AopAsciiEq(pname, "accel-range-intr-cal"))
-                AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[0]);
-            else if (AopAsciiEq(pname, "accel-nominal-extr-cal"))
-                AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[1]);
-            else if (AopAsciiEq(pname, "accel-range-extr-cal"))
-                AopExtractLoc0Packet(pval, plen, &Dev->AccelCal[2]);
-        } else if (isGyro) {
-            if (AopAsciiEq(pname, "gyro-range-intr-cal"))
-                AopExtractLoc0Packet(pval, plen, &Dev->GyroCal[0]);
-            else if (AopAsciiEq(pname, "gyro-nominal-extr-cal"))
-                AopExtractLoc0Packet(pval, plen, &Dev->GyroCal[1]);
-            else if (AopAsciiEq(pname, "gyro-range-extr-cal"))
-                AopExtractLoc0Packet(pval, plen, &Dev->GyroCal[2]);
-        }
-        cur += 36u + padded;
-    }
-
-    for (i = 0; i < nChildren; i++) {
-        cur = AopAdtWalkNode(Dev, Buf, BufLen, cur, Depth + 1u, InAopNub || isAopNub);
-        if (cur >= BufLen)
+    (void)PropRawSize;
+    for (d = 0; d < Depth; d++) {
+        if (AppleAdtStrEq(Path[d], PathLen[d], "iop-aop-nub")) {
+            inAopNub = TRUE;
             break;
+        }
     }
-    return cur;
+
+    if ((AppleAdtStrEq(nodeName, nodeNameLen, "aop") ||
+         AppleAdtStrEq(nodeName, nodeNameLen, "iop-aop-nub")) &&
+        AppleAdtStrEq(PropName, 32u, "segment-ranges") && (PropSize % 32u) == 0u) {
+        uint32_t cnt = PropSize / 32u;
+        uint32_t s;
+        for (s = 0; s < cnt && Dev->FwSegCount < AOP_MAX_FW_SEGS; s++) {
+            const uint8_t *e = PropVal + (size_t)s * 32u;
+            uint64_t phys = AppleAdtRd64(e + 0u);
+            uint64_t remap = AppleAdtRd64(e + 16u);
+            uint32_t sz = AppleAdtRd32(e + 24u);
+            if (phys >= 0x10000000000ULL && sz > 0u) {
+                Dev->FwSegs[Dev->FwSegCount].Phys = phys;
+                Dev->FwSegs[Dev->FwSegCount].Remap = remap;
+                Dev->FwSegs[Dev->FwSegCount].Size = sz;
+                Dev->FwSegCount++;
+            }
+        }
+    } else if (AppleAdtStrEq(nodeName, nodeNameLen, "dart-aop") &&
+               AppleAdtStrEq(PropName, 32u, "dapf-instance-0") &&
+               ((PropSize % 52u) == 0u || (PropSize % 56u) == 0u)) {
+        uint32_t stride = ((PropSize % 52u) == 0u) ? 52u : 56u;
+        uint32_t cnt = PropSize / stride;
+        uint32_t s;
+        for (s = 0; s < cnt && Dev->DapfWinCount < AOP_MAX_DAPF_WINS; s++) {
+            const uint8_t *e = PropVal + (size_t)s * stride;
+            uint64_t start = AppleAdtRd64(e + 0u);
+            uint64_t end = AppleAdtRd64(e + 8u);
+            if (start > 0ULL && end >= start && start < 0x10000000000ULL) {
+                Dev->DapfWins[Dev->DapfWinCount].Start = start;
+                Dev->DapfWins[Dev->DapfWinCount].End = end;
+                Dev->DapfWinCount++;
+            }
+        }
+    } else if (inAopNub && AppleAdtStrEq(nodeName, nodeNameLen, "accel")) {
+        if (AppleAdtStrEq(PropName, 32u, "accel-range-intr-cal"))
+            AopExtractLoc0Packet(PropVal, PropSize, &Dev->AccelCal[0]);
+        else if (AppleAdtStrEq(PropName, 32u, "accel-nominal-extr-cal"))
+            AopExtractLoc0Packet(PropVal, PropSize, &Dev->AccelCal[1]);
+        else if (AppleAdtStrEq(PropName, 32u, "accel-range-extr-cal"))
+            AopExtractLoc0Packet(PropVal, PropSize, &Dev->AccelCal[2]);
+    } else if (inAopNub && AppleAdtStrEq(nodeName, nodeNameLen, "gyro")) {
+        if (AppleAdtStrEq(PropName, 32u, "gyro-range-intr-cal"))
+            AopExtractLoc0Packet(PropVal, PropSize, &Dev->GyroCal[0]);
+        else if (AppleAdtStrEq(PropName, 32u, "gyro-nominal-extr-cal"))
+            AopExtractLoc0Packet(PropVal, PropSize, &Dev->GyroCal[1]);
+        else if (AppleAdtStrEq(PropName, 32u, "gyro-range-extr-cal"))
+            AopExtractLoc0Packet(PropVal, PropSize, &Dev->GyroCal[2]);
+    }
+    return 1;
 }
 
 static void AopLoadAdtCalibration(PAOP_DEVICE_CONTEXT Dev)
 {
     PHYSICAL_ADDRESS pa;
     PVOID va;
-    SIZE_T mapBytes = Dev->HasSetupPort ? AOP_ADT_MAP_BYTES_J813 : AOP_ADT_MAP_BYTES_T6031;
+    uint32_t chipId = 0u;
+    SIZE_T mapBytes;
 
-    pa.QuadPart = (LONGLONG)AOP_ADT_PA;
+    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
     /* Aura EL2 maps ADT_EL2_42_BIT as Normal WB in Stage-2 (hv_map_hw);
      * MmCached is required so unaligned ADT string/calibration copies never
      * trigger ARM64 Device-memory alignment faults (0x80000002). */
+    va = MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
+    if (!va)
+        return;
+    chipId = AppleAdtDetectChipId((const uint8_t *)va, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace(va, APPLE_ADT_PROBE_BYTES);
+
+    mapBytes = (chipId != 0u) ? AppleAdtMapBytesForChip(chipId) : APPLE_ADT_MAP_BYTES_DEFAULT;
     va = MmMapIoSpace(pa, mapBytes, MmCached);
     if (!va)
         return;
 
-    (void)AopAdtWalkNode(Dev, (const uint8_t *)va, mapBytes, 0u, 0u, FALSE);
+    (void)AppleAdtWalkProps((const uint8_t *)va, (uint32_t)mapBytes, AopAdtPropCallback, Dev);
     MmUnmapIoSpace(va, mapBytes);
 
     if (Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid)

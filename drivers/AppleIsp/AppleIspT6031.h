@@ -27,7 +27,7 @@
 #include <ntddk.h>
 #include <stdint.h>
 
-#include "../AppleAne/AppleAdtCore.h"
+#include "AppleAdtCore.h"
 
 struct _NTASI_ISP_DEVICE;
 struct ntasi_isp_frame_geometry;
