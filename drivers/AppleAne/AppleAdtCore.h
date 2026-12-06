@@ -15,7 +15,8 @@
 #include <stddef.h>
 
 #define APPLE_ADT_AURA_EL2_PA        0x5300000000ULL
-#define APPLE_ADT_MAP_BYTES          0x7C000u /* 496 KiB (exact devtree_size) */
+#define APPLE_ADT_MAP_BYTES          0x7C000u /* 496 KiB (J813 devtree_size) */
+#define APPLE_ADT_MAP_BYTES_T6031    0x98000u /* 608 KiB (J516c devtree_size) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
 #define APPLE_ADT_MAX_DEPTH          16u
 
@@ -191,16 +192,26 @@ AppleAdtWalkNode(APPLE_ADT_WALK_CTX *ctx, uint32_t *pos, uint32_t depth)
     int isChosen = (depth == 1u && AppleAdtStrEq(nodeName, nodeNameLen, "chosen"));
     int inArmIo  = (depth >= 2u && AppleAdtStrEq(ctx->Path[1], ctx->PathLen[1], "arm-io"));
     int isAne    = inArmIo && (
-        (depth == 2u && AppleAdtStrEq(nodeName, nodeNameLen, "ane")) ||
-        (depth == 3u && AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "ane")));
+        (depth == 2u && (AppleAdtStrEq(nodeName, nodeNameLen, "ane") ||
+                         AppleAdtStrEq(nodeName, nodeNameLen, "ane0"))) ||
+        (depth == 3u && (AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "ane") ||
+                         AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "ane0"))));
     int isIsp    = inArmIo && (
-        (depth == 2u && AppleAdtStrEq(nodeName, nodeNameLen, "isp")) ||
-        (depth == 3u && AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "isp")));
+        (depth == 2u && (AppleAdtStrEq(nodeName, nodeNameLen, "isp") ||
+                         AppleAdtStrEq(nodeName, nodeNameLen, "isp0"))) ||
+        (depth == 3u && (AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "isp") ||
+                         AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "isp0"))));
     int isAve    = inArmIo && (
-        (depth == 2u && AppleAdtStrEq(nodeName, nodeNameLen, "ave")) ||
-        (depth == 3u && AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "ave")));
-    int isDartAne = (inArmIo && depth == 2u && AppleAdtStrEq(nodeName, nodeNameLen, "dart-ane"));
-    int isDartIsp = (inArmIo && depth == 2u && AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp"));
+        (depth == 2u && (AppleAdtStrEq(nodeName, nodeNameLen, "ave") ||
+                         AppleAdtStrEq(nodeName, nodeNameLen, "ave0"))) ||
+        (depth == 3u && (AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "ave") ||
+                         AppleAdtStrEq(ctx->Path[2], ctx->PathLen[2], "ave0"))));
+    int isDartAne = (inArmIo && depth == 2u &&
+                     (AppleAdtStrEq(nodeName, nodeNameLen, "dart-ane") ||
+                      AppleAdtStrEq(nodeName, nodeNameLen, "dart-ane0")));
+    int isDartIsp = (inArmIo && depth == 2u &&
+                     (AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp") ||
+                      AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp0")));
 
     /* Pass 2: extract target properties. */
     if (isChosen || isAne || isIsp || isAve || isDartAne || isDartIsp) {
