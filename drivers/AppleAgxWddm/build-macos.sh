@@ -139,7 +139,10 @@ sources=(
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
     "$driver_dir/km/AppleAgxWddmMemory.c"
+    "$driver_dir/km/AppleAgxWddmMemoryPool.c"
+    "$driver_dir/km/AppleAgxWddmMemoryCdd.c"
     "$driver_dir/km/AppleAgxWddmPaging.c"
+    "$driver_dir/km/AppleAgxWddmPagingTwins.c"
     "$driver_dir/km/AppleAgxWddmProcess.c"
     "$driver_dir/km/AppleAgxWddmProbe.c"
     "$driver_dir/km/AppleAgxWddmProfile.c"
@@ -148,6 +151,7 @@ sources=(
     "$driver_dir/km/AppleAgxWddmRender.c"
     "$driver_dir/km/AppleAgxWddmRtkit.c"
     "$driver_dir/km/AppleAgxWddmSubmit.c"
+    "$driver_dir/km/AppleAgxWddmSubmitSync.c"
     "$driver_dir/km/AppleAgxWddmUat.c"
     "$driver_dir/core/agxw_barrier_elision.c"
     "$driver_dir/core/agxw_backing_pool.c"
@@ -275,6 +279,8 @@ sources=(
     "$project_dir/drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayDirectDmmCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayAsync.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayInterfaces.c"
 )
 
 objs=()
@@ -282,7 +288,9 @@ for src in $sources; do
     obj="$out/${src:t:r}.obj"
     print "  CC  ${src:t}"
     extra_flags=()
-    if [[ $src == "$project_dir/drivers/AppleDisplay/AppleDisplay.c" ]]; then
+    if [[ $src == "$project_dir/drivers/AppleDisplay/AppleDisplay.c" ||
+          $src == "$project_dir/drivers/AppleDisplay/AppleDisplayAsync.c" ||
+          $src == "$project_dir/drivers/AppleDisplay/AppleDisplayInterfaces.c" ]]; then
         # Standalone-only AddDevice/DriverEntry callbacks are deliberately
         # unreachable in library mode; the full miniport owns those outer
         # lifecycle boundaries.
