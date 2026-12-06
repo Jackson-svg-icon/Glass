@@ -13,6 +13,7 @@
 typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         Present;
     uint32_t        PortIndex;
+    uint8_t         SpmiBus;      /* 0 = nub-spmi-a0, 1 = nub-spmi-a1 (J516c Port 2) */
     uint8_t         HpmUsid;
     BOOLEAN         HpmAwake;
 
@@ -48,23 +49,25 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFDEVICE       Device;
-    WDFINTERRUPT    Interrupt;
+    WDFINTERRUPT    Interrupts[2];
+    ULONG           InterruptObjCount;
     WDFWAITLOCK     Lock;
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
 
-    /* Shared MMIO windows from ACPI\AURA8158 */
-    volatile uint8_t *SpmiBase;      /* 0x388908000 (0x4000) */
-    ULONG             SpmiLen;
-    volatile uint8_t *PmgrNubBase;   /* 0x388280070 (0x80) */
+    /* Shared MMIO windows from ACPI\AURA8158 (J813) or ACPI\AURA6038 (J516c) */
+    volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (T6031 only) */
+    ULONG             SpmiLen[2];
+    volatile uint8_t *PmgrNubBase;
     ULONG             PmgrNubLen;
-    volatile uint8_t *PmgrAtcBase;   /* 0x3807002C8 (0x10) */
+    volatile uint8_t *PmgrAtcBase;
     ULONG             PmgrAtcLen;
     uint8_t          *HandoffBase;   /* 0x10000 reserved memory ('AUCT') */
     ULONG             HandoffLen;
 
     BOOLEAN         HandoffValid;
+    BOOLEAN         IsT6031;
     uint32_t        ChipId;
     uint32_t        BoardId;
     uint32_t        GuestPortMask;

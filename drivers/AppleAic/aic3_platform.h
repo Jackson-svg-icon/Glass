@@ -43,7 +43,7 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8142_aliases(size_t *count);
  */
 struct ntasi_aic3_csrt_v1 ntasi_aic3_t6031_fixture(void);
 
-#define NTASI_AIC3_T6031_ALIAS_COUNT 7u
+#define NTASI_AIC3_T6031_ALIAS_COUNT 25u
 
 const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6031_aliases(size_t *count);
 

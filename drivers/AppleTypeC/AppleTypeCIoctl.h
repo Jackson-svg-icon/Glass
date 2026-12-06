@@ -93,7 +93,7 @@ typedef struct _AURA_USBC_HANDOFF_HEADER {
 #define APPLE_TYPEC_PIPE_USB3   1u
 #define APPLE_TYPEC_PIPE_USB4   2u
 
-#define APPLE_TYPEC_MAX_PORTS   2u
+#define APPLE_TYPEC_MAX_PORTS   4u
 
 typedef struct _APPLE_TYPEC_PORT_STATUS {
     uint32_t Present;

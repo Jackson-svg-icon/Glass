@@ -79,12 +79,13 @@ static const char *ModeName(uint32_t m)
     }
 }
 
-static const char *PipeName(uint32_t p)
+static const char *PipeName(uint32_t chipId, uint32_t p)
 {
+    int t6031 = (chipId == 0x6031u || chipId == 0x6034u);
     switch (p) {
-    case APPLE_TYPEC_PIPE_DUMMY: return "DUMMY(0x42)";
-    case APPLE_TYPEC_PIPE_USB3:  return "USB3(0x10)";
-    case APPLE_TYPEC_PIPE_USB4:  return "USB4(0x21)";
+    case APPLE_TYPEC_PIPE_DUMMY: return t6031 ? "DUMMY(0x22)" : "DUMMY(0x42)";
+    case APPLE_TYPEC_PIPE_USB3:  return t6031 ? "USB3(0x08)"  : "USB3(0x10)";
+    case APPLE_TYPEC_PIPE_USB4:  return t6031 ? "USB4(0x11)"  : "USB4(0x21)";
     default: return "?";
     }
 }
@@ -124,7 +125,7 @@ static void PrintStatus(HANDLE h)
                   p->Usb2Conn, p->Usb3Conn, p->Usb3Gen2, p->Usb4Conn, p->TbtConn, p->DpConn,
                   p->CableSpeed, p->PartnerVid, p->PartnerPid);
         print_fmt("    PHY : active=%s override=%s pipe=%s reconfigs=%u last_err=0x%08x\n",
-                  ModeName(p->ActivePhyMode), ModeName(p->OverrideMode), PipeName(p->PipeState),
+                  ModeName(p->ActivePhyMode), ModeName(p->OverrideMode), PipeName(resp.ChipId, p->PipeState),
                   p->ReconfigCount, p->LastError);
         print_fmt("    Regs: PWR=0x%08x LANE=0x%08x XBAR=0x%08x RCAL1=0x%08x MUX=0x%08x AON=0x%08x NSO=0x%08x USB2=(0x%x,0x%x,0x%x)\n",
                   p->RegPowerCtrl, p->RegLaneMode, p->RegCrossbar, p->RegRcal1,

@@ -51,7 +51,13 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
  * Hardware register definitions (verified against Linux atc.c & Aura spmi.c)
  * ------------------------------------------------------------------------- */
 
-/* Apple Gen 4 SPMI (nub-spmi-a0 @ 0x388908000) */
+/* Apple Gen 3 (T6031 nub-spmi-a0/a1) & Gen 4 (T8142 nub-spmi-a0) SPMI */
+#define SPMI_GEN3_STATUS            0x000u
+#define SPMI_GEN3_CMD               0x004u
+#define SPMI_GEN3_REPLY             0x008u
+#define SPMI_GEN3_STATUS_RX_EMPTY   (1u << 24)
+#define SPMI_GEN3_STATUS_TX_EMPTY   (1u << 8)
+
 #define SPMI_GEN4_STATUS            0x200u
 #define SPMI_GEN4_CMD               0x210u
 #define SPMI_GEN4_REPLY             0x220u
@@ -161,6 +167,9 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define PIPE_OVERRIDE_VAL_RXDET0    (1u << 1)
 #define PIPE_OVERRIDE_VAL_RXDET1    (1u << 2)
 #define PIPE_MUX_CTRL               0x0Cu
+#define PIPE_MUX_CLK_MASK_T8122     0x38u
+#define PIPE_MUX_CLK_SHIFT_T8122    3u
+#define PIPE_MUX_DATA_MASK_T8122    0x07u
 #define PIPE_MUX_CLK_MASK_T8142     0x70u
 #define PIPE_MUX_CLK_SHIFT_T8142    4u
 #define PIPE_MUX_DATA_MASK_T8142    0x03u
@@ -195,8 +204,16 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define USB2PHY_MISCTUNE            0x1Cu
 #define USB2PHY_MISCTUNE_CLK_GATES  ((1u << 29) | (1u << 30))
 
-/* J813 Ace3 USIDs (verified from live J813 ADT /arm-io/nub-spmi-a0/hpm{0,1}) */
-static const uint8_t gJ813HpmUsids[APPLE_TYPEC_MAX_PORTS] = { 0x0Cu, 0x0Au };
+/* Ace3 HPM topology:
+ * - J813 (T8142): single Gen-4 SPMI bus (nub-spmi-a0), p0=0x0C, p1=0x0A.
+ * - J516c (T6031): dual Gen-3 SPMI buses:
+ *     p0 (USB0, left-back)  -> nub-spmi-a0 (bus 0), USID 0x0C
+ *     p1 (USB1, left-front) -> nub-spmi-a0 (bus 0), USID 0x0A
+ *     p2 (USB2, right)      -> nub-spmi-a1 (bus 1), USID 0x08
+ *   MagSafe 3 (hpm5, USID 0x06 on bus 0) and the Aura proxy port are never touched. */
+static const uint8_t gJ813HpmUsids[APPLE_TYPEC_MAX_PORTS]  = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu };
+static const uint8_t gJ516cHpmBus[APPLE_TYPEC_MAX_PORTS]   = { 0u,    0u,    1u,    0u    };
+static const uint8_t gJ516cHpmUsids[APPLE_TYPEC_MAX_PORTS] = { 0x0Cu, 0x0Au, 0x08u, 0xFFu };
 
 /* -------------------------------------------------------------------------
  * MMIO & delay helpers
@@ -274,7 +291,7 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         hdr->Version != AURA_USBC_HANDOFF_VERSION ||
         hdr->UsedBytes < sizeof(*hdr) ||
         hdr->UsedBytes > Ctx->HandoffLen ||
-        hdr->SectionCount > 64u) {
+        hdr->SectionCount > 128u) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "invalid AUCT handoff header magic=0x%08x ver=%u used=%u\n",
                   hdr->Magic, hdr->Version, hdr->UsedBytes);
         return;
@@ -302,6 +319,7 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     Ctx->HandoffValid = TRUE;
     Ctx->ChipId = hdr->ChipId;
     Ctx->BoardId = hdr->BoardId;
+    Ctx->IsT6031 = (Ctx->ChipId == 0x6031u || Ctx->ChipId == 0x6034u) ? TRUE : FALSE;
     Ctx->GuestPortMask = hdr->GuestPortMask;
     Ctx->HandoffSections = hdr->SectionCount;
     TYPEC_LOG(DPFLTR_INFO_LEVEL, "AUCT handoff valid: chip=0x%x board=0x%x guest_mask=0x%x sections=%u\n",
@@ -348,20 +366,28 @@ static ULONG ApplyHandoffSection(
 }
 
 /* -------------------------------------------------------------------------
- * Gen 4 SPMI + Ace3 (sn201202x) client (polled, matches Aura spmi.c/tps6598x.c)
+ * Gen 3 (T6031) & Gen 4 (T8142) SPMI + Ace3 (sn201202x) client (polled)
  * ------------------------------------------------------------------------- */
 
-static void SpmiDrainRx(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+static void SpmiDrainRx(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus) {
+    if (Bus >= 2u || Ctx->SpmiBase[Bus] == NULL) {
+        return;
+    }
+    volatile uint8_t *base = Ctx->SpmiBase[Bus];
+    uint32_t statusOff = Ctx->IsT6031 ? SPMI_GEN3_STATUS : SPMI_GEN4_STATUS;
+    uint32_t replyOff  = Ctx->IsT6031 ? SPMI_GEN3_REPLY  : SPMI_GEN4_REPLY;
+    uint32_t rxEmpty   = Ctx->IsT6031 ? SPMI_GEN3_STATUS_RX_EMPTY : SPMI_STATUS_RX_EMPTY;
     for (int i = 0; i < 64; i++) {
-        if (RegRead32(Ctx->SpmiBase, SPMI_GEN4_STATUS) & SPMI_STATUS_RX_EMPTY) {
+        if (RegRead32(base, statusOff) & rxEmpty) {
             break;
         }
-        (void)RegRead32(Ctx->SpmiBase, SPMI_GEN4_REPLY);
+        (void)RegRead32(base, replyOff);
     }
 }
 
 static NTSTATUS SpmiRawCommand(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint8_t Bus,
     uint8_t Usid,
     uint8_t Opc,
     uint16_t Extra,
@@ -371,41 +397,48 @@ static NTSTATUS SpmiRawCommand(
     size_t LenOut
     )
 {
-    if (Ctx->SpmiBase == NULL || Usid > 15 || LenOut > 16 || LenIn > 16) {
+    if (Bus >= 2u || Ctx->SpmiBase[Bus] == NULL || Usid > 15 || LenOut > 16 || LenIn > 16) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    SpmiDrainRx(Ctx);
-    if (!PollReg32(Ctx->SpmiBase, SPMI_GEN4_STATUS, SPMI_STATUS_TX_EMPTY, SPMI_STATUS_TX_EMPTY, 5000)) {
+    volatile uint8_t *base = Ctx->SpmiBase[Bus];
+    uint32_t statusOff = Ctx->IsT6031 ? SPMI_GEN3_STATUS : SPMI_GEN4_STATUS;
+    uint32_t cmdOff    = Ctx->IsT6031 ? SPMI_GEN3_CMD    : SPMI_GEN4_CMD;
+    uint32_t replyOff  = Ctx->IsT6031 ? SPMI_GEN3_REPLY  : SPMI_GEN4_REPLY;
+    uint32_t rxEmpty   = Ctx->IsT6031 ? SPMI_GEN3_STATUS_RX_EMPTY : SPMI_STATUS_RX_EMPTY;
+    uint32_t txEmpty   = Ctx->IsT6031 ? SPMI_GEN3_STATUS_TX_EMPTY : SPMI_STATUS_TX_EMPTY;
+
+    SpmiDrainRx(Ctx, Bus);
+    if (!PollReg32(base, statusOff, txEmpty, txEmpty, 5000)) {
         return STATUS_IO_TIMEOUT;
     }
 
     uint32_t cmd = ((uint32_t)Extra << 16) | SPMI_CMD_ACTIVE | ((uint32_t)Usid << 8) | Opc;
-    RegWrite32(Ctx->SpmiBase, SPMI_GEN4_CMD, cmd);
+    RegWrite32(base, cmdOff, cmd);
 
     for (size_t i = 0; i < LenIn; ) {
         uint32_t word = 0;
         for (size_t j = 0; j < 4 && i < LenIn; j++, i++) {
             word |= ((uint32_t)DataIn[i]) << (j * 8);
         }
-        RegWrite32(Ctx->SpmiBase, SPMI_GEN4_CMD, word);
+        RegWrite32(base, cmdOff, word);
     }
 
-    if (!PollReg32(Ctx->SpmiBase, SPMI_GEN4_STATUS, SPMI_STATUS_RX_EMPTY, 0, 10000)) {
+    if (!PollReg32(base, statusOff, rxEmpty, 0, 10000)) {
         return STATUS_IO_TIMEOUT;
     }
 
-    uint32_t reply = RegRead32(Ctx->SpmiBase, SPMI_GEN4_REPLY);
+    uint32_t reply = RegRead32(base, replyOff);
     if ((reply & 0xFFu) != Opc || ((reply >> 8) & 0x0Fu) != Usid) {
-        SpmiDrainRx(Ctx);
+        SpmiDrainRx(Ctx, Bus);
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
     for (size_t i = 0; i < LenOut; ) {
-        if (!PollReg32(Ctx->SpmiBase, SPMI_GEN4_STATUS, SPMI_STATUS_RX_EMPTY, 0, 2000)) {
+        if (!PollReg32(base, statusOff, rxEmpty, 0, 2000)) {
             return STATUS_IO_TIMEOUT;
         }
-        uint32_t word = RegRead32(Ctx->SpmiBase, SPMI_GEN4_REPLY);
+        uint32_t word = RegRead32(base, replyOff);
         for (size_t j = 0; j < 4 && i < LenOut; j++, i++) {
             DataOut[i] = (uint8_t)(word >> (j * 8));
         }
@@ -421,19 +454,19 @@ static NTSTATUS SpmiRawCommand(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS SpmiWakeup(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid) {
-    NTSTATUS st = SpmiRawCommand(Ctx, Usid, SPMI_OPC_WAKEUP, 0, NULL, 0, NULL, 0);
+static NTSTATUS SpmiWakeup(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus, uint8_t Usid) {
+    NTSTATUS st = SpmiRawCommand(Ctx, Bus, Usid, SPMI_OPC_WAKEUP, 0, NULL, 0, NULL, 0);
     if (NT_SUCCESS(st)) {
         DelayUs(10000);
     }
     return st;
 }
 
-static NTSTATUS SpmiExtRead(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8_t Addr, uint8_t *Buf, size_t Len) {
+static NTSTATUS SpmiExtRead(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus, uint8_t Usid, uint8_t Addr, uint8_t *Buf, size_t Len) {
     size_t off = 0;
     while (off < Len) {
         size_t chunk = (Len - off > 16) ? 16 : (Len - off);
-        NTSTATUS st = SpmiRawCommand(Ctx, Usid, (uint8_t)(SPMI_OPC_EXT_READ | (chunk - 1)),
+        NTSTATUS st = SpmiRawCommand(Ctx, Bus, Usid, (uint8_t)(SPMI_OPC_EXT_READ | (chunk - 1)),
                                      (uint16_t)(Addr + off), NULL, 0, Buf + off, chunk);
         if (!NT_SUCCESS(st)) {
             return st;
@@ -443,11 +476,11 @@ static NTSTATUS SpmiExtRead(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS SpmiExtWrite(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8_t Addr, const uint8_t *Buf, size_t Len) {
+static NTSTATUS SpmiExtWrite(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus, uint8_t Usid, uint8_t Addr, const uint8_t *Buf, size_t Len) {
     size_t off = 0;
     while (off < Len) {
         size_t chunk = (Len - off > 16) ? 16 : (Len - off);
-        NTSTATUS st = SpmiRawCommand(Ctx, Usid, (uint8_t)(SPMI_OPC_EXT_WRITE | (chunk - 1)),
+        NTSTATUS st = SpmiRawCommand(Ctx, Bus, Usid, (uint8_t)(SPMI_OPC_EXT_WRITE | (chunk - 1)),
                                      (uint16_t)(Addr + off), Buf + off, chunk, NULL, 0);
         if (!NT_SUCCESS(st)) {
             return st;
@@ -457,16 +490,16 @@ static NTSTATUS SpmiExtWrite(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS Ace3SelectReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uint8_t Reg) {
+static NTSTATUS Ace3SelectReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus, uint8_t Usid, uint8_t Reg) {
     uint8_t r7 = Reg & 0x7Fu;
-    NTSTATUS st = SpmiRawCommand(Ctx, Usid, (uint8_t)(SPMI_OPC_ZERO_WRITE | r7),
+    NTSTATUS st = SpmiRawCommand(Ctx, Bus, Usid, (uint8_t)(SPMI_OPC_ZERO_WRITE | r7),
                                  (uint16_t)((uint16_t)r7 << 8), NULL, 0, NULL, 0);
     if (!NT_SUCCESS(st)) {
         return st;
     }
     for (int attempt = 0; attempt < 50; attempt++) {
         uint8_t sel = 0xFF;
-        st = SpmiExtRead(Ctx, Usid, ACE3_SPMI_REG_SELECT, &sel, 1);
+        st = SpmiExtRead(Ctx, Bus, Usid, ACE3_SPMI_REG_SELECT, &sel, 1);
         if (!NT_SUCCESS(st)) {
             return st;
         }
@@ -483,41 +516,41 @@ static NTSTATUS Ace3SelectReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Usid, uin
 
 static NTSTATUS Ace3ReadReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint8_t Reg, uint8_t *Buf, size_t Len) {
     if (!Port->HpmAwake) {
-        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
             Port->HpmAwake = TRUE;
         }
     }
-    NTSTATUS st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+    NTSTATUS st = Ace3SelectReg(Ctx, Port->SpmiBus, Port->HpmUsid, Reg);
     if (!NT_SUCCESS(st)) {
         /* Retry once after wakeup in case HPM went to low-power state. */
-        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
             Port->HpmAwake = TRUE;
-            st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+            st = Ace3SelectReg(Ctx, Port->SpmiBus, Port->HpmUsid, Reg);
         }
         if (!NT_SUCCESS(st)) {
             return st;
         }
     }
-    return SpmiExtRead(Ctx, Port->HpmUsid, ACE3_SPMI_REG_DATA, Buf, Len);
+    return SpmiExtRead(Ctx, Port->SpmiBus, Port->HpmUsid, ACE3_SPMI_REG_DATA, Buf, Len);
 }
 
 static NTSTATUS Ace3WriteReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint8_t Reg, const uint8_t *Buf, size_t Len) {
     if (!Port->HpmAwake) {
-        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
             Port->HpmAwake = TRUE;
         }
     }
-    NTSTATUS st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+    NTSTATUS st = Ace3SelectReg(Ctx, Port->SpmiBus, Port->HpmUsid, Reg);
     if (!NT_SUCCESS(st)) {
-        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->HpmUsid))) {
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
             Port->HpmAwake = TRUE;
-            st = Ace3SelectReg(Ctx, Port->HpmUsid, Reg);
+            st = Ace3SelectReg(Ctx, Port->SpmiBus, Port->HpmUsid, Reg);
         }
         if (!NT_SUCCESS(st)) {
             return st;
         }
     }
-    return SpmiExtWrite(Ctx, Port->HpmUsid, ACE3_SPMI_REG_DATA, Buf, Len);
+    return SpmiExtWrite(Ctx, Port->SpmiBus, Port->HpmUsid, ACE3_SPMI_REG_DATA, Buf, Len);
 }
 
 static NTSTATUS Ace3Exec4cc(
@@ -573,27 +606,34 @@ static BOOLEAN PipeClearStaleLock(PAPPLE_TYPEC_PORT_STATE Port, ULONG TimeoutUs)
     return TRUE;
 }
 
-static void PipeSetMuxT8142(PAPPLE_TYPEC_PORT_STATE Port, uint32_t DataSel, uint32_t ClkSel) {
-    RegMask32(Port->Pipe, PIPE_MUX_CTRL, PIPE_MUX_CLK_MASK_T8142,
-              PIPE_MUX_CLK_OFF << PIPE_MUX_CLK_SHIFT_T8142);
+static void PipeSetMux(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint32_t DataSel, uint32_t ClkSel) {
+    uint32_t clkMask  = Ctx->IsT6031 ? PIPE_MUX_CLK_MASK_T8122  : PIPE_MUX_CLK_MASK_T8142;
+    uint32_t clkShift = Ctx->IsT6031 ? PIPE_MUX_CLK_SHIFT_T8122 : PIPE_MUX_CLK_SHIFT_T8142;
+    uint32_t dataMask = Ctx->IsT6031 ? PIPE_MUX_DATA_MASK_T8122 : PIPE_MUX_DATA_MASK_T8142;
+
+    RegMask32(Port->Pipe, PIPE_MUX_CTRL, clkMask, PIPE_MUX_CLK_OFF << clkShift);
     DelayUs(10);
-    RegMask32(Port->Pipe, PIPE_MUX_CTRL, PIPE_MUX_DATA_MASK_T8142, DataSel);
+    RegMask32(Port->Pipe, PIPE_MUX_CTRL, dataMask, DataSel);
     DelayUs(10);
-    RegMask32(Port->Pipe, PIPE_MUX_CTRL, PIPE_MUX_CLK_MASK_T8142,
-              ClkSel << PIPE_MUX_CLK_SHIFT_T8142);
+    RegMask32(Port->Pipe, PIPE_MUX_CTRL, clkMask, ClkSel << clkShift);
     DelayUs(10);
 }
 
-static void PipeEnableDummyPhyT8142(PAPPLE_TYPEC_PORT_STATE Port) {
-    /* T8142: clear_boot_hold = true, park_dummy_phy = true (Linux atc.c:1833-1840) */
-    RegClear32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_BOOT_HOLD);
+static void PipeEnableDummyPhy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    /* T8142: clear_boot_hold = true, park_dummy_phy = true;
+     * T6031 (T8122): clear_boot_hold = false, park_dummy_phy = true (Linux atc.c:7943). */
+    if (!Ctx->IsT6031) {
+        RegClear32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_BOOT_HOLD);
+    }
     RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_DUMMY_PHY_EN);
 }
 
-static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN Lock) {
+static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN Lock) {
     if (Port->Pipe == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    /* atcphy_hw_t8122 sets park_pipe_unlocked = true (Linux atc.c:7942). */
+    BOOLEAN doLock = Lock && !Ctx->IsT6031;
     if (!PipeClearStaleLock(Port, 2000)) {
         TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: stale pipehandler lock before DUMMY\n", Port->PortIndex);
     }
@@ -601,23 +641,23 @@ static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN Lock) {
     RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
     RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
 
-    if (Lock) {
+    if (doLock) {
         RegSet32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
         if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, PIPE_LOCK_EN, 2000)) {
             TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipe lock timeout before DUMMY\n", Port->PortIndex);
         }
     }
 
-    PipeSetMuxT8142(Port, PIPE_MUX_DATA_DUMMY, PIPE_MUX_CLK_DUMMY);
+    PipeSetMux(Ctx, Port, PIPE_MUX_DATA_DUMMY, PIPE_MUX_CLK_DUMMY);
 
-    if (Lock) {
+    if (doLock) {
         RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
         (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 2000);
     }
 
     RegMask32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_PD_MASK, 2u);
     RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_RESET);
-    PipeEnableDummyPhyT8142(Port);
+    PipeEnableDummyPhy(Ctx, Port);
 
     Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
     return STATUS_SUCCESS;
@@ -683,7 +723,7 @@ static NTSTATUS AtcPhyHostBistT8122(PAPPLE_TYPEC_PORT_STATE Port) {
     return err;
 }
 
-static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_PORT_STATE Port) {
+static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
     if (Port->Pipe == NULL || Port->Core == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -691,8 +731,8 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_PORT_STATE Port) {
         return (NTSTATUS)0xE0000001u;
     }
 
-    /* Ensure dummy PHY is enabled so the lock handshake ACKs on T8142 */
-    PipeEnableDummyPhyT8142(Port);
+    /* Ensure dummy PHY is enabled so the lock handshake ACKs */
+    PipeEnableDummyPhy(Ctx, Port);
 
     RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
     RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
@@ -700,8 +740,8 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_PORT_STATE Port) {
     RegSet32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
     if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, PIPE_LOCK_EN, 6000)) {
         /* Matches AppleT8142USBXHCI / apple_t6050_usb3_pipe.h:61-66: when transitioning
-         * from parked DUMMY (0x42), LOCK_ACK may not assert within 6 ms; proceed with BIST & mux. */
-        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler lock timeout for USB3 (proceeding per T8142)\n",
+         * from parked DUMMY, LOCK_ACK may not assert within 6 ms; proceed with BIST & mux. */
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler lock timeout for USB3 (proceeding)\n",
                   Port->PortIndex);
     }
 
@@ -713,23 +753,25 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_PORT_STATE Port) {
         return st;
     }
 
-    PipeSetMuxT8142(Port, PIPE_MUX_DATA_USB3, PIPE_MUX_CLK_USB3);
+    PipeSetMux(Ctx, Port, PIPE_MUX_DATA_USB3, PIPE_MUX_CLK_USB3);
     RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
     RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
     if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 5000)) {
         TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: pipehandler unlock timeout after USB3\n", Port->PortIndex);
     }
 
-    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u;
-    if (mux != 0x10u) {
-        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 mux readback 0x%x != 0x10\n", Port->PortIndex, mux);
+    uint32_t muxMask = Ctx->IsT6031 ? 0x3Fu : 0x73u;
+    uint32_t muxExp  = Ctx->IsT6031 ? 0x08u : 0x10u;
+    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & muxMask;
+    if (mux != muxExp) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 mux readback 0x%x != 0x%x\n", Port->PortIndex, mux, muxExp);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
     Port->PipeState = APPLE_TYPEC_PIPE_USB3;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_PORT_STATE Port) {
+static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
     if (Port->Pipe == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -746,15 +788,17 @@ static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_PORT_STATE Port) {
                   Port->PortIndex);
     }
 
-    PipeSetMuxT8142(Port, PIPE_MUX_DATA_USB4, PIPE_MUX_CLK_USB4);
+    PipeSetMux(Ctx, Port, PIPE_MUX_DATA_USB4, PIPE_MUX_CLK_USB4);
     RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
 
     RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
     (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 6000);
 
-    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u;
-    if (mux != 0x21u) {
-        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB4 mux readback 0x%x != 0x21\n", Port->PortIndex, mux);
+    uint32_t muxMask = Ctx->IsT6031 ? 0x3Fu : 0x73u;
+    uint32_t muxExp  = Ctx->IsT6031 ? 0x11u : 0x21u;
+    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & muxMask;
+    if (mux != muxExp) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB4 mux readback 0x%x != 0x%x\n", Port->PortIndex, mux, muxExp);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
     Port->PipeState = APPLE_TYPEC_PIPE_USB4;
@@ -868,14 +912,14 @@ static NTSTATUS AtcPhyConfigureMode(
 
     /* Always park PIPE on DUMMY before changing high-speed lane mode. */
     if (Port->PipeState != APPLE_TYPEC_PIPE_DUMMY) {
-        (void)PipeSwitchToDummy(Port, TRUE);
+        (void)PipeSwitchToDummy(Ctx, Port, TRUE);
     }
 
     AtcPhyEnsureUsb2HostOn(Ctx, Port);
 
     if (Mode == APPLE_TYPEC_MODE_OFF || Mode == APPLE_TYPEC_MODE_USB2) {
         (void)AtcPhyPowerOff(Port);
-        PipeEnableDummyPhyT8142(Port);
+        PipeEnableDummyPhy(Ctx, Port);
         Port->ActivePhyMode = Mode;
         Port->ActiveFlipped = Flipped;
         Port->ReconfigCount++;
@@ -906,7 +950,12 @@ static NTSTATUS AtcPhyConfigureMode(
         nLn += ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_LANE1_CIO, p, Port->Core, Port->CoreLen);
     }
 
-    AtcPhyWakeCommonT8122(Port);
+    /* T8122 (T6031) only wakes common & calibrates RCAL1 for USB3 PIPE (Linux atc.c:2873,4298);
+     * T8142 wakes common & calibrates in every mode. */
+    BOOLEAN wakeAndRcal = (!Ctx->IsT6031 || Mode == APPLE_TYPEC_MODE_USB3);
+    if (wakeAndRcal) {
+        AtcPhyWakeCommonT8122(Port);
+    }
 
     /* Configure T8122/T8142 LANE_MODE (0x60) & CROSSBAR (0x64) */
     uint32_t laneMode = 0;
@@ -932,7 +981,8 @@ static NTSTATUS AtcPhyConfigureMode(
 
     /* Release PHY reset and wait for RCAL1 calibration done (Linux atc.c:4287-4308) */
     RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
-    if (!PollReg32(Port->Core, AUS_COMMON_DIG_RCAL1, AUS_COMMON_DIG_RCAL1_DONE,
+    if (wakeAndRcal &&
+        !PollReg32(Port->Core, AUS_COMMON_DIG_RCAL1, AUS_COMMON_DIG_RCAL1_DONE,
                    AUS_COMMON_DIG_RCAL1_DONE, 100000)) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: RCAL1 calibration timeout (mode=%u, RCAL1=0x%x)\n",
                   Port->PortIndex, Mode, RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1));
@@ -941,11 +991,11 @@ static NTSTATUS AtcPhyConfigureMode(
     }
 
     if (Mode == APPLE_TYPEC_MODE_USB3) {
-        st = PipeSwitchToUsb3Host(Port);
+        st = PipeSwitchToUsb3Host(Ctx, Port);
         if (!NT_SUCCESS(st)) {
             TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 PIPE switch failed 0x%08x; parking DUMMY\n",
                       Port->PortIndex, st);
-            (void)PipeSwitchToDummy(Port, FALSE);
+            (void)PipeSwitchToDummy(Ctx, Port, FALSE);
             Port->LastError = (uint32_t)st;
             return st;
         }
@@ -1196,11 +1246,11 @@ VOID AppleTypeCEvtIoDeviceControl(
             } else {
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
                 if (in->PipeTarget == APPLE_TYPEC_PIPE_DUMMY) {
-                    status = PipeSwitchToDummy(port, TRUE);
+                    status = PipeSwitchToDummy(ctx, port, TRUE);
                 } else if (in->PipeTarget == APPLE_TYPEC_PIPE_USB3) {
-                    status = PipeSwitchToUsb3Host(port);
+                    status = PipeSwitchToUsb3Host(ctx, port);
                 } else if (in->PipeTarget == APPLE_TYPEC_PIPE_USB4) {
-                    status = PipeSwitchToUsb4Routed(port);
+                    status = PipeSwitchToUsb4Routed(ctx, port);
                 } else {
                     status = STATUS_INVALID_PARAMETER;
                 }
@@ -1269,14 +1319,14 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
 {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    CM_PARTIAL_RESOURCE_DESCRIPTOR mems[32];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR mems[48];
     ULONG memCount = 0;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (d != NULL && d->Type == CmResourceTypeMemory && memCount < 32) {
+        if (d != NULL && d->Type == CmResourceTypeMemory && memCount < ARRAYSIZE(mems)) {
             mems[memCount++] = *d;
         }
     }
@@ -1287,8 +1337,8 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    ctx->SpmiBase    = MapMmio(mems[0].u.Memory.Start, mems[0].u.Memory.Length, FALSE);
-    ctx->SpmiLen     = mems[0].u.Memory.Length;
+    ctx->SpmiBase[0] = MapMmio(mems[0].u.Memory.Start, mems[0].u.Memory.Length, FALSE);
+    ctx->SpmiLen[0]  = mems[0].u.Memory.Length;
     ctx->PmgrNubBase = MapMmio(mems[1].u.Memory.Start, mems[1].u.Memory.Length, FALSE);
     ctx->PmgrNubLen  = mems[1].u.Memory.Length;
     ctx->PmgrAtcBase = MapMmio(mems[2].u.Memory.Start, mems[2].u.Memory.Length, FALSE);
@@ -1296,7 +1346,7 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
     ctx->HandoffBase = (uint8_t *)MapMmio(mems[3].u.Memory.Start, mems[3].u.Memory.Length, TRUE);
     ctx->HandoffLen  = mems[3].u.Memory.Length;
 
-    if (!ctx->SpmiBase || !ctx->PmgrNubBase || !ctx->PmgrAtcBase || !ctx->HandoffBase) {
+    if (!ctx->SpmiBase[0] || !ctx->PmgrNubBase || !ctx->PmgrAtcBase || !ctx->HandoffBase) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1306,11 +1356,26 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
     }
 
     ULONG idx = 4;
+    ULONG perPortMems = 7;
+    if (ctx->IsT6031) {
+        if (memCount < 5) {
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6031 expected >= 5 shared memory resources, got %lu\n", memCount);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        ctx->SpmiBase[1] = MapMmio(mems[4].u.Memory.Start, mems[4].u.Memory.Length, FALSE);
+        ctx->SpmiLen[1]  = mems[4].u.Memory.Length;
+        if (!ctx->SpmiBase[1]) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        idx = 5;
+        perPortMems = 6; /* T6031 has no LIOA aperture */
+    }
+
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         if ((ctx->GuestPortMask & (1u << p)) == 0) {
             continue;
         }
-        if (idx + 7 > memCount) {
+        if (idx + perPortMems > memCount) {
             TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u missing MMIO resources (idx=%lu count=%lu)\n",
                       p, idx, memCount);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1319,25 +1384,34 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         RtlZeroMemory(port, sizeof(*port));
         port->Present    = TRUE;
         port->PortIndex  = p;
-        port->HpmUsid    = gJ813HpmUsids[p];
-        port->Core       = MapMmio(mems[idx + 0].u.Memory.Start, mems[idx + 0].u.Memory.Length, FALSE);
-        port->CoreLen    = mems[idx + 0].u.Memory.Length;
-        port->Axi2af     = MapMmio(mems[idx + 1].u.Memory.Start, mems[idx + 1].u.Memory.Length, FALSE);
-        port->Axi2afLen  = mems[idx + 1].u.Memory.Length;
-        port->Lioa       = MapMmio(mems[idx + 2].u.Memory.Start, mems[idx + 2].u.Memory.Length, FALSE);
-        port->LioaLen    = mems[idx + 2].u.Memory.Length;
-        port->Usb2Phy    = MapMmio(mems[idx + 3].u.Memory.Start, mems[idx + 3].u.Memory.Length, FALSE);
-        port->Usb2PhyLen = mems[idx + 3].u.Memory.Length;
-        port->Usb2Evt    = MapMmio(mems[idx + 4].u.Memory.Start, mems[idx + 4].u.Memory.Length, FALSE);
-        port->Usb2EvtLen = mems[idx + 4].u.Memory.Length;
-        port->Pipe       = MapMmio(mems[idx + 5].u.Memory.Start, mems[idx + 5].u.Memory.Length, FALSE);
-        port->PipeLen    = mems[idx + 5].u.Memory.Length;
-        port->DrdCfg     = MapMmio(mems[idx + 6].u.Memory.Start, mems[idx + 6].u.Memory.Length, FALSE);
-        port->DrdCfgLen  = mems[idx + 6].u.Memory.Length;
-        idx += 7;
+        port->SpmiBus    = ctx->IsT6031 ? gJ516cHpmBus[p] : 0u;
+        port->HpmUsid    = ctx->IsT6031 ? gJ516cHpmUsids[p] : gJ813HpmUsids[p];
+        port->Core       = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+        port->CoreLen    = mems[idx].u.Memory.Length;
+        idx++;
+        port->Axi2af     = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+        port->Axi2afLen  = mems[idx].u.Memory.Length;
+        idx++;
+        if (!ctx->IsT6031) {
+            port->Lioa    = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+            port->LioaLen = mems[idx].u.Memory.Length;
+            idx++;
+        }
+        port->Usb2Phy    = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+        port->Usb2PhyLen = mems[idx].u.Memory.Length;
+        idx++;
+        port->Usb2Evt    = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+        port->Usb2EvtLen = mems[idx].u.Memory.Length;
+        idx++;
+        port->Pipe       = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+        port->PipeLen    = mems[idx].u.Memory.Length;
+        idx++;
+        port->DrdCfg     = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
+        port->DrdCfgLen  = mems[idx].u.Memory.Length;
+        idx++;
 
-        if (!port->Core || !port->Axi2af || !port->Lioa || !port->Usb2Phy ||
-            !port->Usb2Evt || !port->Pipe || !port->DrdCfg) {
+        if (!port->Core || !port->Axi2af || (!ctx->IsT6031 && !port->Lioa) ||
+            !port->Usb2Phy || !port->Usb2Evt || !port->Pipe || !port->DrdCfg) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
@@ -1377,7 +1451,8 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         UnmapIf(&ctx->Ports[p].DrdCfg,  &ctx->Ports[p].DrdCfgLen);
         ctx->Ports[p].Present = FALSE;
     }
-    UnmapIf(&ctx->SpmiBase,    &ctx->SpmiLen);
+    UnmapIf(&ctx->SpmiBase[0], &ctx->SpmiLen[0]);
+    UnmapIf(&ctx->SpmiBase[1], &ctx->SpmiLen[1]);
     UnmapIf(&ctx->PmgrNubBase, &ctx->PmgrNubLen);
     UnmapIf(&ctx->PmgrAtcBase, &ctx->PmgrAtcLen);
     if (ctx->HandoffBase != NULL && ctx->HandoffLen != 0) {
@@ -1401,7 +1476,7 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
             continue;
         }
         /* Wake guest Ace3 HPM, ensure S0 power state (SSPS 0), and bring up ATCPHY! */
-        if (NT_SUCCESS(SpmiWakeup(ctx, port->HpmUsid))) {
+        if (NT_SUCCESS(SpmiWakeup(ctx, port->SpmiBus, port->HpmUsid))) {
             port->HpmAwake = TRUE;
             uint8_t pstate = 0xFF;
             if (NT_SUCCESS(Ace3ReadReg(ctx, port, ACE3_REG_POWER_STATE, &pstate, 1)) && pstate != 0) {
@@ -1475,6 +1550,27 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
         return status;
     }
 
+    /* Determine how many SPMI interrupts this hardware ID publishes (AURA6038 = 2, AURA8158 = 1). */
+    ULONG wantIrqs = 1u;
+    {
+        WCHAR hwIdBuf[128];
+        ULONG reqLen = 0;
+        RtlZeroMemory(hwIdBuf, sizeof(hwIdBuf));
+        if (NT_SUCCESS(WdfFdoInitQueryProperty(DeviceInit, DevicePropertyHardwareID,
+                                               sizeof(hwIdBuf) - sizeof(WCHAR), hwIdBuf, &reqLen))) {
+            ULONG chars = reqLen / sizeof(WCHAR);
+            for (ULONG i = 0; i + 8 <= chars; i++) {
+                if (hwIdBuf[i + 0] == L'A' && hwIdBuf[i + 1] == L'U' &&
+                    hwIdBuf[i + 2] == L'R' && hwIdBuf[i + 3] == L'A' &&
+                    hwIdBuf[i + 4] == L'6' && hwIdBuf[i + 5] == L'0' &&
+                    hwIdBuf[i + 6] == L'3' && hwIdBuf[i + 7] == L'8') {
+                    wantIrqs = 2u;
+                    break;
+                }
+            }
+        }
+    }
+
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = AppleTypeCEvtDevicePrepareHardware;
     pnp.EvtDeviceReleaseHardware = AppleTypeCEvtDeviceReleaseHardware;
@@ -1515,11 +1611,16 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
         return status;
     }
 
-    WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleTypeCEvtInterruptIsr, AppleTypeCEvtInterruptDpc);
-    status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
-    if (!NT_SUCCESS(status)) {
-        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "WdfInterruptCreate failed 0x%08x (continuing polled)\n", status);
-        ctx->Interrupt = NULL;
+    ctx->InterruptObjCount = 0;
+    for (ULONG i = 0; i < wantIrqs && i < ARRAYSIZE(ctx->Interrupts); i++) {
+        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleTypeCEvtInterruptIsr, AppleTypeCEvtInterruptDpc);
+        status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupts[i]);
+        if (NT_SUCCESS(status)) {
+            ctx->InterruptObjCount++;
+        } else {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "WdfInterruptCreate[%lu] failed 0x%08x (continuing polled)\n", i, status);
+            ctx->Interrupts[i] = NULL;
+        }
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchSequential);
