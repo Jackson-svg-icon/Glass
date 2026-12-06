@@ -1,16 +1,16 @@
-# Borealis
+# Glass
 
-**Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), user-mode graphics/media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
+**Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), Borealis GPU drivers, media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Borealis/tree/unified-windows)
+[![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Glass/tree/unified-windows)
 [![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-compatibility)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing--where-help-is-needed)
 
 [Branch Map](#multi-repo-stack--branch-map) · [Highlights & Benchmarks](#highlights--benchmarks) · [Architecture](#architecture) · [Hardware Compatibility](#hardware-compatibility) · [External Firmware](#external-firmware-and-calibration) · [Quick Start](#quick-start-build-and-test) · [Repository Layout](#repository-layout) · [Contributing](#contributing--where-help-is-needed)
 
 > [!WARNING]
-> Borealis is experimental research software. It requires Windows Test Signing
+> Glass is experimental research software. It requires Windows Test Signing
 > (`bcdedit /set testsigning on`) and can crash Windows, corrupt data, or leave
 > a test machine needing recovery. Always use disposable installations, verified
 > backups, and a known-good recovery path.
@@ -30,16 +30,16 @@
 
 | Repository | Windows Branch | Role in the Stack |
 | :--- | :--- | :--- |
-| [`aurora-silicon/Borealis`](https://github.com/aurora-silicon/Borealis/tree/unified-windows) *(this repo)* | **`unified-windows`** *(default)* | Windows 11 ARM64 kernel drivers, `AicHal`, Borealis UMDs, companion apps, and host test suites |
+| [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) *(this repo)* | **`unified-windows`** *(default)* | Windows 11 ARM64 kernel drivers, `AicHal`, **Borealis Drivers** (GPU KMD/UMDs), companion apps, and host test suites |
 | [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader, Windows hypervisor (NV2 / vGIC / handoff), and USB development proxy |
 | [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware and per-Mac ACPI / CSRT / MADT / SMBIOS publication |
-| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL UMDs |
+| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | **Borealis** user-mode GPU drivers: Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL |
 | [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows & Linux |
 
 Clone the complete Windows stack on the exact matching branches:
 
 ```sh
-git clone -b unified-windows https://github.com/aurora-silicon/Borealis.git
+git clone -b unified-windows https://github.com/aurora-silicon/Glass.git
 git clone -b unified-windows https://github.com/aurora-silicon/aura.git
 git clone -b unified-windows https://github.com/aurora-silicon/mu.git
 git clone -b unified-windows https://github.com/aurora-silicon/mesa.git
@@ -50,9 +50,9 @@ git clone -b main            https://github.com/aurora-silicon/aurora-installer.
 
 ## Highlights & Benchmarks
 
-- **Native 3D Graphics & Display:** Full WDDM kernel driver (`AppleAgxWddm`) paired with Mesa's native ARM64X Direct3D 12 (`AuroraD3D12.dll` for both native ARM64 and x64/ARM64EC Prism apps), Direct3D 11 (`AuroraD3D11`), and Vulkan 1.4 (`vulkan_asahi.dll`) — including hardware-accelerated DWM, AppContainer UWP/WinUI3 apps (Start Menu, Store, Settings), hardware cursor, and **120 Hz ProMotion HDR** on M3 Max.
+- **Borealis GPU Drivers (Native D3D12 / D3D11 / Vulkan 1.4):** *Borealis* is the codename for our Apple Silicon GPU driver family — pairing the unified WDDM kernel driver (`AppleAgxWddm`) with Mesa's Borealis user-mode drivers (`AuroraD3D12.dll` ARM64X for both native ARM64 and x64/ARM64EC Prism apps, `AuroraD3D11`, and Vulkan 1.4 `vulkan_asahi.dll`), delivering hardware-accelerated DWM, AppContainer UWP/WinUI3 apps (Start Menu, Store, Settings), hardware cursor, and **120 Hz ProMotion HDR** on M3 Max.
 - **Daily-Driver Platform Stack:** Async internal NVMe (`AppleNvme`), Wi-Fi & Bluetooth (`AppleCentauri*` N1 and `AppleBcm*` Jura), FaceTime HD Camera (`AppleIsp` + Media Foundation), Neural Engine (`AppleAne` MCDM/DXCore), Battery, Keyboard Backlight, Multi-touch Trackpad (`AppleMtpHid`), SMC/AOP WinRT Sensors & Fan Control, Dynamic CPU DVFS + Thermal Ladder (`AppleCpuFreqPep`), and Hardware TSO (`AppleTso`).
-- **MIT-Licensed & Testable Without a Mac or WDK:** All Borealis drivers are MIT-licensed. **43 portable C11 host test suites** build and run with `-Wall -Wextra -Wpedantic -Werror` and ASan/UBSan directly on Linux or macOS (`tools/driver test all`).
+- **MIT-Licensed & Testable Without a Mac or WDK:** All Glass drivers (including Borealis GPU drivers) are MIT-licensed. **43 portable C11 host test suites** build and run with `-Wall -Wextra -Wpedantic -Werror` and ASan/UBSan directly on Linux or macOS (`tools/driver test all`).
 
 ### Verified Windows 11 ARM64 Benchmarks (Geekbench 7)
 
@@ -66,7 +66,7 @@ git clone -b main            https://github.com/aurora-silicon/aurora-installer.
 ## Architecture
 
 Apple Silicon Macs do not expose standard PC/SBSA ACPI, PCIe, or GPU interfaces.
-Borealis sits at the Windows 11 ARM64 OS boundary on top of `aura`, `mu`, and `mesa`:
+Glass sits at the Windows 11 ARM64 OS boundary on top of `aura`, `mu`, and `mesa`:
 
 ```mermaid
 flowchart TB
@@ -75,15 +75,15 @@ flowchart TB
     mu["mu (unified-windows) — Project Mu UEFI, Per-Mac ACPI / CSRT / MADT / SMBIOS"]
     win["Windows 11 ARM64 Kernel & User Mode"]
 
-    subgraph borealis["Borealis (unified-windows, MIT)"]
+    subgraph glass["Glass (unified-windows, MIT)"]
         hal["AicHal · AppleCpuFreqPep · AppleTso"]
-        gfx["AppleAgxWddm (Unified WDDM Render + DCP Display)"]
+        gfx["Borealis Drivers — AppleAgxWddm (Unified WDDM Render + DCP Display)"]
         io["AppleNvme · AppleMtpHid · AppleIsp · AppleAne · AppleAvd / AppleAve"]
         net["Wireless (AppleCentauri* / AppleBcm*) · SMC / AOP Sensors · USB-C / USB4 · SDHost"]
-        um["umd/ (AuroraD3D11Triton) · apps/ (AuroraControl, AuroraFanControl)"]
+        um["Borealis UMD (umd/ AuroraD3D11Triton) · apps/ (AuroraControl, AuroraFanControl)"]
     end
 
-    mesa["mesa (unified-windows) — AuroraD3D12.dll (ARM64X), AuroraD3D11, vulkan_asahi.dll, OpenGL"]
+    mesa["mesa (unified-windows) — Borealis UMDs: AuroraD3D12.dll (ARM64X), AuroraD3D11, vulkan_asahi.dll, OpenGL"]
 
     iboot --> aura --> mu --> win
     win --- hal
@@ -252,8 +252,8 @@ with `pnputil /add-driver <driver>.inf /install`.
 | [`drivers/`](drivers/) | 60 Windows ARM64 kernel drivers, `AicHal`, and portable C11 hardware cores (`core/` & `tests/`) |
 | [`common/`](common/) | Shared cross-driver portable libraries (for example `common/adt/` Apple Device Tree walker) |
 | [`include/`](include/) | Shared public IOCTL and cross-driver ABI headers (for example `include/aurora/apple_tso_ioctl.h`) |
-| [`umd/`](umd/) | Borealis D3D11 UMD (`AuroraD3D11Triton` + vendored MIT Triton frontend) and UMD build scripts |
-| [`gpu/`](gpu/) | Windows build overlays/patches (`honeykrisp-port`, `dxvk-port`, `vkd3d-port`, `vulkan-loader-port`), probes (`vkprobe`, `vktests`, `dxil-corpus`) |
+| [`umd/`](umd/) | **Borealis** D3D11 UMD (`AuroraD3D11Triton` + vendored MIT Triton frontend) and UMD build scripts |
+| [`gpu/`](gpu/) | **Borealis** GPU build overlays/patches (`honeykrisp-port`, `dxvk-port`, `vkd3d-port`, `vulkan-loader-port`), probes (`vkprobe`, `vktests`, `dxil-corpus`) |
 | [`apps/`](apps/) | Windows companion utilities (`AuroraControl`, `AuroraFanControl` [.NET 10], `AuroraFurMarkVK`) |
 | [`auroradbg/`](auroradbg/) | `abg` build, boot, recovery, and guest-control CLI/service |
 | [`targets/`](targets/) | Per-machine manifests and target profiles (`j414s`, `j714s`, `j804`; `j813`/`j516c` boot/ACPI profiles live in `aura`/`mu` on `unified-windows`) |
@@ -267,7 +267,7 @@ with `pnputil /add-driver <driver>.inf /install`.
 
 ## Contributing & Where Help Is Needed
 
-**Pull requests are welcome!** Target **`unified-windows`** on `Borealis` (and
+**Pull requests are welcome!** Target **`unified-windows`** on `Glass` (and
 `unified-windows` on `aura`, `mu`, and `mesa` when submitting cross-repo
 changes).
 
@@ -293,8 +293,8 @@ changes).
 ## Security, Provenance, Licensing, & Trademarks
 
 - **Security:** Report kernel-driver or firmware-parsing vulnerabilities privately via GitHub Security Advisories — see [`SECURITY.md`](SECURITY.md).
-- **Licensing:** All Borealis drivers and original contributions are licensed under the **MIT License** (with select files dual-licensed `GPL-2.0-only OR MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT, and Apache-2.0 for `auroradbg/native/vdm`). Per-file `SPDX-License-Identifier` headers and [`LICENSE`](LICENSE) / [`LICENSES.md`](LICENSES.md) govern each file.
+- **Licensing:** All Glass drivers (including Borealis GPU drivers) and original contributions are licensed under the **MIT License** (with select files dual-licensed `GPL-2.0-only OR MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT, and Apache-2.0 for `auroradbg/native/vdm`). Per-file `SPDX-License-Identifier` headers and [`LICENSE`](LICENSE) / [`LICENSES.md`](LICENSES.md) govern each file.
 - **Provenance:** Acceptable inputs include Asahi/Aurora Linux sources, upstream `aura`/Mu/Mesa work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware traces from project-owned Macs. Leaked source, private Apple documentation, internal binaries, and proprietary blobs are never accepted.
-- **Project Relationship & Trademarks:** Borealis (Aurora Silicon) is independent experimental work, not an official Asahi Linux or NT-for-ASi product, and is not affiliated with, endorsed by, or sponsored by Apple Inc. or Microsoft Corporation. Apple, Mac, MacBook Air, MacBook Pro, Apple Silicon, ProMotion, and FaceTime are trademarks of Apple Inc. Windows, Direct3D, and DirectX are trademarks of Microsoft Corporation.
+- **Project Relationship & Trademarks:** Glass & Borealis Drivers (Aurora Silicon) are independent experimental work, not an official Asahi Linux or NT-for-ASi product, and are not affiliated with, endorsed by, or sponsored by Apple Inc. or Microsoft Corporation. Apple, Mac, MacBook Air, MacBook Pro, Apple Silicon, ProMotion, and FaceTime are trademarks of Apple Inc. Windows, Direct3D, and DirectX are trademarks of Microsoft Corporation.
 
 Thanks to Asahi Linux, NT-for-ASi, Aura, Project Mu, TianoCore, Mesa, and all contributors testing hardware, traces, and reviews.

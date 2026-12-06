@@ -1,6 +1,6 @@
-# Contributing to Borealis
+# Contributing to Glass
 
-Search [existing issues](https://github.com/aurora-silicon/Borealis/issues)
+Search [existing issues](https://github.com/aurora-silicon/Glass/issues)
 before opening a new bug report or pull request.
 
 ## Code, provenance, and licensing standards
@@ -17,7 +17,7 @@ before opening a new bug report or pull request.
    `*.dylib`, `*.so`). Hardware that needs per-machine calibration or vendor
    firmware must load user-extracted files from disk at runtime.
 3. **SPDX headers and notices.** Every source file must carry an
-   `SPDX-License-Identifier:` header (`MIT` for Borealis drivers and tools;
+   `SPDX-License-Identifier:` header (`MIT` for Glass / Borealis drivers and tools;
    preserve dual-license or `Apache-2.0` headers where applicable). Record any
    imported or adapted upstream code in `LICENSES.md`.
 4. **No hardcoded personal paths.** Build scripts and tools must accept
@@ -38,7 +38,7 @@ Include:
 - Mac model, board (`j813`, `j516c`, `j804`, `j414s`, `j714s`), and SoC
   (`T8142`, `T6031`, `T8152`, etc.);
 - Windows 11 ARM64 build number;
-- exact commit SHAs for `Borealis`, `aura`, `mu`, and `mesa`;
+- exact commit SHAs for `Glass`, `aura`, `mu`, and `mesa`;
 - relevant trimmed serial / hypervisor / driver telemetry output; and
 - what was tested (`pass`, `fail`, or `not tested`).
 

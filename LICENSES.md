@@ -37,9 +37,9 @@ every SHA-256 digest and stages files into
 - **Apple MTP trackpad (`AppleMtpHid`)**: user-extracted `tpmtfw.bin` staged outside source control (`FirmwarePath`).
 
 Per-file `SPDX-License-Identifier` headers and `PROVENANCE.txt`/`NOTICE` files
-are authoritative throughout this repository. All Borealis Windows drivers are
-licensed under MIT (or dual-licensed with MIT). This document is an engineering
-policy, not legal advice.
+are authoritative throughout this repository. All Glass Windows drivers
+(including Borealis GPU drivers) are licensed under MIT (or dual-licensed with
+MIT). This document is an engineering policy, not legal advice.
 
 ## Required provenance for every imported or adapted change
 

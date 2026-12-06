@@ -2,13 +2,13 @@
 
 ## Scope
 
-Borealis contains Windows ARM64 kernel-mode drivers (`drivers/`), the Apple Interrupt Controller HAL extension (`drivers/AicHal/`), user-mode graphics and media libraries (`umd/`, `gpu/`), and firmware-staging tooling (`tools/`). Because kernel-mode drivers run at ring 0 (EL1) with direct MMIO, DMA/DART, and WDDM/MCDM privileges, security vulnerabilities in these components can lead to local privilege escalation, kernel memory corruption, or system instability.
+Glass contains Windows ARM64 kernel-mode drivers (`drivers/`, including the Borealis GPU WDDM driver `AppleAgxWddm`), the Apple Interrupt Controller HAL extension (`drivers/AicHal/`), Borealis user-mode graphics and media libraries (`umd/`, `gpu/`), and firmware-staging tooling (`tools/`). Because kernel-mode drivers run at ring 0 (EL1) with direct MMIO, DMA/DART, and WDDM/MCDM privileges, security vulnerabilities in these components can lead to local privilege escalation, kernel memory corruption, or system instability.
 
 ## Reporting a Vulnerability
 
 Please **do not** report security vulnerabilities through public GitHub issues or pull requests.
 
-Instead, report vulnerabilities privately using **GitHub Security Advisories** on the `aurora-silicon/Borealis` repository ("Security" → "Report a vulnerability").
+Instead, report vulnerabilities privately using **GitHub Security Advisories** on the `aurora-silicon/Glass` repository ("Security" → "Report a vulnerability").
 
 When reporting, please include as much of the following as possible:
 
@@ -25,6 +25,6 @@ When reporting, please include as much of the following as possible:
 
 ## Security Boundaries & Supported Configurations
 
-- **Test Signing**: Borealis drivers are currently development/test-signed (`bcdedit /set testsigning on`). Do not deploy test-signed builds on systems requiring production Secure Boot or WHQL code-integrity guarantees.
+- **Test Signing**: Glass drivers are currently development/test-signed (`bcdedit /set testsigning on`). Do not deploy test-signed builds on systems requiring production Secure Boot or WHQL code-integrity guarantees.
 - **User-supplied firmware**: `tools/stage-aurora-vendorfw.ps1` verifies SHA-256 digests from the installer manifest before staging external firmware into `C:\Windows\System32\drivers\aurora-firmware\`. Drivers must treat all external firmware and calibration files as untrusted inputs and validate bounds and headers before DMA or MMIO programming.
 - **No secrets or proprietary binaries**: Never attach proprietary Apple firmware dumps, macOS binaries, Wi-Fi credentials, or machine serial numbers to public issues or pull requests.
