@@ -2447,11 +2447,11 @@ static VOID NtasiMaybeArmFiqPassthrough(ULONG Cpu)
     state = InterlockedCompareExchange(&gNtasiFiqCallbackState, 1, 0);
     if (state == 0) {
         result = NtasiFiqInstallCallbackCall((PVOID)(ULONG_PTR)&NtasiFiqCallback);
-        InterlockedExchange(&gNtasiFiqCallbackState, (result == 0) ? 2 : 0);
+        InterlockedExchange(&gNtasiFiqCallbackState, (result == 0) ? 2 : 3);
         if (result != 0)
-            return; /* patch not applied; leave FMO set, stay on reflection */
+            return; /* patch not applied; latch off and stay on reflection */
     } else if (state != 2) {
-        return; /* another CPU is mid-install (or it failed); retry next tick */
+        return; /* another CPU is mid-install or callback unsupported */
     }
 
     result = NtasiFiqArmCall();

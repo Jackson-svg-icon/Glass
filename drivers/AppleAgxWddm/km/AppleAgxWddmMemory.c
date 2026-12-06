@@ -5928,8 +5928,14 @@ static NTSTATUS AgxwCreateAllocationImpl(
             private_data->align_log2 == AGXW_PAGE_BITS &&
             private_data->reserved != 0u &&
             (private_data->flags & AGXW_ALLOC_SHAREABLE) != 0u;
+        /* Explicit private CPU-cached (WRITEBACK / VK HOST_CACHED) allocations
+         * stay on Aperture Segment 1 so they retain real MmCached CPU readback
+         * speed instead of being downgraded to MmWriteCombined on Local Seg 2. */
+        BOOLEAN private_cached_alloc =
+            plan.cached != 0u && plan.shareable == 0u;
 
-        if (((AgxwG17LocalPoolReady(adapter) && !g17_standard_kernel_alloc)
+        if (((AgxwG17LocalPoolReady(adapter) && !g17_standard_kernel_alloc &&
+              !private_cached_alloc)
                  ? agxw_allocation_plan_g17_local(&plan)
                  : agxw_allocation_plan_restrict_aperture(&plan)) != AGXW_MEMORY_OK) {
             /* Render-only / Option A: UMD shareable and private allocations
