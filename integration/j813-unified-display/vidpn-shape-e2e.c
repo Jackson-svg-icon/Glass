@@ -220,7 +220,7 @@ static void ExAcquireFastMutex(FAST_MUTEX *m) { if (m->held) { fprintf(stderr, "
 static void ExReleaseFastMutex(FAST_MUTEX *m) { if (!m->held) { fprintf(stderr, "FAIL mutex: not held\n"); g_fail++; } m->held = 0; }
 static LONG InterlockedCompareExchange(volatile LONG *p, LONG x, LONG c) { LONG o = *p; if (o == c) *p = x; return o; }
 static LONG InterlockedExchange(volatile LONG *p, LONG x) { LONG o = *p; *p = x; return o; }
-static BOOLEAN AppleDisplayJ813OwnerActive(void) { return g_owner_active; }
+static BOOLEAN AppleDisplayDirectOwnerActive(void) { return g_owner_active; }
 
 #define MAXDIAG 96
 static struct { char name[64]; ULONG value; int writes; } g_diag[MAXDIAG];

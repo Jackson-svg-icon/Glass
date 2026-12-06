@@ -15,15 +15,15 @@ typedef void VOID;
 typedef void *PVOID;
 typedef int32_t NTSTATUS;
 typedef struct { pthread_mutex_t mutex; atomic_int waiters; } KMUTEX;
-typedef struct _J813S_RUN {
+typedef struct _DIRECT_SESSION_RUN {
     KMUTEX Lock, CallbackLock;
-    struct asi_j813_external External;
+    struct asi_direct_external External;
     APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK ExternalCallback;
     PVOID ExternalCallbackContext;
     atomic_int ExternalOwned;
     int Stopped, Quiescing;
-} J813S_RUN, *PJ813S_RUN;
-static PJ813S_RUN J813sOwner;
+} J813S_RUN, *PDIRECT_SESSION_RUN;
+static PDIRECT_SESSION_RUN J813sOwner;
 #define Executive 0
 #define KernelMode 0
 #define FALSE 0
@@ -51,7 +51,7 @@ static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
 static int callback_entered, callback_release, count, callback_unlocked;
 static void callback(void *context,const struct apple_display_present_completion *e)
 {
-    PJ813S_RUN r=context;
+    PDIRECT_SESSION_RUN r=context;
     if (pthread_mutex_trylock(&r->Lock.mutex)==0) {
         callback_unlocked=1;
         pthread_mutex_unlock(&r->Lock.mutex);
@@ -70,7 +70,7 @@ static atomic_int unregister_returned;
 static void *unregister_callback(void *p)
 {
     (void)p;
-    NTSTATUS st=AppleDisplayJ813ScanoutRegister(NULL,NULL);
+    NTSTATUS st=AppleDisplayDirectScanoutRegister(NULL,NULL);
     atomic_store(&unregister_returned,st==STATUS_SUCCESS ? 1 : -1);
     return NULL;
 }
@@ -88,8 +88,8 @@ int main(void)
     pthread_mutex_init(&r.Lock.mutex,NULL);
     pthread_mutex_init(&r.CallbackLock.mutex,NULL);
     J813sOwner=&r;
-    CHECK(AppleDisplayJ813ScanoutRegister(callback,&r)==STATUS_SUCCESS);
-    CHECK(AppleDisplayJ813ScanoutRegister(other,&r)==STATUS_DEVICE_BUSY);
+    CHECK(AppleDisplayDirectScanoutRegister(callback,&r)==STATUS_SUCCESS);
+    CHECK(AppleDisplayDirectScanoutRegister(other,&r)==STATUS_DEVICE_BUSY);
     event17(&r);
     CHECK(pthread_create(&delivery,NULL,deliver,&r)==0);
     pthread_mutex_lock(&gate);
@@ -111,10 +111,10 @@ int main(void)
     CHECK(pthread_join(delivery,NULL)==0 && pthread_join(unregister,NULL)==0);
     CHECK(atomic_load(&unregister_returned)==1 && r.ExternalCallback==NULL);
     event17(&r);J813sDeliver(&r);CHECK(count==1);
-    CHECK(AppleDisplayJ813ScanoutRegister(callback,&r)==STATUS_SUCCESS);
+    CHECK(AppleDisplayDirectScanoutRegister(callback,&r)==STATUS_SUCCESS);
     r.Stopped=1;event17(&r);J813sDeliver(&r);CHECK(count==1);
-    CHECK(AppleDisplayJ813ScanoutRegister(other,&r)==STATUS_DEVICE_BUSY);
-    CHECK(AppleDisplayJ813ScanoutRegister(NULL,NULL)==STATUS_SUCCESS);
+    CHECK(AppleDisplayDirectScanoutRegister(other,&r)==STATUS_DEVICE_BUSY);
+    CHECK(AppleDisplayDirectScanoutRegister(NULL,NULL)==STATUS_SUCCESS);
     CHECK(r.External.current==1 && r.External.surfaces[0].token==1);
     printf("{\"result\":\"PASS\",\"checks\":%u,\"actual_platform_bodies\":4,"
            "\"callback_outside_owner_lock\":true,\"unregister_drained\":true,"

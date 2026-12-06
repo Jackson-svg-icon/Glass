@@ -183,7 +183,7 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_
 static int model_quiesce_status = 1;
 static unsigned model_quiesce_calls;
 /* AppleDisplay.c AppleDisplayBeginScanoutQuiesce on J813 runs
- * AppleDisplayJ813OwnerQuiesce (SessionPlatform.c): at most two polls of the
+ * AppleDisplayDirectOwnerQuiesce (SessionPlatform.c): at most two polls of the
  * scanout core's quiesce with the D590 delivery between them, else BUSY. The
  * first poll issues the restore present; a later call polls the same one. */
 NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device)

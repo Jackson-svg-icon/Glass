@@ -114,7 +114,7 @@ typedef struct {
  void *G17Session; int StartMode; const struct agxw_hardware_profile *HardwareProfile;
  struct agxw_j813_inventory J813UnifiedResources;
 } AGXW_ADAPTER,*PAGXW_ADAPTER;
-int KeGetCurrentIrql(void); int AppleDisplayJ813OwnerActive(void);
+int KeGetCurrentIrql(void); int AppleDisplayDirectOwnerActive(void);
 void RtlInitUnicodeString(UNICODE_STRING*,const WCHAR*);
 int RtlEqualUnicodeString(const UNICODE_STRING*,const UNICODE_STRING*,BOOLEAN);
 NTSTATUS IoGetDeviceProperty(void*,int,ULONG,void*,ULONG*);
@@ -144,7 +144,7 @@ NTSTATUS ZwDeleteValueKey(HANDLE,UNICODE_STRING*);
 BOOLEAN AgxwReadDriverKeyDword(void*,PCWSTR,ULONG*);
 PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void);void ExFreePool(void*);
 int AgxwReadStartMode(void*);
-NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(PAPPLE_DISPLAY_DEVICE,const struct asi_j813_range*,SIZE_T);
+NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(PAPPLE_DISPLAY_DEVICE,const struct asi_direct_range*,SIZE_T);
 NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER,const DXGKRNL_INTERFACE*,PBOOLEAN);
 static inline void AgxwG17RenderJournal(PAGXW_ADAPTER a,USHORT d,USHORT r,LONG s,ULONG w,ULONGLONG x){(void)a;(void)d;(void)r;(void)s;(void)w;(void)x;}
 #endif

@@ -475,7 +475,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
      * DCP is already live from iBoot and its level-high line must never storm. */
     {
         BOOLEAN dcp_wake = FALSE;
-        if (AppleDisplayJ813InterruptRoutine(&dcp_wake))
+        if (AppleDisplayDirectInterruptRoutine(&dcp_wake))
         {
             claimed = TRUE;
             if (dcp_wake)
@@ -752,7 +752,7 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
     if (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
                                          : Adapter->J813InterruptCount >= 3u)
     {
-        AppleDisplayJ813IrqSilence();
+        AppleDisplayDirectIrqSilence();
         needSync = TRUE;
     }
 #endif

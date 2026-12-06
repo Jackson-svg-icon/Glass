@@ -19,12 +19,12 @@ AppleAgxWddm.h AgxwIsJ813UnifiedOwner, AgxwNoteFirmwareDownAt, the KMD wait
 helpers; AppleAgxWddmUnifiedGpu.c AgxwG17ConsumeUnifiedArm, AgxwG17SessionStopRetained
 and the arm statuses; agxw_g17_boot.c's retained stop; AppleDisplay.c (built
 with APPLE_DISPLAY_DIRECT_SESSION=1 as build-macos.sh builds it) the J813
-embedded claim statics, AppleDisplayJ813EmbeddedRemoveBegin/Complete,
+embedded claim statics, AppleDisplayDirectEmbeddedRemoveBegin/Complete,
 AppleDisplayRemoveDeviceCommon, AppleDisplayLibraryRemoveEmbedded,
-AppleDisplayLibrarySetJ813ResourceInventory, AppleDisplaySetPowerState;
-AppleDisplayDirectSessionPlatform.c AppleDisplayJ813OwnerActive and
-AppleDisplayJ813OwnerSetPanelPower; AppleDisplayDirectCore.c's window table and
-asi_j813_resources_validate; AppleAgxWddmUnified.c AgxwJ813UnifiedPreflight with
+AppleDisplayLibrarySetDirectResourceInventory, AppleDisplaySetPowerState;
+AppleDisplayDirectSessionPlatform.c AppleDisplayDirectOwnerActive and
+AppleDisplayDirectOwnerSetPanelPower; AppleDisplayDirectCore.c's window table and
+asi_direct_resources_validate; AppleAgxWddmUnified.c AgxwJ813UnifiedPreflight with
 its identity, parameter and RAM-overlap helpers; the cores agxw_lifecycle.c,
 agxw_tdr_policy.c, agxw_unified_resources.c, agxw_unified_admission.c and
 agxw_unified_noprod.c. AgxwStartDevice's FULL dispatch is mirrored; its lines
@@ -174,7 +174,7 @@ MUTANTS = {
     # M2: AppleDisplay's J813 owner branch gone: the owner never sees panel power.
     "m2_owner_branch_gone": (
         "AppleDisplay.c",
-        "if (AppleDisplayJ813OwnerActive()) {\n        /* J813 gate 6: the internal panel's",
+        "if (AppleDisplayDirectOwnerActive()) {\n        /* J813 gate 6: the internal panel's",
         "if (0) {\n        /* J813 gate 6: the internal panel's",
         ["monitor_off_on_control_no_external"]),
 }
@@ -221,19 +221,19 @@ def extract(src):
                                  "AgxwKmdWaitDone")]
     parts += ["/* AppleDisplayDirectSessionPlatform.c */"]
     parts += [fn(src["AppleDisplayDirectSessionPlatform.c"], n)
-              for n in ("AppleDisplayJ813OwnerActive", "AppleDisplayJ813OwnerSetPanelPower")]
+              for n in ("AppleDisplayDirectOwnerActive", "AppleDisplayDirectOwnerSetPanelPower")]
     parts += ["/* AppleDisplay.c */"]
-    i = d.index("static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;")
+    i = d.index("static PAPPLE_DISPLAY_DEVICE AppleDisplayDirectEmbeddedDevice;")
     parts += [d[i:d.index("};\n", i) + 3]]
     core = src["AppleDisplayDirectCore.c"]
-    w = core.index("static const struct asi_j813_range j813_windows")
+    w = core.index("static const struct asi_direct_range j813_windows")
     parts += ["/* AppleDisplayDirectCore.c */", core[w:core.index("};\n", w) + 3],
-              fn(core, "asi_j813_resources_validate"), "/* AppleDisplay.c */"]
-    parts += [fn(d, n) for n in ("AppleDisplayJ813EmbeddedRemoveBegin",
-                                 "AppleDisplayJ813EmbeddedRemoveComplete",
+              fn(core, "asi_direct_resources_validate"), "/* AppleDisplay.c */"]
+    parts += [fn(d, n) for n in ("AppleDisplayDirectEmbeddedRemoveBegin",
+                                 "AppleDisplayDirectEmbeddedRemoveComplete",
                                  "AppleDisplayRemoveDeviceCommon",
                                  "AppleDisplayLibraryRemoveEmbedded",
-                                 "AppleDisplayLibrarySetJ813ResourceInventory",
+                                 "AppleDisplayLibrarySetDirectResourceInventory",
                                  "AppleDisplaySetPowerState")]
     parts += ["/* AppleAgxWddmUnified.c */"]
     parts += [fn(src["AppleAgxWddmUnified.c"], n) for n in ("AgxwJ813ReadParameter", "AgxwJ813RamOverlap",
@@ -292,8 +292,8 @@ def source_checks(src):
             "if (Adapter->J813UnifiedResourcesReady || Adapter->Started ||\n"
             "        Adapter->HardwarePrepared || Adapter->FirmwareBooted ||\n"
             "        Adapter->G17Session != NULL)\n        return STATUS_INVALID_DEVICE_STATE;" in pre,
-        "preflight claims through AppleDisplayLibrarySetJ813ResourceInventory, ready only on success":
-            "status = AppleDisplayLibrarySetJ813ResourceInventory(&Adapter->Display," in pre and
+        "preflight claims through AppleDisplayLibrarySetDirectResourceInventory, ready only on success":
+            "status = AppleDisplayLibrarySetDirectResourceInventory(&Adapter->Display," in pre and
             re.search(r"if \(NT_SUCCESS\(status\)\) \{\s*Adapter->J813UnifiedResources = inventory;"
                       r"\s*KeMemoryBarrier\(\);\s*Adapter->J813UnifiedResourcesReady = TRUE;", pre)
             is not None,
@@ -317,14 +317,14 @@ def source_checks(src):
         "the pin is never released: no ObDereferenceObject on AgxwDriverObject or a PhysicalDeviceObject":
             all(re.search(r"ObDereferenceObject\(\s*(AgxwDriverObject|[\w>.-]*PhysicalDeviceObject)", t) is None
                 for t in km.values()),
-        "AgxwUnload stays empty and nothing in km/ calls AppleDisplayJ813OwnerStop":
+        "AgxwUnload stays empty and nothing in km/ calls AppleDisplayDirectOwnerStop":
             re.sub(r"\s", "", fn(src["AppleAgxWddm.c"], "AgxwUnload")) == "staticVOIDAgxwUnload(VOID){}" and
-            all("AppleDisplayJ813OwnerStop" not in t for t in km.values()),
+            all("AppleDisplayDirectOwnerStop" not in t for t in km.values()),
         "the only file-static state on the claim path is the display core's claim, released by "
-        "AppleDisplayJ813EmbeddedRemoveComplete (run)":
-            "static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;" in src["AppleDisplay.c"] and
-            "AppleDisplayJ813EmbeddedDevice = NULL;" in fn(src["AppleDisplay.c"],
-                                                          "AppleDisplayJ813EmbeddedRemoveComplete"),
+        "AppleDisplayDirectEmbeddedRemoveComplete (run)":
+            "static PAPPLE_DISPLAY_DEVICE AppleDisplayDirectEmbeddedDevice;" in src["AppleDisplay.c"] and
+            "AppleDisplayDirectEmbeddedDevice = NULL;" in fn(src["AppleDisplay.c"],
+                                                          "AppleDisplayDirectEmbeddedRemoveComplete"),
     }
     return out
 
@@ -437,8 +437,8 @@ def main():
                    "source_checks); the preflight itself is actual, fed a modelled 16-entry "
                    "translated resource list built from the agxw_g17_boot.h and "
                    "AppleDisplayDirectCore.h constants.",
-                   "The owner's swaps (asi_j813_session_blank / present_scanout) are recorded "
-                   "at asi_j813_owner_panel_power, not run.",
+                   "The owner's swaps (asi_direct_session_blank / present_scanout) are recorded "
+                   "at asi_direct_owner_panel_power, not run.",
                    "That PnP removes the device after a failed start and the restart runs "
                    "AddDevice is dxgkrnl/PnP behaviour, modelled here, not observed."],
         "artifacts": {str(p.relative_to(out)): pin(p) for p in out.rglob("*")

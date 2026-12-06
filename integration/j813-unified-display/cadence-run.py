@@ -181,7 +181,7 @@ def main():
             'DisplayFlipDisplayedAddress' not in body(disp, 'AgxwDisplayVsyncTimerCallback'),
         'the vsync resync fallback stays compiled out': re.search(r'(?m)^#define AGXW_DISPLAY_RESYNC_ENABLED 0\b', disp)
             is not None,
-        'the 40 ms flip wait is unchanged': re.search(r'#define ASI_J813_FLIP_WAIT_US\s+UINT64_C\(40000\)', session_h)
+        'the 40 ms flip wait is unchanged': re.search(r'#define ASI_DIRECT_FLIP_WAIT_US\s+UINT64_C\(40000\)', session_h)
             is not None,
     }
     (o / 'source-checks.json').write_text(json.dumps({'checks': checks, 'cookie_writers': writers}, indent=1) + '\n')

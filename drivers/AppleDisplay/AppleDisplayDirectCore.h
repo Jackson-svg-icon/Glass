@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef ASI_APPLE_DISPLAY_J813_CORE_H
-#define ASI_APPLE_DISPLAY_J813_CORE_H
+#ifndef ASI_APPLE_DISPLAY_DIRECT_CORE_H
+#define ASI_APPLE_DISPLAY_DIRECT_CORE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,7 +9,7 @@
 /*
  * J813 (Mac17,3, T8142) internal display: the resource contract of the Mu
  * device ACPI\AURA8180 and the read-only DCP probe that is the first hardware
- * step of the standalone AppleDisplay route (J813-H17G-PLAN.md).
+ * step of the standalone AppleDisplay route (DIRECT-DISPLAY-PLAN.md).
  *
  * Addresses come from the J813 device tree in aurora-silicon/linux e50ba38
  * (t8142-j813-display.dtsi, read from this machine's ADT). The published
@@ -19,9 +19,9 @@
  * Aura routes no DCP line to Windows, so the J813 path polls.
  *
  * Portable: no WDK, no allocation, no MMIO. See
- * tests/J813-PROBE-FAILURE-MODEL.md.
+ * tests/DIRECT-PROBE-FAILURE-MODEL.md.
  */
-#define ASI_J813_RESOURCE_COUNT 7u
+#define ASI_DIRECT_RESOURCE_COUNT 7u
 
 enum asi_dcp_board_id {
     ASI_DCP_BOARD_J813 = 0,
@@ -33,14 +33,14 @@ enum asi_dcp_proto_kind {
     ASI_DCP_PROTO_V27_2 = 1,   /* J516c (T6031, macOS 27.2) */
 };
 
-enum asi_j813_role {
-    ASI_J813_DISP_0 = 0,
-    ASI_J813_DISP_1,
-    ASI_J813_DISP0_DART,
-    ASI_J813_DCP_DART,
-    ASI_J813_DISP_2,
-    ASI_J813_DISP_3,
-    ASI_J813_DISP_4
+enum asi_direct_role {
+    ASI_DIRECT_DISP_0 = 0,
+    ASI_DIRECT_DISP_1,
+    ASI_DIRECT_DISP0_DART,
+    ASI_DIRECT_DCP_DART,
+    ASI_DIRECT_DISP_2,
+    ASI_DIRECT_DISP_3,
+    ASI_DIRECT_DISP_4
 };
 
 /* J516c (Mac15,9, T6031) internal display windows (GPUF.asl indices 9..15).
@@ -114,48 +114,48 @@ enum asi_j813_role {
 #define ASI_J813_DCP_SID 23u
 #define ASI_J813_DVA_BASE UINT64_C(0x10000000000)
 
-/* Our DART arena in streams 23 and 0 (J813-DCP-ADOPTION.md): root slots
+/* Our DART arena in streams 23 and 0 (DIRECT-DCP-ADOPTION.md): root slots
  * 4..11 of the single T8110 root, i.e. the 256 MiB after the 128 MiB that
  * iBoot uses (boot-56 probe). One root slot spans 32 MiB. */
 #define ASI_J813_ARENA_BASE UINT64_C(0x10008000000)
 #define ASI_J813_ARENA_LENGTH UINT64_C(0x10000000)
-#define ASI_J813_ROOT_SLOT_SPAN UINT64_C(0x2000000)
-#define ASI_J813_ROOT_ENTRIES 2048u
+#define ASI_DIRECT_ROOT_SLOT_SPAN UINT64_C(0x2000000)
+#define ASI_DIRECT_ROOT_ENTRIES 2048u
 
 /* One-shot arm value (REG_DWORD in the driver key's Parameters) and record. */
-#define ASI_J813_PROBE_ARM UINT32_C(0x44313350) /* 'D13P' */
-#define ASI_J813_PROBE_MAGIC UINT32_C(0x5044384a) /* "J8DP" */
-#define ASI_J813_PROBE_VERSION 1u
-#define ASI_J813_PROBE_STREAMS 3u
-#define ASI_J813_PROBE_MAX_RUNS 96u
+#define ASI_DIRECT_PROBE_ARM UINT32_C(0x44313350) /* 'D13P' */
+#define ASI_DIRECT_PROBE_MAGIC UINT32_C(0x5044384a) /* "J8DP" */
+#define ASI_DIRECT_PROBE_VERSION 1u
+#define ASI_DIRECT_PROBE_STREAMS 3u
+#define ASI_DIRECT_PROBE_MAX_RUNS 96u
 /* Smallest run accepted as the inherited scanout surface. */
-#define ASI_J813_PROBE_FB_MIN_LENGTH UINT64_C(0x800000)
-#define ASI_J813_PROBE_HEADER_SIZE 0xf0u
-#define ASI_J813_PROBE_RUN_SIZE 0x20u
-#define ASI_J813_PROBE_RECORD_MAX \
-    (ASI_J813_PROBE_HEADER_SIZE + \
-     ASI_J813_PROBE_MAX_RUNS * ASI_J813_PROBE_RUN_SIZE)
+#define ASI_DIRECT_PROBE_FB_MIN_LENGTH UINT64_C(0x800000)
+#define ASI_DIRECT_PROBE_HEADER_SIZE 0xf0u
+#define ASI_DIRECT_PROBE_RUN_SIZE 0x20u
+#define ASI_DIRECT_PROBE_RECORD_MAX \
+    (ASI_DIRECT_PROBE_HEADER_SIZE + \
+     ASI_DIRECT_PROBE_MAX_RUNS * ASI_DIRECT_PROBE_RUN_SIZE)
 
-enum asi_j813_status {
-    ASI_J813_OK = 0,
-    ASI_J813_ERR_ARGUMENT = -300,
-    ASI_J813_ERR_COUNT = -301,
-    ASI_J813_ERR_MEMORY = -302,
-    ASI_J813_ERR_INTERRUPT = -303,
-    ASI_J813_ERR_IO = -304,
-    ASI_J813_ERR_MAP = -305,
-    ASI_J813_ERR_WIRE = -306,
-    ASI_J813_ERR_UNSUPPORTED = -307,
-    ASI_J813_ERR_NOT_FOUND = -308,
-    ASI_J813_ERR_AMBIGUOUS = -309,
-    ASI_J813_ERR_INCOMPLETE = -310,
-    ASI_J813_ERR_SIZE = -311,
+enum asi_direct_status {
+    ASI_DIRECT_OK = 0,
+    ASI_DIRECT_ERR_ARGUMENT = -300,
+    ASI_DIRECT_ERR_COUNT = -301,
+    ASI_DIRECT_ERR_MEMORY = -302,
+    ASI_DIRECT_ERR_INTERRUPT = -303,
+    ASI_DIRECT_ERR_IO = -304,
+    ASI_DIRECT_ERR_MAP = -305,
+    ASI_DIRECT_ERR_WIRE = -306,
+    ASI_DIRECT_ERR_UNSUPPORTED = -307,
+    ASI_DIRECT_ERR_NOT_FOUND = -308,
+    ASI_DIRECT_ERR_AMBIGUOUS = -309,
+    ASI_DIRECT_ERR_INCOMPLETE = -310,
+    ASI_DIRECT_ERR_SIZE = -311,
     /* A page table itself lies in OS RAM: never mapped (a second cache
      * attribute on OS RAM can bugcheck), and adoption must be refused. */
-    ASI_J813_ERR_TABLE_IN_OS_RAM = -312
+    ASI_DIRECT_ERR_TABLE_IN_OS_RAM = -312
 };
 
-struct asi_j813_range {
+struct asi_direct_range {
     uint64_t start;
     uint64_t length;
 };
@@ -163,7 +163,7 @@ struct asi_j813_range {
 struct asi_dcp_board_config {
     uint32_t board_id; /* enum asi_dcp_board_id */
     uint32_t proto;    /* enum asi_dcp_proto_kind */
-    struct asi_j813_range windows[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range windows[ASI_DIRECT_RESOURCE_COUNT];
     uint32_t asc_offset;
     uint32_t mailbox_offset;
     uint8_t sid_dcp;
@@ -173,7 +173,7 @@ struct asi_dcp_board_config {
     uint64_t dva_base;
     uint64_t arena_base;
     uint64_t arena_length;
-    struct asi_j813_range d411_regs[7];
+    struct asi_direct_range d411_regs[7];
     uint32_t d411_reg_count;
     uint64_t bw_scratch_addr;
     uint64_t bw_doorbell_addr;
@@ -199,27 +199,27 @@ extern const struct asi_dcp_board_config asi_dcp_board_j516c;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
-    const struct asi_j813_range *memory, size_t memory_count);
+    const struct asi_direct_range *memory, size_t memory_count);
 
 /* Exactly the seven windows (any order, no duplicates) and no interrupt.
  * On success out[] is normalized by role. */
-int asi_j813_resources_validate(const struct asi_j813_range *memory,
+int asi_direct_resources_validate(const struct asi_direct_range *memory,
                                 size_t memory_count, size_t interrupt_count,
-                                struct asi_j813_range out[ASI_J813_RESOURCE_COUNT]);
-int asi_j813_resources_validate_ex(const struct asi_dcp_board_config *board,
-                                   const struct asi_j813_range *memory,
+                                struct asi_direct_range out[ASI_DIRECT_RESOURCE_COUNT]);
+int asi_direct_resources_validate_ex(const struct asi_dcp_board_config *board,
+                                   const struct asi_direct_range *memory,
                                    size_t memory_count, size_t interrupt_count,
-                                   struct asi_j813_range out[ASI_J813_RESOURCE_COUNT]);
+                                   struct asi_direct_range out[ASI_DIRECT_RESOURCE_COUNT]);
 
 /* The only registers the probe may read. A platform read32 should refuse
  * anything else as a second, independent guard. */
-bool asi_j813_probe_offset_allowed(enum asi_j813_role role, uint32_t offset);
-bool asi_j813_probe_offset_allowed_ex(const struct asi_dcp_board_config *board,
-                                      enum asi_j813_role role, uint32_t offset);
+bool asi_direct_probe_offset_allowed(enum asi_direct_role role, uint32_t offset);
+bool asi_direct_probe_offset_allowed_ex(const struct asi_dcp_board_config *board,
+                                      enum asi_direct_role role, uint32_t offset);
 
-struct asi_j813_probe_io {
+struct asi_direct_probe_io {
     void *context;
-    int (*read32)(void *context, enum asi_j813_role role, uint32_t offset,
+    int (*read32)(void *context, enum asi_direct_role role, uint32_t offset,
                   uint32_t *value);
     /* Map one 16-KiB table page read-only; 2048 little-endian entries. */
     int (*map_table)(void *context, uint64_t physical_address,
@@ -232,8 +232,8 @@ struct asi_j813_probe_io {
                            uint64_t length);
 };
 
-struct asi_j813_probe_stream {
-    uint8_t dart_role;      /* ASI_J813_DISP0_DART or ASI_J813_DCP_DART */
+struct asi_direct_probe_stream {
+    uint8_t dart_role;      /* ASI_DIRECT_DISP0_DART or ASI_DIRECT_DCP_DART */
     uint8_t sid;
     uint8_t pa_width;
     uint8_t walked;
@@ -247,7 +247,7 @@ struct asi_j813_probe_stream {
     uint32_t os_ram_pages;  /* mapped pages whose PA intersects OS RAM */
 };
 
-struct asi_j813_probe_run {
+struct asi_direct_probe_run {
     uint64_t iova;
     uint64_t physical_address;
     uint64_t length;
@@ -255,7 +255,7 @@ struct asi_j813_probe_run {
     uint8_t os_ram;
 };
 
-struct asi_j813_probe_result {
+struct asi_direct_probe_result {
     int32_t status;
     bool armed;
     bool registers_read;
@@ -269,45 +269,45 @@ struct asi_j813_probe_result {
     uint64_t fb_iova;
     uint64_t fb_physical_address;
     uint64_t fb_length;
-    struct asi_j813_probe_stream streams[ASI_J813_PROBE_STREAMS];
+    struct asi_direct_probe_stream streams[ASI_DIRECT_PROBE_STREAMS];
     uint32_t run_count;
-    struct asi_j813_probe_run runs[ASI_J813_PROBE_MAX_RUNS];
+    struct asi_direct_probe_run runs[ASI_DIRECT_PROBE_MAX_RUNS];
 };
 
 /* Adoption precondition for one stream's inherited root table: every root
  * slot covering [ASI_J813_ARENA_BASE, +ASI_J813_ARENA_LENGTH) must be zero,
  * so the DART runtime only ever claims empty slots and never rewrites an
  * iBoot entry. On failure *first_busy (if given) is the first non-zero slot.
- * Returns ASI_J813_OK or ASI_J813_ERR_AMBIGUOUS. */
-int asi_j813_arena_check(const uint64_t root[ASI_J813_ROOT_ENTRIES],
+ * Returns ASI_DIRECT_OK or ASI_DIRECT_ERR_AMBIGUOUS. */
+int asi_direct_arena_check(const uint64_t root[ASI_DIRECT_ROOT_ENTRIES],
                          uint32_t *first_busy);
-int asi_j813_arena_check_ex(const struct asi_dcp_board_config *board,
-                            const uint64_t root[ASI_J813_ROOT_ENTRIES],
+int asi_direct_arena_check_ex(const struct asi_dcp_board_config *board,
+                            const uint64_t root[ASI_DIRECT_ROOT_ENTRIES],
                             uint32_t *first_busy);
 
 /* Root slot of an IOVA inside the J813 DVA window (as AppleDartHandoffCore
  * computes it); UINT32_MAX outside the window. */
-uint32_t asi_j813_root_slot(uint64_t iova);
-uint32_t asi_j813_root_slot_ex(const struct asi_dcp_board_config *board,
+uint32_t asi_direct_root_slot(uint64_t iova);
+uint32_t asi_direct_root_slot_ex(const struct asi_dcp_board_config *board,
                                uint64_t iova);
 
 /* An unarmed result: nothing read, only the inventory was accepted. */
-void asi_j813_probe_init(struct asi_j813_probe_result *result);
-void asi_j813_probe_init_ex(const struct asi_dcp_board_config *board,
-                            struct asi_j813_probe_result *result);
+void asi_direct_probe_init(struct asi_direct_probe_result *result);
+void asi_direct_probe_init_ex(const struct asi_dcp_board_config *board,
+                            struct asi_direct_probe_result *result);
 
 /* Read-only collection. Never writes a register or a table entry. A failing
  * stream does not stop the others; result->status is the first hard error
- * (register I/O) or ASI_J813_OK. */
-int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
-                           struct asi_j813_probe_result *result);
-int asi_j813_probe_collect_ex(const struct asi_dcp_board_config *board,
-                              const struct asi_j813_probe_io *io,
-                              struct asi_j813_probe_result *result);
+ * (register I/O) or ASI_DIRECT_OK. */
+int asi_direct_probe_collect(const struct asi_direct_probe_io *io,
+                           struct asi_direct_probe_result *result);
+int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
+                              const struct asi_direct_probe_io *io,
+                              struct asi_direct_probe_result *result);
 
 /* Little-endian record AppleDisplayDirectProbeV1. Returns the byte count, or
  * 0 if the buffer is too small. */
-size_t asi_j813_probe_serialize(const struct asi_j813_probe_result *result,
+size_t asi_direct_probe_serialize(const struct asi_direct_probe_result *result,
                                 uint8_t *out, size_t size);
 
 #endif

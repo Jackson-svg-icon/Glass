@@ -1438,7 +1438,7 @@ DirectFailure:
 /* Stage B 3e: wait until (*Value & Mask) == 0, at most 5 s of interrupt time
  * in 1 ms steps; the test runs before every expiry check. PASSIVE only.
  * TRUE when it drained. Shared by the five flip drains; it does not touch
- * the 40 ms flip wait (ASI_J813_FLIP_WAIT_US). */
+ * the 40 ms flip wait (ASI_DIRECT_FLIP_WAIT_US). */
 static BOOLEAN AgxwDisplayDrainZero(PAGXW_ADAPTER Adapter, volatile LONG *Value, LONG Mask)
 {
     struct agxw_kmd_wait wait;
@@ -4795,14 +4795,14 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                             : surface,
                         TRUE);
 #if APPLE_DISPLAY_DIRECT_SESSION
-                    if (AppleDisplayJ813OwnerHdrCapable() &&
+                    if (AppleDisplayDirectOwnerHdrCapable() &&
                         surface != NULL && surface->Handle != NULL &&
                         (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE ||
                          mpo_state.Enabled)) {
                         uint8_t dcpCs = ASI_DCP_H17G_COLORSPACE_P3_D65;
                         uint8_t dcpXfer = ASI_DCP_H17G_XFER_SRGB;
                         uint32_t edrHm = 1000u;
-                        ULONG curNits = AppleDisplayJ813OwnerGetBrightness();
+                        ULONG curNits = AppleDisplayDirectOwnerGetBrightness();
                         uint32_t sdrNits = curNits >= 50u ? (uint32_t)curNits : 250u;
                         if (mpo_state.Kind == AGXW_DISPLAY_MPO3) {
                             if (mpo_state.ColorSpaceTag == 1u) {
@@ -4822,7 +4822,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                                 dcpXfer = ASI_DCP_H17G_XFER_SRGB;
                             }
                         }
-                        (VOID)AppleDisplayJ813ScanoutSetColor(
+                        (VOID)AppleDisplayDirectScanoutSetColor(
                             surface->Handle, dcpCs, dcpXfer, edrHm);
                     }
 #endif
@@ -5577,7 +5577,7 @@ static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
         (view.Format == D3DDDIFMT_A8R8G8B8 ||
          view.Format == D3DDDIFMT_X8R8G8B8
 #if APPLE_DISPLAY_DIRECT_SESSION
-         || (AppleDisplayJ813OwnerHdrCapable() &&
+         || (AppleDisplayDirectOwnerHdrCapable() &&
              view.Format == D3DDDIFMT_A2R10G10B10)
 #endif
         );
@@ -5596,7 +5596,7 @@ static BOOLEAN AgxwMpo3AttributesSupported(
     colorOk = (Attributes->ColorSpaceType ==
                D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (!colorOk && AppleDisplayJ813OwnerHdrCapable()) {
+    if (!colorOk && AppleDisplayDirectOwnerHdrCapable()) {
         colorOk =
             Attributes->ColorSpaceType ==
                 D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
@@ -5927,7 +5927,7 @@ NTSTATUS AgxwControlModeBehavior(
     Args->Satisfied.Value = 0u;
     Args->NotSatisfied.Value = Args->Request.Value;
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (AppleDisplayJ813OwnerHdrCapable() && Args->Request.PrioritizeHDR) {
+    if (AppleDisplayDirectOwnerHdrCapable() && Args->Request.PrioritizeHDR) {
         Args->Satisfied.PrioritizeHDR = 1u;
         Args->NotSatisfied.PrioritizeHDR = 0u;
     }
@@ -5968,7 +5968,7 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
     }
     Args->MonitorLinkInfo.Capabilities.Value = 0u;
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (AppleDisplayJ813OwnerHdrCapable()) {
+    if (AppleDisplayDirectOwnerHdrCapable()) {
         Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
         Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
     }

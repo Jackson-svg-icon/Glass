@@ -4,7 +4,7 @@
 key, written by the J813 DCP session gates 5b/5c) into JSON with a verdict.
 
 Layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.c
-asi_j813_gate_record(). Input is the raw bytes or a hex string (as reg query
+asi_direct_gate_record(). Input is the raw bytes or a hex string (as reg query
 prints it). With --expect FILE (JSON written by the replay test), every key
 in FILE must match the decoded value; exit status 1 otherwise."""
 import argparse
@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 MAGIC = 0x5344384A
-OWNER_MAGIC = 0x4F44384A  # "J8DO", asi_j813_owner_record()
+OWNER_MAGIC = 0x4F44384A  # "J8DO", asi_direct_owner_record()
 FIXED = 0x400
 ARMS = {0x44313342: "5b", 0x44313343: "5c", 0x44313344: "5d", 0x44313347: "6",
         0x44313348: "7", 0x44313349: "8"}

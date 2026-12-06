@@ -1,6 +1,6 @@
 # J813: adopting the live DCP session from Windows
 
-Design for stages 1 and 2 of J813-H17G-PLAN.md: AppleDisplay (standalone first,
+Design for stages 1 and 2 of DIRECT-DISPLAY-PLAN.md: AppleDisplay (standalone first,
 later embedded in AppleAgxWddm) takes over the display coprocessor iBoot left
 running, without stopping or restarting it, then drives it with the H17G IOMFB
 protocol. Facts from the boot-56 probe (display-j813-probe-01/hardware-result.json)

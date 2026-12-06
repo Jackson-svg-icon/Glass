@@ -204,34 +204,34 @@ mut_session() { # name sed-expression
     fi
     results="$results\"mutant_$1\": \"killed\","
 }
-mut_session range_last_off_by_page 's/                         (uint64_t)n \* ASI_J813_SESSION_PAGE_SIZE - 1u;/                         (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE + 0x3fffu;/'
+mut_session range_last_off_by_page 's/                         (uint64_t)n \* ASI_DIRECT_SESSION_PAGE_SIZE - 1u;/                         (uint64_t)n * ASI_DIRECT_SESSION_PAGE_SIZE + 0x3fffu;/'
 mut_session whole_stream_fallback 's/        return scanout_invalidate(c);/        return c->session->ops.invalidate(c->session->opaque, c->sid);/'
 mut_session no_live_slot_guard 's/    if ((s->live_slots \& (UINT32_C(1) << slot)) != 0) {/    if (0) {/'
 mut_session burst_ignores_switch 's/    if (!o->burst_enabled) {/    if (0) {/'
-mut_session burst_ignores_caller 's/    if (caller != ASI_J813_CALLER_ADMIN) {/    if (0) {/'
+mut_session burst_ignores_caller 's/    if (caller != ASI_DIRECT_CALLER_ADMIN) {/    if (0) {/'
 
 # The admin check and the escape fallthrough, in the platform source (not
 # host-runnable): static assertions, and a mutant that must fail them.
 static_admin() { # file
-    awk '/^VOID AppleDisplayJ813OwnerBurst\(/ {p=1} p' "$1" >"$out/burst-entry.c"
+    awk '/^VOID AppleDisplayDirectOwnerBurst\(/ {p=1} p' "$1" >"$out/burst-entry.c"
     grep -q 'Caller = J813sCallerCheck();' "$out/burst-entry.c" &&
-        grep -q 'asi_j813_owner_burst(&Run->Owner, Run->Session, Caller, Io, Size)' \
+        grep -q 'asi_direct_owner_burst(&Run->Owner, Run->Session, Caller, Io, Size)' \
             "$out/burst-entry.c" &&
-        grep -q 'SeTokenIsAdmin(Token) ? ASI_J813_CALLER_ADMIN' "$1" &&
-        grep -q 'Caller = ASI_J813_CALLER_NO_TOKEN;' "$1" &&
-        grep -q 'Caller = ASI_J813_CALLER_LOW_LEVEL;' "$1" &&
+        grep -q 'SeTokenIsAdmin(Token) ? ASI_DIRECT_CALLER_ADMIN' "$1" &&
+        grep -q 'Caller = ASI_DIRECT_CALLER_NO_TOKEN;' "$1" &&
+        grep -q 'Caller = ASI_DIRECT_CALLER_LOW_LEVEL;' "$1" &&
         grep -q 'Subject.ImpersonationLevel < SecurityImpersonation' "$1"
 }
 static_admin "$root/AppleDisplayDirectSessionPlatform.c" || fail "admin check missing"
-sed 's/    Caller = J813sCallerCheck();.*/    Caller = ASI_J813_CALLER_ADMIN;/' "$root/AppleDisplayDirectSessionPlatform.c" >"$out/mut-no-admin.c"
+sed 's/    Caller = J813sCallerCheck();.*/    Caller = ASI_DIRECT_CALLER_ADMIN;/' "$root/AppleDisplayDirectSessionPlatform.c" >"$out/mut-no-admin.c"
 if static_admin "$out/mut-no-admin.c"; then fail "mutant no_admin survived"; fi
 results="$results\"mutant_no_admin_static\": \"killed\","
 sed 's/        Subject.ImpersonationLevel < SecurityImpersonation)/        0)/' \
     "$root/AppleDisplayDirectSessionPlatform.c" >"$out/mut-no-impersonation.c"
 if static_admin "$out/mut-no-impersonation.c"; then fail "mutant no_impersonation_level survived"; fi
 results="$results\"mutant_no_impersonation_level_static\": \"killed\","
-grep -q 'PrivateDriverDataSize == ASI_J813_BURST_IO_SIZE' "$root/AppleDisplay.c" &&
-    grep -q '\*(UNALIGNED ULONG \*)Io == ASI_J813_BURST_MAGIC' "$root/AppleDisplay.c" ||
+grep -q 'PrivateDriverDataSize == ASI_DIRECT_BURST_IO_SIZE' "$root/AppleDisplay.c" &&
+    grep -q '\*(UNALIGNED ULONG \*)Io == ASI_DIRECT_BURST_MAGIC' "$root/AppleDisplay.c" ||
     fail "escape gate missing"
 
 # 5. The driver as the tree builds it.

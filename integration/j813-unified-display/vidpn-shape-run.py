@@ -50,7 +50,7 @@ FUNCS = ['AppleDisplayGcdUlong', 'AppleDisplayFillSignalInfo',
 FILL_DMM_SITES = {'AppleDisplayDiagCensusMonitorModes', 'AppleDisplayTargetModeMatches', 'AppleDisplayPinnedModesMatch',
                   'AppleDisplayAddSingleTargetMode', 'AppleDisplayTargetModeSetNeedsRebuild',
                   'AppleDisplayRecommendMonitorModesInner'}
-PREDICATE_SITES = {'AppleDisplayJ813FillDmmSignalInfo', 'AppleDisplayAddSingleTargetMode',
+PREDICATE_SITES = {'AppleDisplayDirectFillDmmSignalInfo', 'AppleDisplayAddSingleTargetMode',
                    'AppleDisplayRecommendMonitorModesInner'}
 
 
@@ -81,8 +81,8 @@ def generate(o, src):
     assert len(ids) == 2
     parts = ids + parts
     a = src.index('#if APPLE_DISPLAY_DIRECT_SESSION\n#include "AppleDisplayDirectDmmCore.h"')
-    e = src.index('#define AppleDisplayFillDmmSignalInfo AppleDisplayJ813FillDmmSignalInfo\n', a)
-    j813 = src[a:e] + '#define AppleDisplayFillDmmSignalInfo AppleDisplayJ813FillDmmSignalInfo\n'
+    e = src.index('#define AppleDisplayFillDmmSignalInfo AppleDisplayDirectFillDmmSignalInfo\n', a)
+    j813 = src[a:e] + '#define AppleDisplayFillDmmSignalInfo AppleDisplayDirectFillDmmSignalInfo\n'
     tail = '#else\n#define AppleDisplayFillDmmSignalInfo AppleDisplayFillSignalInfo\n#endif\n'
     assert src.count(tail) == 1
     s = src.index('typedef struct _APPLE_DISPLAY_ENUM_DIAGNOSTICS {')
@@ -211,12 +211,12 @@ def main():
     allowed_u3 = sorted(x for x in other if x == U3_FILE)
     other = [x for x in other if x != U3_FILE]
     agxw_build = (R / 'drivers/AppleAgxWddm/build-macos.sh').read_text()
-    pred = body(src, 'AppleDisplayJ813DmmDisplayOnly')
+    pred = body(src, 'AppleDisplayDirectDmmDisplayOnly')
     fill_sites = sorted(enclosing(src, m.start()) for m in re.finditer(r'\bAppleDisplayFillDmmSignalInfo\(', src))
     pred_sites = sorted(enclosing(src, m.start()) for m in re.finditer(r'\bAppleDisplayJ813DmmDisplayOnly\(\)', src)
                         if not src[m.start() - 20:m.start()].endswith('BOOLEAN '))
     direct = sorted(enclosing(src, m.start()) for m in re.finditer(r'\bAppleDisplayFillSignalInfo\(Device', src))
-    want_direct = ['AppleDisplayJ813FillDmmSignalInfo', 'AppleDisplayRecommendMonitorModesInner']
+    want_direct = ['AppleDisplayDirectFillDmmSignalInfo', 'AppleDisplayRecommendMonitorModesInner']
     want_fill = set(FILL_DMM_SITES)
     if OPTION == 'Y':
         want_direct.append('AppleDisplayLibraryGetVSyncFrequency')
@@ -232,7 +232,7 @@ def main():
               if l.startswith('+') and not l.startswith('+++') and 'VOID AppleDisplayLibraryQuiesceChildConnect(' in l]),
         'AppleDisplayFillDmmSignalInfo is called exactly at the expected sites': sorted(set(fill_sites)) == sorted(want_fill)
             and len(fill_sites) == len(want_fill),
-        'AppleDisplayJ813DmmDisplayOnly() is read exactly by the fill, the telemetry slot and the monitor site':
+        'AppleDisplayDirectDmmDisplayOnly() is read exactly by the fill, the telemetry slot and the monitor site':
             sorted(set(pred_sites)) == sorted(PREDICATE_SITES),
         'AppleDisplayFillSignalInfo(Device, ...) is called directly only at the expected sites':
             sorted(direct) == sorted(want_direct),
@@ -244,7 +244,7 @@ def main():
         'the standalone display-only build does not define APPLE_DISPLAY_EMBEDDED_LIBRARY':
             'EMBEDDED_LIBRARY' not in (D / 'build-macos.sh').read_text(),
         'start: the J813 owner takes asi_disp_timing_j813_fixed(RefreshHz)':
-            '(AppleDisplayJ813OwnerActive()\n             ? asi_disp_timing_j813_fixed(RefreshHz, &Device->NativeTiming)'
+            '(AppleDisplayDirectOwnerActive()\n             ? asi_disp_timing_j813_fixed(RefreshHz, &Device->NativeTiming)'
             in src,
         'start: ActiveFixed120Enabled = (RefreshHz == 120)':
             'Device->ActiveFixed120Enabled =\n        RefreshHz == ASI_DISP_J414S_REFRESH_HZ;' in src,
@@ -280,9 +280,9 @@ def main():
     if OPTION == 'Y':
         checks['Y: the predicate is FALSE in the embedded build and unchanged in the standalone one'] = (
             '#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)\n    return FALSE;\n#else\n'
-            '    return AppleDisplayJ813OwnerActive();\n#endif\n}' in pred)
+            '    return AppleDisplayDirectOwnerActive();\n#endif\n}' in pred)
     else:
-        checks["X': the predicate is unchanged"] = '{\n    return AppleDisplayJ813OwnerActive();\n}' in pred
+        checks["X': the predicate is unchanged"] = '{\n    return AppleDisplayDirectOwnerActive();\n}' in pred
     (o / 'source-checks.json').write_text(json.dumps({'checks': checks, 'fill_dmm_sites': fill_sites,
                                                       'predicate_sites': pred_sites, 'direct_fill_sites': direct,
                                                       'changed_under_drivers_AppleDisplay': other,
@@ -337,10 +337,10 @@ def main():
                   'AppleDisplayJ813FillDmmSignalInfoSampleForMutant(Device, &Expected);',
                   'rebuild nothing'),
                  ('monitor-keeps-j813-block', 'AppleDisplayRecommendMonitorModesInner',
-                  'if (AppleDisplayJ813DmmDisplayOnly()) {', 'if (AppleDisplayJ813OwnerActive()) {',
+                  'if (AppleDisplayDirectDmmDisplayOnly()) {', 'if (AppleDisplayDirectOwnerActive()) {',
                   'adds no driver monitor mode'),
-                 ('y-reverted', 'AppleDisplayJ813DmmDisplayOnly', '    return FALSE;\n',
-                  '    return AppleDisplayJ813OwnerActive();\n', 'explicit')]
+                 ('y-reverted', 'AppleDisplayDirectDmmDisplayOnly', '    return FALSE;\n',
+                  '    return AppleDisplayDirectOwnerActive();\n', 'explicit')]
     else:
         table = [('describe-allocation-explicit', 'AppleDisplayLibraryGetVSyncFrequency',
                   'AppleDisplayFillDmmSignalInfo(Device, &signal);', 'AppleDisplayFillSignalInfo(Device, &signal);',
@@ -369,8 +369,8 @@ def main():
         assert fb.count(old_text) == 1, name
         new_inc = inc.replace(fb, fb.replace(old_text, new_text))
         if 'SampleForMutant' in new_text:
-            new_inc = new_inc.replace('#define AppleDisplayFillDmmSignalInfo AppleDisplayJ813FillDmmSignalInfo\n',
-                                      '#define AppleDisplayFillDmmSignalInfo AppleDisplayJ813FillDmmSignalInfo\n' +
+            new_inc = new_inc.replace('#define AppleDisplayFillDmmSignalInfo AppleDisplayDirectFillDmmSignalInfo\n',
+                                      '#define AppleDisplayFillDmmSignalInfo AppleDisplayDirectFillDmmSignalInfo\n' +
                                       sample_fill, 1)
         (m / 'vidpn-shape.inc').write_text(new_inc)
         build(m, 'embedded', cc, True)

@@ -69,7 +69,7 @@ def main():
             'AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS' not in disp,
         '3f context destroy measured': 'AGXW_KMD_WAIT_CONTEXT_DESTROY' in fn(ctx, 'AgxwDestroyContext') and
             'AGXW_CONTEXT_DESTROY_RETRY_LIMIT' not in ctx,
-        '40 ms flip wait unchanged': re.search(r'#define ASI_J813_FLIP_WAIT_US\s+UINT64_C\(40000\)',
+        '40 ms flip wait unchanged': re.search(r'#define ASI_DIRECT_FLIP_WAIT_US\s+UINT64_C\(40000\)',
                                                 (d / 'AppleDisplayDirectSessionCore.h').read_text()) is not None,
     }
     assert all(sources.values()), sources

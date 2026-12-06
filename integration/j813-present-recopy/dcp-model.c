@@ -12,9 +12,9 @@
 #undef main
 #include "dcp-model.h"
 
-static struct asi_j813_gate dm_gate;
-static struct asi_j813_owner dm_owner;
-static struct asi_j813_external dm_b;
+static struct asi_direct_gate dm_gate;
+static struct asi_direct_owner dm_owner;
+static struct asi_direct_external dm_b;
 static uint64_t dm_tokens[2];
 static unsigned dm_map_calls, dm_unmap_calls;
 
@@ -27,13 +27,13 @@ int dm_start(void)
     memset(ext_expected, 0, sizeof(ext_expected));
     memset(dm_tokens, 0, sizeof(dm_tokens));
     dm_map_calls = dm_unmap_calls = 0;
-    dm_gate.arm = ASI_J813_GATE_ARM_H;
-    if (asi_j813_owner_init(&dm_owner, &session, &dm_gate, &boot_scanout) != 0)
+    dm_gate.arm = ASI_DIRECT_GATE_ARM_H;
+    if (asi_direct_owner_init(&dm_owner, &session, &dm_gate, &boot_scanout) != 0)
         return -1;
-    asi_j813_external_init(&dm_b);
-    if (asi_j813_owner_attach_surface(&dm_owner, &session, &dm_gate, SHADOW_PA, FB_W, FB_H, FB_STRIDE) != 0)
+    asi_direct_external_init(&dm_b);
+    if (asi_direct_owner_attach_surface(&dm_owner, &session, &dm_gate, SHADOW_PA, FB_W, FB_H, FB_STRIDE) != 0)
         return -2;
-    return asi_j813_external_acquire(&dm_b, &session, &dm_owner);
+    return asi_direct_external_acquire(&dm_b, &session, &dm_owner);
 }
 
 void dm_dims(uint32_t *width, uint32_t *height, uint32_t *stride, uint32_t *pages, uint32_t *page_bytes)
@@ -84,7 +84,7 @@ int dm_map(const uint64_t *pages, uint8_t *const *hosts, uint32_t count, uint64_
     }
     ext_expected[slot].bytes = NULL;
     dm_map_calls++;
-    int st = asi_j813_external_map(&dm_b, ext_expected[slot].pages, EXT_PAGES, FB_W, FB_H, FB_STRIDE,
+    int st = asi_direct_external_map(&dm_b, ext_expected[slot].pages, EXT_PAGES, FB_W, FB_H, FB_STRIDE,
                                    APPLE_DISPLAY_FMT_BGRA8888, token, dva);
     if (st == 0) {
         ext_expected[slot].dva = *dva;
@@ -108,7 +108,7 @@ void dm_serve(uint32_t us) { serve(us); }
 int dm_event(uint32_t *swap_id, uint32_t *status)
 {
     struct apple_display_present_completion e;
-    if (!asi_j813_external_event(&dm_b, &e))
+    if (!asi_direct_external_event(&dm_b, &e))
         return 0;
     *swap_id = e.swap_id;
     *status = (uint32_t)e.status;
@@ -117,12 +117,12 @@ int dm_event(uint32_t *swap_id, uint32_t *status)
 
 uint64_t dm_current(void) { return dm_b.current; }
 int dm_pending(void) { return dm_b.pending; }
-int dm_retired(uint64_t token, uint32_t *retired) { return asi_j813_external_retired(&dm_b, token, retired); }
+int dm_retired(uint64_t token, uint32_t *retired) { return asi_direct_external_retired(&dm_b, token, retired); }
 
 int dm_unmap(uint64_t token)
 {
     int slot = dm_slot_of_token(token);
-    int st = asi_j813_external_unmap(&dm_b, token);
+    int st = asi_direct_external_unmap(&dm_b, token);
     dm_unmap_calls++;
     if (st == 0 && slot >= 0) {
         for (uint32_t n = 0; n < EXT_PAGES; n++)
@@ -137,7 +137,7 @@ int dm_unmap(uint64_t token)
 /* The display core's own scanout quiesce (what AppleDisplayLibraryBeginScanoutQuiesce runs). */
 int dm_quiesce(void)
 {
-    return asi_j813_external_quiesce(&dm_b, &session, &dm_owner);
+    return asi_direct_external_quiesce(&dm_b, &session, &dm_owner);
 }
 
 void dm_counts(unsigned *maps, unsigned *unmaps, unsigned *range_invalidates, unsigned *violations)

@@ -33,7 +33,7 @@ int AsciiSPrint(char*out,size_t n,const char*fmt,...){char f[128];size_t i;for(i
 static unsigned get_info,reg_writes,setter_calls;
 static CM_RESOURCE_LIST resources;
 static unsigned char record[1024];static size_t record_size;
-int KeGetCurrentIrql(void){return 0;}int AppleDisplayJ813OwnerActive(void){return 0;}
+int KeGetCurrentIrql(void){return 0;}int AppleDisplayDirectOwnerActive(void){return 0;}
 void RtlInitUnicodeString(UNICODE_STRING*u,const WCHAR*s){u->Buffer=(WCHAR*)s;size_t n=0;while(s[n])n++;u->Length=n*2;u->MaximumLength=u->Length+2;}
 int RtlEqualUnicodeString(const UNICODE_STRING*a,const UNICODE_STRING*b,BOOLEAN ci){(void)ci;return a->Length==b->Length&&!memcmp(a->Buffer,b->Buffer,a->Length);}
 NTSTATUS IoGetDeviceProperty(void*p,int k,ULONG cap,void*out,ULONG*n){(void)p;assert(k==DevicePropertyHardwareID);const WCHAR ids[]=L"ACPI\\AURA8171\0";*n=sizeof(ids);assert(cap>=*n);memcpy(out,ids,*n);return 0;}
@@ -57,9 +57,9 @@ NTSTATUS ZwFlushKey(HANDLE k){(void)k;return 0;}void ZwClose(HANDLE k){(void)k;}
 PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void){PPHYSICAL_MEMORY_RANGE p=calloc(2,sizeof(*p));p[0].BaseAddress.QuadPart=ram_overlap?base[0]:0x30000000000ULL;p[0].NumberOfBytes.QuadPart=0x10000;return p;}
 void ExFreePool(void*p){free(p);}int AgxwReadStartMode(void*p){(void)p;return 2;}
 static NTSTATUS info(void*h,DXGK_DEVICE_INFO*i){(void)h;get_info++;i->TranslatedResourceList=&resources;return 0;}
-static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;
-static volatile LONG AppleDisplayJ813EmbeddedClaimed;
-static struct asi_j813_range AppleDisplayJ813EmbeddedMemory[ASI_J813_RESOURCE_COUNT];
+static PAPPLE_DISPLAY_DEVICE AppleDisplayDirectEmbeddedDevice;
+static volatile LONG AppleDisplayDirectEmbeddedClaimed;
+static struct asi_direct_range AppleDisplayDirectEmbeddedMemory[ASI_DIRECT_RESOURCE_COUNT];
 #include "setter.inc"
 #include "g17.inc"
 static uint8_t *load(const char*p,size_t*n){FILE*f=fopen(p,"rb");assert(f);fseek(f,0,SEEK_END);*n=ftell(f);rewind(f);uint8_t*b=malloc(*n);assert(fread(b,1,*n,f)==*n);fclose(f);return b;}
@@ -154,8 +154,8 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
    v2.unified_arm_seen==0u&&v2.dcp_session_arm_seen==0u);
   assert(((ULONG*)record)[3]==7u&&((LONG*)record)[4]==0&&((ULONG*)record)[5]==16u);
   /* End to end: the actual setter took the seven display ranges (its normalized copy). */
-  assert(adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);
-  for(unsigned i=0;i<7;i++)assert(AppleDisplayJ813EmbeddedMemory[i].start==real_start[9+i]&&AppleDisplayJ813EmbeddedMemory[i].length==real_length[9+i]);}
+  assert(adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display);
+  for(unsigned i=0;i<7;i++)assert(AppleDisplayDirectEmbeddedMemory[i].start==real_start[9+i]&&AppleDisplayDirectEmbeddedMemory[i].length==real_length[9+i]);}
  if(fixture_bad)assert(bad&&v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.resource_count<=16u);
  /* DG1, DG2: the walk record carries the code and the raw figures. */
  if(fixture_good||fixture_bad){const struct agxw_j813_walk_report*w=&walk_record.report;
@@ -168,8 +168,8 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   if(!strcmp(c,"non-memory"))assert(w->code==AGXW_J813_WALK_OTHER_TYPE&&w->first_bad_index==1u&&w->first_bad_type==2u);
   if(!strcmp(c,"memory-large"))assert(w->code==AGXW_J813_WALK_OTHER_TYPE&&w->first_bad_index==2u&&w->first_bad_type==7u);
   if(!strcmp(c,"partial-65"))assert(w->code==AGXW_J813_WALK_CAP&&w->partials==65u&&w->memory==0u);}
- if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
- else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
+ if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==NULL);}
+ else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
  assert(adapter.J813UnifiedResourcesReady);
  if(!strcmp(c,"unified")){
   static const struct agxw_hardware_profile j813={.id=AGXW_PROFILE_J813},g14={.id=AGXW_PROFILE_G14};
@@ -198,7 +198,7 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   queries=get_info;assert(AgxwJ813UnifiedPreflight(&adapter,&dx,&handled)==STATUS_INVALID_DEVICE_STATE&&get_info==queries);
  }
 
- if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);}}
+ if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayDirectEmbeddedDevice==&adapter.Display);}}
  }
  if(walk_writes){printf("{\"walk_hex\":\"");for(size_t i=0;i<sizeof(walk_record);i++)printf("%02x",((const unsigned char*)&walk_record)[i]);printf("\"}\n");}
  printf("{\"case\":\"%s\",\"result\":\"PASS\",\"v2\":{\"refusal\":%u,\"blocked_after\":%u,\"reasons\":[%u,%u,%u]},\"marker\":%d,\"marker_warnings\":%u,\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,v2_out.refusal,v2_out.blocked_after,v2_out.reason[0],v2_out.reason[1],v2_out.reason[2],marker_mode,marker_warnings,a[0],a[1],a[2],get_info);

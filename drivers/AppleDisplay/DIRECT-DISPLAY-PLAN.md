@@ -92,7 +92,7 @@ What that changes in priority:
   armed by Parameters\DcpProbeArm = 0x44313350), writes
   AppleDisplayDirectProbeV1 to the device key and fails before
   AcquirePostDisplayOwnership, so BasicDisplay keeps the panel.
-- Failure model: tests/J813-PROBE-FAILURE-MODEL.md. Replay test:
+- Failure model: tests/DIRECT-PROBE-FAILURE-MODEL.md. Replay test:
   tests/AppleDisplayDirectCoreTests.c (all injected faults caught).
 - Decoder: tools/decode-apple-display-direct-probe.py (JSON + verdict).
 - Mu: branch codex/j813-dcp-device (worktree /path/to/worktree/mu,
@@ -124,7 +124,7 @@ So the preconditions for adopting the live DCP session hold. Next is stage 1/2 o
 ## Stage 1 status (offline, 2026-11-09)
 
 - Linux start-up spec extracted (side-session notes linux-j813-dcp-startup-spec.md)
-  and folded into J813-DCP-ADOPTION.md.
+  and folded into DIRECT-DCP-ADOPTION.md.
 - AppleDcp/AppleDcpIomfbV26ClientCore: the H17G IOMFB client. A401, A427,
   the 21-step client open and A412 with H17G wire tags; the 14-step D121 boot
   chain; D582 default surface (A472); answers for all 70 callbacks Linux
@@ -156,7 +156,7 @@ So the preconditions for adopting the live DCP session hold. Next is stage 1/2 o
   Polled service entry for after the start. Builds into AppleDisplay.sys.
 - Replay: tests/AppleDisplayDirectSessionCoreTests.c against a simulated DCP
   written from the Linux notes (failure model and the 20 injected faults in
-  tests/J813-SESSION-FAILURE-MODEL.md). Placed RTKit buffers are recorded,
+  tests/DIRECT-SESSION-FAILURE-MODEL.md). Placed RTKit buffers are recorded,
   not read: resolving them through stream 23 is only needed for crash logs.
 - Kernel side done (AppleDisplay 0.5.8.0, commits 543cedf and 5712ac3):
   AppleDisplayDirectSessionPlatform runs one armed gate inside StartDevice
@@ -166,7 +166,7 @@ So the preconditions for adopting the live DCP session hold. Next is stage 1/2 o
   non-cached and 16-KiB aligned; FLUSH_SID goes to the DART that owns the
   sid; spin polling with bounded waits; a 2 s watch; then
   AppleDisplayDirectSessionV1 and a failed StartDevice (BasicDisplay keeps the
-  panel). Failure model: tests/J813-GATE-FAILURE-MODEL.md. Decoder:
+  panel). Failure model: tests/DIRECT-GATE-FAILURE-MODEL.md. Decoder:
   tools/decode-apple-display-direct-session.py (checked against every replay
   record by run-host-tests.sh).
 - The gate is compiled only into AppleDisplay.sys (APPLE_DISPLAY_DIRECT_SESSION),
@@ -212,7 +212,7 @@ Receipt: aura-internal build/windows-hardware/display-j813-session-01/hardware-r
   of iBoot's own X2R10G10B10 scanout as L10R on slot 2 (first present after a
   clear) with the earlier brightness, D590, 2 s watch. The restore shows the
   live desktop because Aura keeps refreshing that scanout.
-- Failure model items 16-25 in tests/J813-GATE-FAILURE-MODEL.md; 13 injected
+- Failure model items 16-25 in tests/DIRECT-GATE-FAILURE-MODEL.md; 13 injected
   faults in the swap path caught, the 20 earlier ones still caught.
 - Package: aura-internal build/windows-hardware/display-j813-session-02
   (runbook, ~15 min of J813 time).

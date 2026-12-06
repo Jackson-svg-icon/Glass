@@ -38,9 +38,9 @@ typedef struct {
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 static int failure, stops, frees, irql, active;
 static int KeGetCurrentIrql(void) { return irql; }
-static int AppleDisplayJ813OwnerActive(void) { return active; }
-static void AppleDisplayJ813OwnerStop(void) { ++stops; }
-static NTSTATUS AppleDisplayJ813OwnerTryStop(void) { AppleDisplayJ813OwnerStop(); return 0; }
+static int AppleDisplayDirectOwnerActive(void) { return active; }
+static void AppleDisplayDirectOwnerStop(void) { ++stops; }
+static NTSTATUS AppleDisplayDirectOwnerTryStop(void) { AppleDisplayDirectOwnerStop(); return 0; }
 static void ExAcquireFastMutex(int *p) { (void)p; }
 static void ExReleaseFastMutex(int *p) { (void)p; }
 static void AppleDisplayCursorCloseAdmissionLocked(PAPPLE_DISPLAY_DEVICE d) {(void)d;}
@@ -61,41 +61,41 @@ static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"FAIL:%d:%s\n",__LINE__,#x); return 1; } } while(0)
 int main(void) {
     APPLE_DISPLAY_DEVICE a={0},b={0};
-    struct asi_j813_range ranges[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range ranges[ASI_DIRECT_RESOURCE_COUNT];
     memcpy(ranges,j813_windows,sizeof(ranges));
-    CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&a,ranges,ASI_J813_RESOURCE_COUNT)==0);
-    CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&b,ranges,ASI_J813_RESOURCE_COUNT)<0);
+    CHECK(AppleDisplayLibrarySetDirectResourceInventory(&a,ranges,ASI_DIRECT_RESOURCE_COUNT)==0);
+    CHECK(AppleDisplayLibrarySetDirectResourceInventory(&b,ranges,ASI_DIRECT_RESOURCE_COUNT)<0);
     CHECK(AppleDisplayRemoveDeviceCommon(&a,FALSE)==0);
     CHECK(stops==1 && frees==0);
-    CHECK(AppleDisplayJ813EmbeddedDevice==NULL && AppleDisplayJ813EmbeddedClaimed==0);
-    CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&b,ranges,ASI_J813_RESOURCE_COUNT)==0);
+    CHECK(AppleDisplayDirectEmbeddedDevice==NULL && AppleDisplayDirectEmbeddedClaimed==0);
+    CHECK(AppleDisplayLibrarySetDirectResourceInventory(&b,ranges,ASI_DIRECT_RESOURCE_COUNT)==0);
     CHECK(AppleDisplayRemoveDeviceCommon(&b,FALSE)==0);
 #if HAS_LIFECYCLE
     for (int f=1;f<=6;f++) {
         a=(APPLE_DISPLAY_DEVICE){.preserved_marker=123}; b=(APPLE_DISPLAY_DEVICE){0};
-        CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&a,ranges,ASI_J813_RESOURCE_COUNT)==0);
+        CHECK(AppleDisplayLibrarySetDirectResourceInventory(&a,ranges,ASI_DIRECT_RESOURCE_COUNT)==0);
         failure=f;
         CHECK(AppleDisplayRemoveDeviceCommon(&a,FALSE)<0);
-        CHECK(a.preserved_marker==123 && AppleDisplayJ813EmbeddedDevice==&a);
-        CHECK(AppleDisplayJ813EmbeddedEnter(&a)<0);
-        CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&b,ranges,ASI_J813_RESOURCE_COUNT)<0);
+        CHECK(a.preserved_marker==123 && AppleDisplayDirectEmbeddedDevice==&a);
+        CHECK(AppleDisplayDirectEmbeddedEnter(&a)<0);
+        CHECK(AppleDisplayLibrarySetDirectResourceInventory(&b,ranges,ASI_DIRECT_RESOURCE_COUNT)<0);
         failure=0;
         CHECK(AppleDisplayRemoveDeviceCommon(&a,FALSE)==0);
-        CHECK(AppleDisplayJ813EmbeddedDevice==NULL && AppleDisplayJ813EmbeddedClaimed==0);
+        CHECK(AppleDisplayDirectEmbeddedDevice==NULL && AppleDisplayDirectEmbeddedClaimed==0);
     }
     a=(APPLE_DISPLAY_DEVICE){.preserved_marker=456}; b=(APPLE_DISPLAY_DEVICE){0};
-    CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&a,ranges,ASI_J813_RESOURCE_COUNT)==0);
+    CHECK(AppleDisplayLibrarySetDirectResourceInventory(&a,ranges,ASI_DIRECT_RESOURCE_COUNT)==0);
     CHECK(AppleDisplayRemoveDeviceCommon(&b,FALSE)==0);
-    CHECK(AppleDisplayJ813EmbeddedDevice==&a);
-    CHECK(AppleDisplayJ813EmbeddedEnter(&a)==0);
-    CHECK(AppleDisplayJ813EmbeddedEnter(&a)<0);
+    CHECK(AppleDisplayDirectEmbeddedDevice==&a);
+    CHECK(AppleDisplayDirectEmbeddedEnter(&a)==0);
+    CHECK(AppleDisplayDirectEmbeddedEnter(&a)<0);
     int oldstops=stops;
     CHECK(AppleDisplayRemoveDeviceCommon(&a,TRUE)==STATUS_DEVICE_BUSY);
     CHECK(stops==oldstops && frees==0 && a.preserved_marker==456);
     active=0; /* inactive/stopped owner must not turn into retirement proof */
     CHECK(AppleDisplayRemoveDeviceCommon(&a,FALSE)==STATUS_DEVICE_BUSY);
-    CHECK(AppleDisplayJ813EmbeddedDevice==&a && a.EmbeddedResourceInventoryReady);
-    CHECK(AppleDisplayLibrarySetJ813ResourceInventory(&b,ranges,ASI_J813_RESOURCE_COUNT)<0);
+    CHECK(AppleDisplayDirectEmbeddedDevice==&a && a.EmbeddedResourceInventoryReady);
+    CHECK(AppleDisplayLibrarySetDirectResourceInventory(&b,ranges,ASI_DIRECT_RESOURCE_COUNT)<0);
 #endif
     printf("{\"result\":\"PASS\",\"checks\":%u}\n",checks);
     return 0;

@@ -102,7 +102,7 @@ int agxw_j813_unified_resources_with_pool(
     struct agxw_j813_inventory result;
     struct agxw_j813_resource local_pool;
     uint32_t has_local_pool = 0u;
-    struct asi_j813_range display[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range display[ASI_DIRECT_RESOURCE_COUNT];
     if (local_pool_out != NULL) memset(local_pool_out, 0, sizeof(*local_pool_out));
     if (has_local_pool_out != NULL) *has_local_pool_out = 0u;
     if (out == NULL) return -1;
@@ -155,8 +155,8 @@ int agxw_j813_unified_resources_with_pool(
             display[i - AGXW_J813_GPU_RESOURCES].length = memory[i].length;
         }
     }
-    if (asi_j813_resources_validate(display, ASI_J813_RESOURCE_COUNT, 0,
-                                    result.display) != ASI_J813_OK) return -4;
+    if (asi_direct_resources_validate(display, ASI_DIRECT_RESOURCE_COUNT, 0,
+                                    result.display) != ASI_DIRECT_OK) return -4;
     /* Firmware/driver order is an explicit versioned contract, even though
      * the standalone DOD parser can normalize the seven display windows. */
     if (memcmp(display, result.display, sizeof(display)) != 0) return -4;
@@ -187,7 +187,7 @@ int agxw_j516c_unified_resources(const struct agxw_j813_resource *memory,
         AGXW_G15C_TEXT_SIZE,      AGXW_G15C_DATA_SIZE,
         AGXW_G15C_SHARED_RO_SIZE};
     struct agxw_j813_inventory result;
-    struct asi_j813_range display[ASI_J813_RESOURCE_COUNT];
+    struct asi_direct_range display[ASI_DIRECT_RESOURCE_COUNT];
 
     if (out == NULL) return -1;
     memset(out, 0, sizeof(*out));
@@ -225,9 +225,9 @@ int agxw_j516c_unified_resources(const struct agxw_j813_resource *memory,
             display[i - AGXW_J813_GPU_RESOURCES].length = memory[i].length;
         }
     }
-    if (asi_j813_resources_validate_ex(&asi_dcp_board_j516c, display,
-                                       ASI_J813_RESOURCE_COUNT, 0,
-                                       result.display) != ASI_J813_OK)
+    if (asi_direct_resources_validate_ex(&asi_dcp_board_j516c, display,
+                                       ASI_DIRECT_RESOURCE_COUNT, 0,
+                                       result.display) != ASI_DIRECT_OK)
         return -4;
     if (memcmp(display, result.display, sizeof(display)) != 0)
         return -4;

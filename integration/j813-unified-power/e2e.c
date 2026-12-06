@@ -257,39 +257,39 @@ static void AppleDisplayUnmapFrameBuffer(PAPPLE_DISPLAY_DEVICE d) { (void)d; }
 static BOOLEAN AppleDisplayReleaseAsyncOwner(PAPPLE_DISPLAY_DEVICE d) { (void)d; return TRUE; }
 
 /* The J813 owner (AppleDisplayDirectSessionPlatform.c): its run record and
- * session are modelled; AppleDisplayJ813OwnerActive/SetPanelPower are actual.
+ * session are modelled; AppleDisplayDirectOwnerActive/SetPanelPower are actual.
  * The external scanout is the one the flip start maps (ScanoutMap acquires
- * it; asi_j813_external_acquire sets active). */
-struct asi_j813_owner { int panel_on; };
-struct asi_j813_session { int unused; };
-struct asi_j813_gate { int unused; };
-struct asi_j813_external { int active; };
-typedef struct _J813S_RUN {
-    struct asi_j813_gate *Gate;
-    struct asi_j813_session *Session;
+ * it; asi_direct_external_acquire sets active). */
+struct asi_direct_owner { int panel_on; };
+struct asi_direct_session { int unused; };
+struct asi_direct_gate { int unused; };
+struct asi_direct_external { int active; };
+typedef struct _DIRECT_SESSION_RUN {
+    struct asi_direct_gate *Gate;
+    struct asi_direct_session *Session;
     BOOLEAN Stopped, Quiescing;
-    struct asi_j813_owner Owner;
-    struct asi_j813_external External;
+    struct asi_direct_owner Owner;
+    struct asi_direct_external External;
     volatile LONG Dirty;
-} J813S_RUN, *PJ813S_RUN;
+} J813S_RUN, *PDIRECT_SESSION_RUN;
 static J813S_RUN owner_run;
-static struct asi_j813_session owner_session;
-static struct asi_j813_gate owner_gate;
-static PJ813S_RUN J813sOwner;
+static struct asi_direct_session owner_session;
+static struct asi_direct_gate owner_gate;
+static PDIRECT_SESSION_RUN J813sOwner;
 static int swaps;
-static void J813sLock(PJ813S_RUN r) { (void)r; lock_depth++; }
-static void J813sUnlock(PJ813S_RUN r) { (void)r; lock_depth--; }
-static int asi_j813_owner_panel_power(struct asi_j813_owner *o, struct asi_j813_session *s,
-                                      struct asi_j813_gate *g, int on)
-{   /* SessionCore: D3 -> asi_j813_session_blank (a DCP swap), D0 ->
-     * asi_j813_session_present_scanout (a DCP swap). */
+static void J813sLock(PDIRECT_SESSION_RUN r) { (void)r; lock_depth++; }
+static void J813sUnlock(PDIRECT_SESSION_RUN r) { (void)r; lock_depth--; }
+static int asi_direct_owner_panel_power(struct asi_direct_owner *o, struct asi_direct_session *s,
+                                      struct asi_direct_gate *g, int on)
+{   /* SessionCore: D3 -> asi_direct_session_blank (a DCP swap), D0 ->
+     * asi_direct_session_present_scanout (a DCP swap). */
     (void)s, (void)g;
     swaps++;
     event(on ? "DCP-SWAP:restore" : "DCP-SWAP:blank");
     o->panel_on = on;
     return 0;
 }
-static NTSTATUS AppleDisplayJ813OwnerTryStop(void)
+static NTSTATUS AppleDisplayDirectOwnerTryStop(void)
 { if (J813sOwner != NULL) event("owner-trystop"); return STATUS_SUCCESS; }
 
 /* ---- the adapter ------------------------------------------------------------------- */
@@ -643,7 +643,7 @@ static NTSTATUS AgxwStartDisplayFlip(PAGXW_ADAPTER a)
     NTSTATUS s;
     s = effect(8, "flip-start");
     /* The flip start maps the primary through the scanout interface:
-     * AppleDisplayJ813ScanoutMap -> asi_j813_external_acquire, active = 1. */
+     * AppleDisplayDirectScanoutMap -> asi_direct_external_acquire, active = 1. */
     if (NT_SUCCESS(s) && owner_external_on_flip)
         owner_run.External.active = 1;
     if (NT_SUCCESS(s)) {
@@ -873,7 +873,7 @@ static int remove_record_ok(void)
     return r.magic == 0x5233314au && r.version == 1u && r.bytes == 32u && r.claim == 1u &&
            r.st - r.it == MODEL_BOOT_INSTANT && r.it != 0u;
 }
-static int claim_free(void) { return AppleDisplayJ813EmbeddedDevice == NULL && AppleDisplayJ813EmbeddedClaimed == 0; }
+static int claim_free(void) { return AppleDisplayDirectEmbeddedDevice == NULL && AppleDisplayDirectEmbeddedClaimed == 0; }
 
 static void reset_world(void)
 {
@@ -896,8 +896,8 @@ static void reset_world(void)
     present_cb_registered = d590_dxgkcb = vsync_worker_past_gate = notify_after_remove = 0;
     remove_key_creates = remove_key_volatile = 0;
     /* a fresh boot: the display core's file-statics start free */
-    AppleDisplayJ813EmbeddedDevice = NULL;
-    AppleDisplayJ813EmbeddedClaimed = 0;
+    AppleDisplayDirectEmbeddedDevice = NULL;
+    AppleDisplayDirectEmbeddedClaimed = 0;
 }
 static void save(const char *dir, const char *name, const char *extra)
 {
@@ -1038,8 +1038,8 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     check(s1 == STATUS_NOT_SUPPORTED && get_info_calls == 1 && v1_writes == 1 && v1_blocked == 7u &&
               v1_status == 0,
           "the boot-time start is refused by the admission (V1 blocked 7, resources admitted)");
-    check(a->J813UnifiedResourcesReady && AppleDisplayJ813EmbeddedDevice == &a->Display &&
-              AppleDisplayJ813EmbeddedClaimed == 1,
+    check(a->J813UnifiedResourcesReady && AppleDisplayDirectEmbeddedDevice == &a->Display &&
+              AppleDisplayDirectEmbeddedClaimed == 1,
           "the refused preflight holds the inventory claim (the display core's file-statics)");
     check(!a->J813UnifiedArmConsumed && arm_reads == 0 && a->StartMode == 0 && !a->J813NoGpuProducer,
           "the refusal consumed no arm, set no StartMode and no NoGpuProducer");
@@ -1068,7 +1068,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
               !b->Display.EmbeddedResourceInventoryReady,
           "the restart's context is fresh: no flag of the refused start");
     s2 = start_device(b);
-    check(s2 == STATUS_SUCCESS && b->Started && AppleDisplayJ813EmbeddedDevice == &b->Display,
+    check(s2 == STATUS_SUCCESS && b->Started && AppleDisplayDirectEmbeddedDevice == &b->Display,
           "the armed start claims the inventory and starts");
     check(get_info_calls == 2 && v1_writes == 2 && v1_blocked == 0u && v1_status == 0,
           "no refusal: past the top of the preflight, the claim succeeded, admitted (V1 blocked 0)");
@@ -1132,7 +1132,7 @@ static void failed_start_remove(const char *dir)
         check(r == STATUS_SUCCESS, "Remove returns STATUS_SUCCESS (no failing status on this path)");
         check(!any_stop_ran(), "no stop stage runs (no submit drain, flip quiesce, firmware stop, display stop)");
         check(!freed_adapter.freed && frees == frees_before && !has("REMOVE:"), "nothing is freed or released");
-        check(!claim_free() && AppleDisplayJ813EmbeddedDevice == &a->Display,
+        check(!claim_free() && AppleDisplayDirectEmbeddedDevice == &a->Display,
               "the inventory claim is kept until reboot");
         check(hw_touches == 0 && cpu_writes == 0, "no hardware is touched");
         check(remove_record.writes == 0, "no Remove record");
@@ -1300,7 +1300,7 @@ static void a5_sequence(const char *dir, const char *name, int release_post_firs
     b = add_device();
     s2 = start_device(b);
     check(!NT_SUCCESS(s2) && !b->J813UnifiedResourcesReady && !b->J813UnifiedArmConsumed &&
-              AppleDisplayJ813EmbeddedDevice == &a->Display && hw_touches == 0 && cpu_writes == 0,
+              AppleDisplayDirectEmbeddedDevice == &a->Display && hw_touches == 0 && cpu_writes == 0,
           "a re-AddDevice in the same boot fails closed on the held claim");
     snprintf(extra, sizeof(extra),
              "\"release_post_status\":%d,\"stop_status\":%d,\"remove_status\":%d,\"readd_status\":%d",

@@ -118,7 +118,7 @@ enum ntasi_rtkit_boot_mode {
  * opt-in per caller through ntasi_rtkit_runtime.compat_flags. The J813 DCP
  * uses NTASI_RTKIT_COMPAT_LINUX_DCP_T8142, which is what Linux's DCP
  * rtkit_ops do on t8142 (drivers/soc/apple/rtkit.c at aurora-silicon/linux
- * e50ba38; see AppleDisplay/tests/J813-SESSION-FAILURE-MODEL.md).
+ * e50ba38; see AppleDisplay/tests/DIRECT-SESSION-FAILURE-MODEL.md).
  */
 /* A buffer request that carries an IOVA (the firmware placed the buffer
  * itself) is recorded and NOT answered, as Linux does without
