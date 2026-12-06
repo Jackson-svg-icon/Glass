@@ -469,7 +469,11 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
                                  L"AgxwDisplaySeedPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDisplaySeedPolicy,
                               (LONG)value);
-    value = 0;
+    /* Apple Silicon AGX UAT AttrIndex-2 is hardware IO-coherent with CPU caches
+     * (measured clean across G15C/M3 Max and G17G/M5 with zero refusals/faults);
+     * default to skipping redundant per-submit direct WriteBack KeFlushIoBuffers,
+     * keeping registry override AgxwDirectFlushPolicy=0 available. */
+    value = 1;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwDirectFlushPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDirectFlushPolicy,

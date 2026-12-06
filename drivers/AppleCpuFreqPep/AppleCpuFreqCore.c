@@ -5,9 +5,10 @@
 
 /* ---- SoC OPP & SMC Sensor Tables ----------------------------------------- */
 
-/* T8142 (Apple M5) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz. */
-static const uint32_t kT8142EcpuMhz[8] = {
-    0u, 300u, 972u, 1152u, 1584u, 1992u, 2352u, 2700u
+/* T8142 (Apple M5) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz.
+ * E8 (2964 MHz) and E9 (3048 MHz) match ADT pmgr J813_CPU_OPP_KHZ[0]. */
+static const uint32_t kT8142EcpuMhz[10] = {
+    0u, 300u, 972u, 1152u, 1584u, 1992u, 2352u, 2700u, 2964u, 3048u
 };
 static const uint32_t kT8142PcpuMhz[21] = {
     0u, 300u, 1308u, 1608u, 1932u, 2220u, 2508u, 2820u, 3072u, 3300u, 3516u,
@@ -58,11 +59,11 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
             .Members = 6u,
             .MinState = 1u,
             .LowestNonlinearState = 2u,
-            .MaxState = 7u,
+            .MaxState = 9u,
             .SkipStateMask = 0u,
-            .StateTableLen = 8u,
+            .StateTableLen = 10u,
             .StateMhz = kT8142EcpuMhz,
-            .ThermalMaxState = { 7u, 5u, 3u, 2u },
+            .ThermalMaxState = { 9u, 7u, 6u, 5u },
         },
         {
             .Name = "PCPU0",
@@ -76,17 +77,23 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
             .SkipStateMask = (1u << 19),
             .StateTableLen = 21u,
             .StateMhz = kT8142PcpuMhz,
-            .ThermalMaxState = { 20u, 10u, 6u, 2u },
+            .ThermalMaxState = { 20u, 12u, 10u, 9u },
         },
     },
     .Thermal = {
-        .DieWarmUpDc = 780,  .DieWarmDnDc = 740,
-        .DieHotUpDc  = 860,  .DieHotDnDc  = 820,
-        .DieCritUpDc = 930,  .DieCritDnDc = 890,
+        /* T8142 (M5) hardware emergency clock-stretching engages at 100.4 C and
+         * cuts P-core effective rate by ~35% while still burning P18 voltage.
+         * Step voltage/OPP down early at 85/91/95.5 C to stay below the HW
+         * clamp and sustain unstretched 3.30-3.88 GHz on sustained all-core
+         * loads while preserving full 4.46 GHz P20 turbo for single-core and
+         * short bursts. */
+        .DieWarmUpDc = 850,  .DieWarmDnDc = 810,
+        .DieHotUpDc  = 910,  .DieHotDnDc  = 870,
+        .DieCritUpDc = 955,  .DieCritDnDc = 920,
         .UseSkinTemp = true,
-        .SkinWarmUpDc = 420, .SkinWarmDnDc = 390,
-        .SkinHotUpDc  = 460, .SkinHotDnDc  = 430,
-        .SkinCritUpDc = 500, .SkinCritDnDc = 470,
+        .SkinWarmUpDc = 480, .SkinWarmDnDc = 450,
+        .SkinHotUpDc  = 520, .SkinHotDnDc  = 490,
+        .SkinCritUpDc = 560, .SkinCritDnDc = 530,
         .DieSmcKeyCount = 4u,
         .DieSmcKeys = kT8142DieKeys,
         .SkinSmcKeyCount = 2u,
@@ -126,7 +133,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
             .SkipStateMask = 0u,
             .StateTableLen = 22u,
             .StateMhz = kT6031PcpuMhz,
-            .ThermalMaxState = { 21u, 16u, 11u, 6u },
+            .ThermalMaxState = { 21u, 18u, 13u, 8u },
         },
         {
             .Name = "PCPU1",
@@ -139,7 +146,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
             .SkipStateMask = 0u,
             .StateTableLen = 22u,
             .StateMhz = kT6031PcpuMhz,
-            .ThermalMaxState = { 21u, 16u, 11u, 6u },
+            .ThermalMaxState = { 21u, 18u, 13u, 8u },
         },
     },
     .Thermal = {

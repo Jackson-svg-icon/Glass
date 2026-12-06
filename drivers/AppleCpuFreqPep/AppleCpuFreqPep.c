@@ -557,6 +557,9 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         }
         return TRUE;
     }
+    case PEP_NOTIFY_PPM_QUERY_PERF_EPP_SUPPORT:
+        ((PPEP_PPM_QUERY_PERF_EPP_SUPPORT)Data)->EnergyPerformancePreferenceSupported = FALSE;
+        return TRUE;
     case PEP_NOTIFY_PPM_QUERY_AUTONOMOUS_SUPPORT:
         ((PPEP_PPM_QUERY_PERF_AUTONOMOUS_SUPPORT)Data)->AutonomousCapability =
             PROCESSOR_AUTONOMOUS_CAPABILITY_UNSUPPORTED;
@@ -731,7 +734,11 @@ ThermalMonitorThread(PVOID Context)
             }
         }
 
-        delay.QuadPart = -1LL * 1000LL * 10000LL; /* 1 s cadence */
+        /* Poll every 250 ms while die is warm or throttled to react before HW
+         * emergency thermal clamping; stay at 1 s cadence when cool/idle. */
+        delay.QuadPart = (gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800)
+                             ? (-250LL * 10000LL)
+                             : (-1000LL * 10000LL);
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
 }
