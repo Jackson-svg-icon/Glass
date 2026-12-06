@@ -3,7 +3,7 @@
  * Copyright The Asahi Linux Contributors
  * Derived from iomfb_template.{c,h}, iomfb_h17p.{c,h}, iomfb_plane.h and
  * plane.c, using their MIT license option. See tests/H17G-PROVENANCE.json. */
-#include "AppleDcpIomfbH17gCore.h"
+#include "AppleDcpIomfbV26Core.h"
 #include <string.h>
 
 /*

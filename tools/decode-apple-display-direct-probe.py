@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AppleDisplayJ813ProbeV1 (REG_BINARY in the ACPI\\AURA8180 device key)
-into JSON. Layout: drivers/AppleDisplay/AppleDisplayJ813Core.c
+"""Decode AppleDisplayDirectProbeV1 (REG_BINARY in the ACPI\\AURA8180 device key)
+into JSON. Layout: drivers/AppleDisplay/AppleDisplayDirectCore.c
 asi_j813_probe_serialize(). Input is the raw bytes or a hex string."""
 import argparse
 import json
@@ -32,7 +32,7 @@ def decode(data: bytes) -> dict:
         raise ValueError(f"record is {len(data)} bytes, header needs {HEADER}")
     magic, version, total, status, flags = struct.unpack_from("<IIIII", data, 0)
     if magic != MAGIC or version != 1:
-        raise ValueError(f"not an AppleDisplayJ813ProbeV1 record ({magic:#x} v{version})")
+        raise ValueError(f"not an AppleDisplayDirectProbeV1 record ({magic:#x} v{version})")
     if total != len(data):
         raise ValueError(f"record says {total} bytes, got {len(data)}")
     cpu_control, cpu_status, a2i, i2a = struct.unpack_from("<IIII", data, 0x14)

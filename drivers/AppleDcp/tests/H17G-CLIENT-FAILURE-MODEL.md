@@ -1,6 +1,6 @@
 # H17G (J813) IOMFB client: failure model
 
-Written before `AppleDcpIomfbH17gClientCore.c`. The client answers the DCP's
+Written before `AppleDcpIomfbV26ClientCore.c`. The client answers the DCP's
 IOMFB callbacks and drives the start-up and client-open sequence over an
 injected synchronous call op (the same model as the J414s client: a callback
 handler issues its nested calls, returns, and the runtime then acks). It owns
@@ -57,7 +57,7 @@ side-session spec linux-j813-dcp-startup-spec.md (sections 3 and 4).
 
 ## Tests
 
-`tests/AppleDcpIomfbH17gClientCoreTests.c` drives the client against a
+`tests/AppleDcpIomfbV26ClientCoreTests.c` drives the client against a
 scripted DCP whose A401 delivers a callback storm (D121 with its chain, D582,
 D000, D100, D206, D207, D411 for every index, D003, D451/D201/D202/D454,
 D114, D006, D125, D127-D129, D130, D209, D300, D408, D414, D575, D585, D590,

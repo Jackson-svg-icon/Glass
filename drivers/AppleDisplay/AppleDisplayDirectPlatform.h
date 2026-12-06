@@ -3,7 +3,7 @@
 #define APPLE_DISPLAY_J813_PLATFORM_H
 
 #include <ntddk.h>
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 
 /*
  * J813 StartDevice stage 1: the read-only DCP probe.
@@ -14,27 +14,27 @@
  * status unchanged from StartDevice, BEFORE DxgkCbAcquirePostDisplayOwnership:
  * it is always a failure, so BasicDisplay keeps the panel.
  *
- * Armed only by REG_DWORD Parameters\J813DcpProbeArm = 'D13P' (0x44313350)
+ * Armed only by REG_DWORD Parameters\DcpProbeArm = 'D13P' (0x44313350)
  * in the driver key; the value is deleted before any MMIO, so each arm runs
- * the probe once. The record is REG_BINARY AppleDisplayJ813ProbeV1 in the
+ * the probe once. The record is REG_BINARY AppleDisplayDirectProbeV1 in the
  * device key, written armed or not.
  *
- * In AppleDisplay.sys (APPLE_DISPLAY_J813_SESSION) REG_DWORD
- * Parameters\J813DcpSessionArm = 'D13B' (0x44313342, gate 5b), 'D13C'
+ * In AppleDisplay.sys (APPLE_DISPLAY_DIRECT_SESSION) REG_DWORD
+ * Parameters\DcpSessionArm = 'D13B' (0x44313342, gate 5b), 'D13C'
  * (0x44313343, gate 5c) or 'D13D' (0x44313344, gate 5d: 5c, then blank,
  * hold and restore) runs the probe and then, if it is clean, the DCP
- * session gate (AppleDisplayJ813SessionPlatform.h), which writes
- * AppleDisplayJ813SessionV1. Both arms are consumed; StartDevice still fails.
+ * session gate (AppleDisplayDirectSessionPlatform.h), which writes
+ * AppleDisplayDirectSessionV1. Both arms are consumed; StartDevice still fails.
  * 'D13G' (0x44313347, gate 6) instead starts the panel owner and, if it is
  * up, returns *Handled = FALSE so StartDevice continues on the POST-only
  * path and AppleDisplay owns the panel for the rest of the boot.
  */
-NTSTATUS AppleDisplayJ813PlatformProbeStart(
+NTSTATUS AppleDisplayDirectPlatformProbeStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_opt_ PCM_RESOURCE_LIST TranslatedResources,
     _Out_ PBOOLEAN Handled);
 
-NTSTATUS AppleDisplayJ813PlatformProbeInventoryStart(
+NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
     PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_j813_range *Memory,
     SIZE_T Count, PBOOLEAN Handled);
 

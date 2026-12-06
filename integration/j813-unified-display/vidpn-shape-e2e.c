@@ -5,7 +5,7 @@
  * AppleDisplayFillDmmSignalInfo macro), the signal compare, the source and target add and rebuild checks with
  * their census helpers, the cofunc enumeration (inner), the pinned-mode check, RecommendMonitorModes (inner) with
  * its census, and AppleDisplayLibraryGetVSyncFrequency (what DescribeAllocation reports). Real cores:
- * AppleDisplayModeCore.c, AppleDisplayEdidCore.c, AppleDisplayJ813DmmCore.c.
+ * AppleDisplayModeCore.c, AppleDisplayEdidCore.c, AppleDisplayDirectDmmCore.c.
  * Modeled: dxgkrnl/DMM (mode sets, VidPN, topology, the target-add rule per driver kind as observed on hardware,
  * monitor.sys's mode from the EDID DTD), the registry diag writes, the fast mutex, the J813 owner (active).
  * Built with APPLE_DISPLAY_EMBEDDED_LIBRARY (the unified build) or without it (the standalone display-only build).
@@ -346,7 +346,7 @@ static NTSTATUS m_add(struct mset *s, void *m)
         int specified = signal_frequency_specified(sig);
         g_calls.target_adds++;
         trace_signal("target-add", sig);
-        /* AppleDisplayJ813DmmTests.c:6-20: full WDDM2 rejects NOTSPECIFIED (0.1.155) and accepts explicit (0.1.221+);
+        /* AppleDisplayDirectDmmTests.c:6-20: full WDDM2 rejects NOTSPECIFIED (0.1.155) and accepts explicit (0.1.221+);
          * display-only rejects explicit (J813 boot 73, J414s 0.5.1.0) and accepts NOTSPECIFIED (BasicDisplay). */
         if ((g_rule == RULE_FULL_WDDM2 && !specified) || (g_rule == RULE_DISPLAY_ONLY && specified)) {
             g_calls.target_add_rejects++;

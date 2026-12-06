@@ -15,7 +15,7 @@
 
 #include "AppleDisplay.h"
 #include "AppleDisplayCursorCore.h"
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 
 NTSTATUS AppleDisplayLibraryInitializeEmbedded(
     _Out_ PAPPLE_DISPLAY_DEVICE Device,

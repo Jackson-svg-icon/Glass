@@ -41,7 +41,7 @@ def main():
     d = R / 'drivers/AppleDisplay'
     inputs = [H / 'waits-e2e.c', H / 'waits-run.py', c / 'agxw_kmd_wait.h', k / 'AppleAgxWddm.h',
               k / 'AppleAgxWddm.c', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmCompletion.c',
-              k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmContext.c', d / 'AppleDisplayJ813SessionCore.h']
+              k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmContext.c', d / 'AppleDisplayDirectSessionCore.h']
     before = {str(p): pin(p) for p in inputs}
     hdr, main_c = (k / 'AppleAgxWddm.h').read_text(), (k / 'AppleAgxWddm.c').read_text()
     g17, comp = (k / 'AppleAgxWddmG17.c').read_text(), (k / 'AppleAgxWddmCompletion.c').read_text()
@@ -70,7 +70,7 @@ def main():
         '3f context destroy measured': 'AGXW_KMD_WAIT_CONTEXT_DESTROY' in fn(ctx, 'AgxwDestroyContext') and
             'AGXW_CONTEXT_DESTROY_RETRY_LIMIT' not in ctx,
         '40 ms flip wait unchanged': re.search(r'#define ASI_J813_FLIP_WAIT_US\s+UINT64_C\(40000\)',
-                                                (d / 'AppleDisplayJ813SessionCore.h').read_text()) is not None,
+                                                (d / 'AppleDisplayDirectSessionCore.h').read_text()) is not None,
     }
     assert all(sources.values()), sources
 

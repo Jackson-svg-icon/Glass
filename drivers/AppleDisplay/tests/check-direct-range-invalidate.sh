@@ -4,7 +4,7 @@
 # Range build, item 3: host proof that every stream-0 invalidate the J813
 # owner issues is Linux e50ba38's T8142 range form, register for register.
 #
-#   check-j813-range-invalidate.sh [--tree DIR] [OUT_DIR]
+#   check-direct-range-invalidate.sh [--tree DIR] [OUT_DIR]
 #
 # --tree DIR takes the driver source from DIR (a checkout or an export holding
 # drivers/); the harness (this script, the host suite, tools/) stays this
@@ -21,7 +21,7 @@
 #    with minimal shims (only in OUT_DIR, never in the tree), and prints
 #    Linux's writes for the ranges the replay used.
 # 3. Compares Linux's writes with the replay's and with our MMIO core's
-#    (tests/J813RangeInvalidateHarness.c), text for text.
+#    (tests/DirectRangeInvalidateHarness.c), text for text.
 # 4. Mutants: each must make a comparison or the suite fail.
 # 5. The built AppleDisplay.sys: no "HVLOG" text, no uart0 base (0x3a5200000)
 #    bytes; the burst switch name present (experiment build only).
@@ -132,7 +132,7 @@ int main(void)
 }
 SHIM
 cc -std=gnu11 -w -I"$out" -o "$out/linux-shim" "$out/linux-shim.c" || fail "Linux shim"
-cc -std=c11 -Wall -Wextra -Werror -o "$out/ours" "$root/tests/J813RangeInvalidateHarness.c" \
+cc -std=c11 -Wall -Wextra -Werror -o "$out/ours" "$root/tests/DirectRangeInvalidateHarness.c" \
     "$tree/drivers/AppleDart/AppleDartT8110HandoffMmioCore.c" || fail "our harness"
 
 # The ranges the replay used, read back from its START/END writes.
@@ -176,7 +176,7 @@ mut_core() { # name sed-expression
     cmp -s "$out/mut-$1.c" "$tree/drivers/AppleDart/AppleDartT8110HandoffMmioCore.c" &&
         fail "mutant $1 did not change the source"
     cc -std=c11 -w -I"$tree/drivers/AppleDart" -o "$out/mut-$1" \
-        "$root/tests/J813RangeInvalidateHarness.c" "$out/mut-$1.c" || fail "mutant $1 build"
+        "$root/tests/DirectRangeInvalidateHarness.c" "$out/mut-$1.c" || fail "mutant $1 build"
     "$out/mut-$1" <"$out/gate8.ranges" >"$out/mut-$1.out"
     if cmp -s "$out/mut-$1.out" "$out/gate8-core.linux"; then fail "mutant $1 survived"; fi
     results="$results\"mutant_$1\": \"killed\","
@@ -194,9 +194,9 @@ mut_session() { # name sed-expression
     m=$out/mut-$1-tree
     rm -rf "$m"; mkdir -p "$m/drivers"
     for d in AppleDisplay AppleDart AppleDcp AppleRtkit; do cp -R "$tree/drivers/$d" "$m/drivers/$d"; done
-    sed -i '' "$2" "$m/drivers/AppleDisplay/AppleDisplayJ813SessionCore.c"
-    cmp -s "$m/drivers/AppleDisplay/AppleDisplayJ813SessionCore.c" \
-        "$root/AppleDisplayJ813SessionCore.c" && fail "session mutant $1 did not change the source"
+    sed -i '' "$2" "$m/drivers/AppleDisplay/AppleDisplayDirectSessionCore.c"
+    cmp -s "$m/drivers/AppleDisplay/AppleDisplayDirectSessionCore.c" \
+        "$root/AppleDisplayDirectSessionCore.c" && fail "session mutant $1 did not change the source"
     # The harness suite on the mutant tree: its tools are this checkout's, so a
     # missing tool cannot pass for a kill.
     if sh "$harness/tests/run-host-tests.sh" --tree "$m" >"$out/mut-$1.log" 2>&1; then
@@ -222,12 +222,12 @@ static_admin() { # file
         grep -q 'Caller = ASI_J813_CALLER_LOW_LEVEL;' "$1" &&
         grep -q 'Subject.ImpersonationLevel < SecurityImpersonation' "$1"
 }
-static_admin "$root/AppleDisplayJ813SessionPlatform.c" || fail "admin check missing"
-sed 's/    Caller = J813sCallerCheck();.*/    Caller = ASI_J813_CALLER_ADMIN;/' "$root/AppleDisplayJ813SessionPlatform.c" >"$out/mut-no-admin.c"
+static_admin "$root/AppleDisplayDirectSessionPlatform.c" || fail "admin check missing"
+sed 's/    Caller = J813sCallerCheck();.*/    Caller = ASI_J813_CALLER_ADMIN;/' "$root/AppleDisplayDirectSessionPlatform.c" >"$out/mut-no-admin.c"
 if static_admin "$out/mut-no-admin.c"; then fail "mutant no_admin survived"; fi
 results="$results\"mutant_no_admin_static\": \"killed\","
 sed 's/        Subject.ImpersonationLevel < SecurityImpersonation)/        0)/' \
-    "$root/AppleDisplayJ813SessionPlatform.c" >"$out/mut-no-impersonation.c"
+    "$root/AppleDisplayDirectSessionPlatform.c" >"$out/mut-no-impersonation.c"
 if static_admin "$out/mut-no-impersonation.c"; then fail "mutant no_impersonation_level survived"; fi
 results="$results\"mutant_no_impersonation_level_static\": \"killed\","
 grep -q 'PrivateDriverDataSize == ASI_J813_BURST_IO_SIZE' "$root/AppleDisplay.c" &&
@@ -254,7 +254,7 @@ named_failure=
 python3 -I -c '
 import sys
 b = open(sys.argv[1], "rb").read()
-sys.exit(0 if "J813DcpBurstEnable".encode("utf-16-le") in b else 1)' "$sys" ||
+sys.exit(0 if "DcpBurstEnable".encode("utf-16-le") in b else 1)' "$sys" ||
     named_failure=".sys lacks the burst switch name (experiment build expected)"
 if [ -n "$named_failure" ]; then
     verdict=FAILED
@@ -280,8 +280,8 @@ cat >"$out/RECEIPT.json" <<EOF
  "linux_defines_sha256": "$defs_sha",
  "linux_source_sha256": "$(h "$out/apple-dart-e50ba38.c")",
  "mmio_core_sha256": "$(h "$tree/drivers/AppleDart/AppleDartT8110HandoffMmioCore.c")",
- "session_core_sha256": "$(h "$root/AppleDisplayJ813SessionCore.c")",
- "session_platform_sha256": "$(h "$root/AppleDisplayJ813SessionPlatform.c")",
+ "session_core_sha256": "$(h "$root/AppleDisplayDirectSessionCore.c")",
+ "session_platform_sha256": "$(h "$root/AppleDisplayDirectSessionPlatform.c")",
  "gate7_writes_sha256": "$(h "$out/replay/j813-range-gate7.writes")",
  "gate8_writes_sha256": "$(h "$out/replay/j813-range-gate8.writes")",
  "edge_ranges_equal_linux": true,

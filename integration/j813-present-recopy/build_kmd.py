@@ -174,7 +174,7 @@ def display_cores():
     a = R / 'drivers/AppleDisplay'
     sess = (a / 'tests/run-host-tests.sh').read_text().split('j813_session_sources="', 1)[1].split('"', 1)[0]
     sess = sess.replace('$root', str(a)).split()
-    assert sess[-1].endswith('tests/AppleDisplayJ813SessionCoreTests.c')
+    assert sess[-1].endswith('tests/AppleDisplayDirectSessionCoreTests.c')
     return [pathlib.Path(s) for s in sess[:-1]]
 
 

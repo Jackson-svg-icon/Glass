@@ -1,12 +1,12 @@
 # J813 DCP session gates 5b/5c (kernel side): failure model
 
-Written before AppleDisplayJ813SessionPlatform. The kernel side hands the
-portable session core (AppleDisplayJ813SessionCore) its registers, the three
+Written before AppleDisplayDirectSessionPlatform. The kernel side hands the
+portable session core (AppleDisplayDirectSessionCore) its registers, the three
 inherited DART root tables, physically contiguous memory, TLB flushes, a clock
 and a polling loop, runs one armed gate inside StartDevice of ACPI\AURA8180,
 records what happened, and fails StartDevice so BasicDisplay keeps the panel.
 
-Gate levels (one-shot arm, REG_DWORD Parameters\J813DcpSessionArm):
+Gate levels (one-shot arm, REG_DWORD Parameters\DcpSessionArm):
 - 'D13B' (0x44313342), 5b: RTKit WAKE, endpoint map, system buffers, IOP and
   AP power. No application endpoint, no IOMFB traffic.
 - 'D13C' (0x44313343), 5c: the whole start, through A412. No swap.
@@ -49,17 +49,17 @@ Gate levels (one-shot arm, REG_DWORD Parameters\J813DcpSessionArm):
     DxgkCbAcquirePostDisplayOwnership, like the probe.
 14. Clocks: now_us from KeQueryInterruptTimePrecise; D209 gets Unix epoch
     milliseconds from KeQuerySystemTime.
-15. AppleAgxWddm compiles AppleDisplayJ813Platform.c but not the session
-    files: the gate call exists only under APPLE_DISPLAY_J813_SESSION, which
+15. AppleAgxWddm compiles AppleDisplayDirectPlatform.c but not the session
+    files: the gate call exists only under APPLE_DISPLAY_DIRECT_SESSION, which
     only AppleDisplay's build defines, so AppleAgxWddm links unchanged.
 
 ## Tests
 
 Offline, the portable parts run in the simulated-DCP replay
-(tests/AppleDisplayJ813SessionCoreTests.c): the 5b level stops before any
+(tests/AppleDisplayDirectSessionCoreTests.c): the 5b level stops before any
 application endpoint and keeps answering system traffic; the gate record is
 serialized from real runs and decoded by
-tools/decode-apple-display-j813-session.py, which must reproduce the run's
+tools/decode-apple-display-direct-session.py, which must reproduce the run's
 step, status and counts. The kernel glue is compiled for ARM64 and checked
 by review against this list; it runs only at gate 5b/5c on hardware.
 
@@ -262,7 +262,7 @@ selection is a macro that AppleAgxWddm never sees.
     step-2 arm (gate 6, 'D13G') Windows' buffer is not attached, so Aura's
     copy into iBoot's scanout carries it; a person confirms the picture.
 53. The change leaks into the J414s or AppleAgxWddm. Mitigation: runtime gate
-    on the J813 owner, compile-time gate on APPLE_DISPLAY_J813_SESSION. The
+    on the J813 owner, compile-time gate on APPLE_DISPLAY_DIRECT_SESSION. The
     AppleAgxWddm code sections are compared with the 0.7.0.0 build's.
 54. The target and source sizes disagree. Both come from the J813 POST
     geometry (2560x1664), which StartDevice already checks for the owner.
@@ -421,7 +421,7 @@ until reboot.
 
 74. Dump-only arm 'D13L' (0x4431334c). It adopts nothing: no RTKit, no DCP
     call, no swap and no mailbox write. It runs the read-only probe and copies
-    the crashlog into REG_BINARY AppleDisplayJ813CrashlogV1, then fails start
+    the crashlog into REG_BINARY AppleDisplayDirectCrashlogV1, then fails start
     as the probe stage always does.
 
     The ways this could go wrong, and how each is handled:
@@ -566,7 +566,7 @@ no_clhe_header (-306), and the decoder printed nothing from them.
 85. **Record v2.** "J8CL" version 2, header 0x100: v1's fields, then the
     layout, the number of logs, the top version, the entries visited, the
     depth, the re-read result and the DART block (item 86). The value name
-    stays AppleDisplayJ813CrashlogV1, so crashlog-read.ps1 reads it as
+    stays AppleDisplayDirectCrashlogV1, so crashlog-read.ps1 reads it as
     before. The decoder reads v1 and v2, a raw region, base64, and the
     crashlog-read.ps1 JSON.
 86. **The display DARTs' error registers, read-only, at capture time.**
@@ -600,7 +600,7 @@ Tests:
   +0x1000, +0x11000, sizes 0xe10/0x2e70/0x4e4, both panic strings, 128 + 8
   mailbox entries), and every case of items 80-84 generated in memory from
   those bytes. The decoder checks each record and the raw region.
-  tests/check-j813-crashlog-capture.sh runs it and leaves the artifact.
+  tests/check-direct-crashlog-capture.sh runs it and leaves the artifact.
 
 ## Items 88-95: the last syslog lines and ep 0x20 records, kept on crash (written before the code)
 

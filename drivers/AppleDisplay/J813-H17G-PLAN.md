@@ -25,7 +25,7 @@ Chosen by the user on 2026-11-09 over a standalone sleep driver.
 
 ## Stages
 
-0. Done (branch codex/j813-dcp-h17g): `AppleDcp/AppleDcpIomfbH17gCore` swap
+0. Done (branch codex/j813-dcp-h17g): `AppleDcp/AppleDcpIomfbV26Core` swap
    codec: A406/A408 records, the H17G blank, the H17P nits encoding, a linear
    BGRA8 present on any slot, replies and the D590 completion. Checked byte for
    byte against Linux's own fill steps on the Linux structures (15 injected
@@ -88,18 +88,18 @@ What that changes in priority:
 ## Stage 5a status (offline, 2026-11-09)
 
 - AppleDisplay 0.5.7.0 binds ACPI\AURA8180. On J813 StartDevice runs only
-  the one-shot read-only probe (AppleDisplayJ813Core / AppleDisplayJ813Platform,
-  armed by Parameters\J813DcpProbeArm = 0x44313350), writes
-  AppleDisplayJ813ProbeV1 to the device key and fails before
+  the one-shot read-only probe (AppleDisplayDirectCore / AppleDisplayDirectPlatform,
+  armed by Parameters\DcpProbeArm = 0x44313350), writes
+  AppleDisplayDirectProbeV1 to the device key and fails before
   AcquirePostDisplayOwnership, so BasicDisplay keeps the panel.
 - Failure model: tests/J813-PROBE-FAILURE-MODEL.md. Replay test:
-  tests/AppleDisplayJ813CoreTests.c (all injected faults caught).
-- Decoder: tools/decode-apple-display-j813-probe.py (JSON + verdict).
+  tests/AppleDisplayDirectCoreTests.c (all injected faults caught).
+- Decoder: tools/decode-apple-display-direct-probe.py (JSON + verdict).
 - Mu: branch codex/j813-dcp-device (worktree /path/to/worktree/mu,
   from the booted e0e848d): DISP.asl AURA818D/AURA8180, admission
   AuraJ813DisplayDevice.c, PCD PcdAppleJ813DisplayDevice, profile
   internal-storage-windows-n1-gpu-disp (= GPU probe image + AURA8180), check
-  Tools/j813-display-device-e2e/run.py --contract <AppleDisplayJ813Core.h>.
+  Tools/j813-display-device-e2e/run.py --contract <AppleDisplayDirectCore.h>.
 - Not done: Mu image build, signed package with install/arm/fetch scripts,
   hardware run (needs time agreed with the GPU session).
 - Context found on the way: live J813 boots use Aura's bgra-shadow mode
@@ -125,7 +125,7 @@ So the preconditions for adopting the live DCP session hold. Next is stage 1/2 o
 
 - Linux start-up spec extracted (side-session notes linux-j813-dcp-startup-spec.md)
   and folded into J813-DCP-ADOPTION.md.
-- AppleDcp/AppleDcpIomfbH17gClientCore: the H17G IOMFB client. A401, A427,
+- AppleDcp/AppleDcpIomfbV26ClientCore: the H17G IOMFB client. A401, A427,
   the 21-step client open and A412 with H17G wire tags; the 14-step D121 boot
   chain; D582 default surface (A472); answers for all 70 callbacks Linux
   handles (physical D411/D003 addresses, D451/D201/D202/D452/D454 buffers,
@@ -148,28 +148,28 @@ So the preconditions for adopting the live DCP session hold. Next is stage 1/2 o
   tolerated, ascending STARTEP. Off by default; layout unchanged.
 - AFK runtime: ring stride taken from the firmware (0x40 or 0x80, as Linux),
   in existing padding; 0x40 rings unchanged.
-- AppleDisplayJ813SessionCore: the whole adoption and IOMFB start (RTKit WAKE,
+- AppleDisplayDirectSessionCore: the whole adoption and IOMFB start (RTKit WAKE,
   0x20 rings drained, 0x2d never answered, 0x37 + 1 MiB SET_SHMEM,
   InitComplete, H17G client A401..A412) over DART runtimes for streams 23, 16
   and 0 on the arena; D451/D452/D201/D202/D454 served through the real
   tables; CPU writes refused by construction; nothing freed on failure.
   Polled service entry for after the start. Builds into AppleDisplay.sys.
-- Replay: tests/AppleDisplayJ813SessionCoreTests.c against a simulated DCP
+- Replay: tests/AppleDisplayDirectSessionCoreTests.c against a simulated DCP
   written from the Linux notes (failure model and the 20 injected faults in
   tests/J813-SESSION-FAILURE-MODEL.md). Placed RTKit buffers are recorded,
   not read: resolving them through stream 23 is only needed for crash logs.
 - Kernel side done (AppleDisplay 0.5.8.0, commits 543cedf and 5712ac3):
-  AppleDisplayJ813SessionPlatform runs one armed gate inside StartDevice
-  (Parameters\J813DcpSessionArm = 'D13B' for 5b, 'D13C' for 5c). The probe
+  AppleDisplayDirectSessionPlatform runs one armed gate inside StartDevice
+  (Parameters\DcpSessionArm = 'D13B' for 5b, 'D13C' for 5c). The probe
   runs first and must be clean; each TTBR root must be unchanged; roots and
   DARTs are mapped read-write, the ASC page read-only; memory is contiguous,
   non-cached and 16-KiB aligned; FLUSH_SID goes to the DART that owns the
   sid; spin polling with bounded waits; a 2 s watch; then
-  AppleDisplayJ813SessionV1 and a failed StartDevice (BasicDisplay keeps the
+  AppleDisplayDirectSessionV1 and a failed StartDevice (BasicDisplay keeps the
   panel). Failure model: tests/J813-GATE-FAILURE-MODEL.md. Decoder:
-  tools/decode-apple-display-j813-session.py (checked against every replay
+  tools/decode-apple-display-direct-session.py (checked against every replay
   record by run-host-tests.sh).
-- The gate is compiled only into AppleDisplay.sys (APPLE_DISPLAY_J813_SESSION),
+- The gate is compiled only into AppleDisplay.sys (APPLE_DISPLAY_DIRECT_SESSION),
   so AppleAgxWddm's build list needs no change for the gates; it needs the
   session, H17G core and H17G client files only when the session is embedded
   there.
@@ -239,7 +239,7 @@ Receipt: aura-internal build/windows-hardware/display-j813-session-02/hardware-r
 
 ## Powerlog and gate 6 (offline, 2026-11-09)
 
-- 5fae6db: AppleDcpH17gSystemCore parses the H17P EPIC messages on 0x20
+- 5fae6db: AppleDcpSystemV26Core parses the H17P EPIC messages on 0x20
   (announces, the powerlog mNits report); the session records the
   firmware's own backlight level and gate 5d samples it into its windows.
 - b951d85, caf5034: gate 6, AppleDisplay 0.6.0.0, arm 'D13G'. The DCP
@@ -353,7 +353,7 @@ BasicDisplay's configuration on this machine.
 
 The change sits behind a macro that AppleAgxWddm never sees. AppleAgxWddm's
 sections are byte-identical to the 0.7.0.0-era build, and the J414s
-standalone path keeps the explicit signal. Host test: AppleDisplayJ813DmmTests
+standalone path keeps the explicit signal. Host test: AppleDisplayDirectDmmTests
 (failure model items 48-54), whose evidence table reproduces boot 73's
 rejection.
 

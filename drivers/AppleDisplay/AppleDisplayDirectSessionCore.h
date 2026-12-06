@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef ASI_APPLE_DISPLAY_J813_SESSION_CORE_H
-#define ASI_APPLE_DISPLAY_J813_SESSION_CORE_H
+#ifndef ASI_APPLE_DISPLAY_DIRECT_SESSION_CORE_H
+#define ASI_APPLE_DISPLAY_DIRECT_SESSION_CORE_H
 
 /*
  * J813 (Mac17,3, T8142) DCP session: adopt the DCP that iBoot left running and
@@ -14,7 +14,7 @@
  *
  * Portable: every register, page and clock comes through ops, so the same
  * code runs in the kernel driver and against the simulated DCP in
- * tests/AppleDisplayJ813SessionCoreTests.c. Failure model:
+ * tests/AppleDisplayDirectSessionCoreTests.c. Failure model:
  * tests/J813-SESSION-FAILURE-MODEL.md.
  *
  * Ownership rules this core enforces:
@@ -30,13 +30,13 @@
  *   1 s, InitComplete by 1 s and the IOMFB start by 3 s (Linux start_done).
  */
 
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 #include "../AppleDcp/AppleDcpAfkTransportCore.h"
 #include "../AppleDcp/AppleDcpDcpepRuntimeCore.h"
-#include "../AppleDcp/AppleDcpIomfbH17gClientCore.h"
-#include "../AppleDcp/AppleDcpIomfbH17gCore.h"
+#include "../AppleDcp/AppleDcpIomfbV26ClientCore.h"
+#include "../AppleDcp/AppleDcpIomfbV26Core.h"
 #include "../AppleDcp/AppleDcpIomfbV27Core.h"
-#include "../AppleDcp/AppleDcpH17gSystemCore.h"
+#include "../AppleDcp/AppleDcpSystemV26Core.h"
 #include "../AppleDcp/AppleDcpRtkitTransportCore.h"
 
 #include <stddef.h>
@@ -522,7 +522,7 @@ int asi_j813_session_wait_swap(struct asi_j813_session *session,
                                struct asi_j813_swap_result *result,
                                uint64_t timeout_us);
 
-/* ---- Gate record (AppleDisplayJ813SessionV1, REG_BINARY) ---- */
+/* ---- Gate record (AppleDisplayDirectSessionV1, REG_BINARY) ---- */
 
 #define ASI_J813_GATE_ARM_B UINT32_C(0x44313342) /* 'D13B': gate 5b */
 #define ASI_J813_GATE_ARM_C UINT32_C(0x44313343) /* 'D13C': gate 5c */
@@ -685,7 +685,7 @@ struct asi_j813_flip {
 
 struct asi_j813_owner {
     /* Range build, item 6 (B1-B9): the burst switch and its progress. */
-    uint8_t burst_enabled;      /* J813DcpBurstEnable consumed at arm time */
+    uint8_t burst_enabled;      /* DcpBurstEnable consumed at arm time */
     uint8_t burst_quiet;        /* flips stopped and nothing pending, proven */
     uint32_t burst_controls;    /* exchange-only calls completed (of 5) */
     uint32_t burst_batches;     /* batches completed */
@@ -1066,7 +1066,7 @@ struct asi_j813_crashlog_extra {
     uint32_t tail_size;      /* ASI_J813_CRASHLOG_TAIL_SIZE, or 0 */
 };
 
-/* AppleDisplayJ813CrashlogV1 (the value name), record version 2, little
+/* AppleDisplayDirectCrashlogV1 (the value name), record version 2, little
  * endian:
  *   00 magic "J8CL", version, total size, locate status (s32)
  *   10 source, requested size; 18 iova; 20 physical; 28 run iova;

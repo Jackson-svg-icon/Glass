@@ -5,7 +5,7 @@
  * aliases and handled callback set are cross-checked against
  * H17GLinuxTables.h, generated from the Linux source. Cases follow
  * H17G-CLIENT-FAILURE-MODEL.md. */
-#include "../AppleDcpIomfbH17gClientCore.h"
+#include "../AppleDcpIomfbV26ClientCore.h"
 #include "H17GLinuxTables.h"
 
 #include <stdio.h>

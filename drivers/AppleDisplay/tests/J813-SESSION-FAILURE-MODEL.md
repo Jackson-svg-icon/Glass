@@ -73,7 +73,7 @@ Found while writing the session (added before its code):
 
 The RTKit flags are tested in AppleRtkitRuntimeCoreTests.c next to the
 existing cases. The session is replayed end to end against a simulated DCP
-in tests/AppleDisplayJ813SessionCoreTests.c: the simulated firmware decodes
+in tests/AppleDisplayDirectSessionCoreTests.c: the simulated firmware decodes
 every mailbox word with its own layouts from the Linux notes, reaches memory
 only by walking the T8110 tables the driver wrote (TTBR, L1, L2, L3 and the
 subpage window), uses scattered physical pages above bit 40, and starts from

@@ -184,7 +184,7 @@ report = {
     "harness_commit": git("rev-parse", "HEAD"),
     "harness_clean": git("status", "--porcelain", "--", E["SCRIPT"], E["TOOLS"]) == "",
     "tools": {n: {"path": str(Path(E["TOOLS"]) / n), "sha256": sha(Path(E["TOOLS"]) / n)}
-              for n in ("decode-apple-display-j813-session-v7.py", "decode-apple-display-j813-crashlog.py")},
+              for n in ("decode-apple-display-direct-session-v7.py", "decode-apple-display-direct-crashlog.py")},
     "expected": {k: int(v) for k, v in (x.split("=") for x in E["EXPECTED"].split())},
     "ran": {"plain": int(E["PLAIN"]), "asan-ubsan": int(E["SANITIZE"])},
     "decoded": {"gate_records": int(E["RECORDS"]), "crash_records": int(E["CRASHLOGS"])},
@@ -261,7 +261,7 @@ abs_tool clang "$clang_bin"
 abs_tool "python3 (the record decoders, --python)" "$python_arg"
 python_bin=$python_arg
 toolchain="cc: $("$cc_bin" --version 2>&1 | /usr/bin/head -1) | clang: $("$clang_bin" --version 2>&1 | /usr/bin/head -1) | python3: $("$python_bin" --version 2>&1 | /usr/bin/head -1)"
-for t in decode-apple-display-j813-session-v7.py decode-apple-display-j813-crashlog.py; do
+for t in decode-apple-display-direct-session-v7.py decode-apple-display-direct-crashlog.py; do
     [ -f "$tools/$t" ] || input_missing "tools/$t"
 done
 echo "toolchain: $toolchain"
@@ -298,18 +298,18 @@ build_and_run "$compiler" brightness \
     "$root/AppleDisplayBrightnessCore.c" \
     "$root/tests/AppleDisplayBrightnessCoreTests.c"
 build_and_run "$compiler" j813 \
-    "$root/AppleDisplayJ813Core.c" "$root/../AppleDart/AppleDartCore.c" \
+    "$root/AppleDisplayDirectCore.c" "$root/../AppleDart/AppleDartCore.c" \
     "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
-    "$root/tests/AppleDisplayJ813CoreTests.c"
+    "$root/tests/AppleDisplayDirectCoreTests.c"
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang j813-sanitize -fsanitize=address,undefined \
-        "$root/AppleDisplayJ813Core.c" "$root/../AppleDart/AppleDartCore.c" \
+        "$root/AppleDisplayDirectCore.c" "$root/../AppleDart/AppleDartCore.c" \
         "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
-        "$root/tests/AppleDisplayJ813CoreTests.c"
+        "$root/tests/AppleDisplayDirectCoreTests.c"
 fi
-j813_session_sources="$root/AppleDisplayJ813SessionCore.c
-    $root/AppleDisplayJ813ScanoutCore.c
-    $root/AppleDisplayJ813Core.c
+j813_session_sources="$root/AppleDisplayDirectSessionCore.c
+    $root/AppleDisplayDirectScanoutCore.c
+    $root/AppleDisplayDirectCore.c
     $root/../AppleDart/AppleDartCore.c
     $root/../AppleDart/AppleDartHandoffCore.c
     $root/../AppleDart/AppleDartT8110HandoffMmioCore.c
@@ -323,11 +323,11 @@ j813_session_sources="$root/AppleDisplayJ813SessionCore.c
     $root/../AppleDcp/AppleDcpDcpepCore.c
     $root/../AppleDcp/AppleDcpDcpepRuntimeCore.c
     $root/../AppleDcp/AppleDcpIomfbCore.c
-    $root/../AppleDcp/AppleDcpIomfbH17gClientCore.c
-    $root/../AppleDcp/AppleDcpIomfbH17gCore.c
+    $root/../AppleDcp/AppleDcpIomfbV26ClientCore.c
+    $root/../AppleDcp/AppleDcpIomfbV26Core.c
     $root/../AppleDcp/AppleDcpIomfbV27Core.c
-    $root/../AppleDcp/AppleDcpH17gSystemCore.c
-    $root/tests/AppleDisplayJ813SessionCoreTests.c"
+    $root/../AppleDcp/AppleDcpSystemV26Core.c
+    $root/tests/AppleDisplayDirectSessionCoreTests.c"
 # Simulated-DCP replay of the J813 session. J813_SESSION_REPLAY_DIR, if set,
 # receives one JSONL transcript per run (the repeatable artifact).
 J813_SESSION_REPLAY_DIR=${J813_SESSION_REPLAY_DIR:-$out/j813-replay}
@@ -352,13 +352,13 @@ fi
 step=decode
 for record in "$J813_SESSION_REPLAY_DIR"/*.record.bin; do
     [ -e "$record" ] || break
-    "$python_bin" -I -B "$tools/decode-apple-display-j813-session-v7.py" \
+    "$python_bin" -I -B "$tools/decode-apple-display-direct-session-v7.py" \
         "$record" --expect "${record%.record.bin}.expect.json"
     records=$((records + 1))
 done
 for record in "$J813_SESSION_REPLAY_DIR"/*.crashlog.bin; do
     [ -e "$record" ] || break
-    "$python_bin" -I -B "$tools/decode-apple-display-j813-crashlog.py" \
+    "$python_bin" -I -B "$tools/decode-apple-display-direct-crashlog.py" \
         "$record" --expect "${record%.crashlog.bin}.expect.json"
     crashlogs=$((crashlogs + 1))
 done
@@ -367,10 +367,10 @@ if [ "$records" -eq 0 ] || [ "$crashlogs" -eq 0 ]; then
     exit 1
 fi
 # Items 80-84: boot 109's real crashlog region, decoded raw. Set by
-# tests/check-j813-crashlog-capture.sh; the harness above already failed
+# tests/check-direct-crashlog-capture.sh; the harness above already failed
 # if the file is missing or its SHA-256 differs.
 if [ -n "${J813_CRASHLOG_CAPTURE:-}" ]; then
-    "$python_bin" -I -B "$tools/decode-apple-display-j813-crashlog.py" \
+    "$python_bin" -I -B "$tools/decode-apple-display-direct-crashlog.py" \
         "$J813_CRASHLOG_CAPTURE" --expect \
         "$J813_SESSION_REPLAY_DIR/j813-crashlog-b109-raw.expect.json"
 fi
@@ -391,7 +391,7 @@ build_and_run "$compiler" mode-set-rebuild \
 build_and_run "$compiler" mode-set-census \
     "$root/tests/AppleDisplayModeSetCensusTests.c"
 build_and_run "$compiler" j813-dmm \
-    "$root/AppleDisplayJ813DmmCore.c" "$root/tests/AppleDisplayJ813DmmTests.c"
+    "$root/AppleDisplayDirectDmmCore.c" "$root/tests/AppleDisplayDirectDmmTests.c"
 build_and_run "$compiler" mode \
     "$root/AppleDisplayModeCore.c" "$root/tests/AppleDisplayModeCoreTests.c"
 build_and_run "$compiler" edid \
@@ -450,8 +450,8 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AppleDisplayModeSetCensusTests.c" \
         -fsanitize=address,undefined
     build_and_run clang j813-dmm-sanitize \
-        "$root/AppleDisplayJ813DmmCore.c" \
-        "$root/tests/AppleDisplayJ813DmmTests.c" \
+        "$root/AppleDisplayDirectDmmCore.c" \
+        "$root/tests/AppleDisplayDirectDmmTests.c" \
         -fsanitize=address,undefined
     build_and_run clang mode-sanitize \
         "$root/AppleDisplayModeCore.c" "$root/tests/AppleDisplayModeCoreTests.c" \

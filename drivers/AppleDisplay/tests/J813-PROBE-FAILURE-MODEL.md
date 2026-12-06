@@ -18,7 +18,7 @@ register or page table:
   mapped PA lies in Windows RAM, and the boot framebuffer found as the one
   large run mapped identically for DCP (23) and scanout (0).
 
-It records the result as REG_BINARY AppleDisplayJ813ProbeV1 and then fails
+It records the result as REG_BINARY AppleDisplayDirectProbeV1 and then fails
 StartDevice before AcquirePostDisplayOwnership, so BasicDisplay keeps the
 panel exactly as today.
 

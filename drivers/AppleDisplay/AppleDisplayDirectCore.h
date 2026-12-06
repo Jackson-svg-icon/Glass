@@ -305,7 +305,7 @@ int asi_j813_probe_collect_ex(const struct asi_dcp_board_config *board,
                               const struct asi_j813_probe_io *io,
                               struct asi_j813_probe_result *result);
 
-/* Little-endian record AppleDisplayJ813ProbeV1. Returns the byte count, or
+/* Little-endian record AppleDisplayDirectProbeV1. Returns the byte count, or
  * 0 if the buffer is too small. */
 size_t asi_j813_probe_serialize(const struct asi_j813_probe_result *result,
                                 uint8_t *out, size_t size);

@@ -2,7 +2,7 @@
 /* Behaviour derived from the MIT option of the Asahi Linux DCP driver
  * (iomfb_template.c, iomfb_h17p.c at aurora-silicon/linux e50ba38); line
  * references are to that tree. Copyright The Asahi Linux Contributors */
-#include "AppleDcpIomfbH17gClientCore.h"
+#include "AppleDcpIomfbV26ClientCore.h"
 #include <string.h>
 
 #define ALIGN_UP(v, a) (((v) + ((a) - 1u)) & ~((uint64_t)(a) - 1u))

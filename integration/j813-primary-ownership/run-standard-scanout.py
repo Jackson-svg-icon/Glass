@@ -58,7 +58,7 @@ def main():
     sess = (A / 'tests/run-host-tests.sh').read_text().split('j813_session_sources="', 1)[1].split('"', 1)[0]
     sess = [s for s in sess.replace('$root', str(A)).split()]
     harness = sess[-1]
-    assert harness.endswith('tests/AppleDisplayJ813SessionCoreTests.c'), harness
+    assert harness.endswith('tests/AppleDisplayDirectSessionCoreTests.c'), harness
     display_cores = sess[:-1]
     files = [D / 'km/AppleAgxWddmMemory.c', D / 'km/AppleAgxWddmG17Render.c', D / 'core/agxw_memory.h',
              D / 'core/agxw_contract.h', D / 'core/agxw_contract.c', D / 'core/agxw_profile.c',

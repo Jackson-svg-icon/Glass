@@ -3,8 +3,8 @@
 #
 # Failure model items 80-86 against boot 109's real DCP crashlog bytes.
 #
-#   check-j813-crashlog-capture.sh CAPTURE [OUT_DIR]
-#   J813_CRASHLOG_CAPTURE=CAPTURE check-j813-crashlog-capture.sh [OUT_DIR]
+#   check-direct-crashlog-capture.sh CAPTURE [OUT_DIR]
+#   J813_CRASHLOG_CAPTURE=CAPTURE check-direct-crashlog-capture.sh [OUT_DIR]
 #
 # CAPTURE is the 0x20000-byte region the hypervisor read after the boot-109
 # crash (n1-109-host-crashlog/out-01/crashlog-copy1.bin). It is evidence and
@@ -23,7 +23,7 @@ set -eu
 
 expected=a882b058ab62643ccb40d15bdadd234edc7457b4fa1f347dd51e9ffa863547fc
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-decoder=$root/../../tools/decode-apple-display-j813-crashlog.py
+decoder=$root/../../tools/decode-apple-display-direct-crashlog.py
 
 capture=${1:-${J813_CRASHLOG_CAPTURE:-}}
 [ -n "$capture" ] || {

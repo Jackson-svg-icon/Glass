@@ -25,7 +25,7 @@
  *
  * Never emitted: A413 set_digital_out_mode (the boot mode is inherited),
  * A471 update_dfb, A473 set_power_state, a second A411. Swap records come from
- * AppleDcpIomfbH17gCore. See tests/H17G-CLIENT-FAILURE-MODEL.md.
+ * AppleDcpIomfbV26Core. See tests/H17G-CLIENT-FAILURE-MODEL.md.
  *
  * Portable: no allocation (the platform supplies buffers), no MMIO.
  */

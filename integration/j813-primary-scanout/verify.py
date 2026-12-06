@@ -41,7 +41,7 @@ def main():
     flags=['-g','-std=c11','-Wall','-Wextra','-Wpedantic','-Wconversion','-Werror','-fsanitize=address,undefined']
     # Actual selected compile includes, not all repository files/toolchains.
     deps=run([compiler,'-MM',*src],out,'dependencies');assert deps.returncode==0
-    paths=set(src+[str(HERE/'verify.py'),str(HERE/'callback-e2e.c'),str(D/'tests/run-host-tests.sh'),str(D/'AppleDisplayJ813SessionPlatform.c')])
+    paths=set(src+[str(HERE/'verify.py'),str(HERE/'callback-e2e.c'),str(D/'tests/run-host-tests.sh'),str(D/'AppleDisplayDirectSessionPlatform.c')])
     for line in deps.stdout.decode().replace('\\\n',' ').splitlines():
         paths.update(shlex.split(line.split(':',1)[1]))
     before={str(Path(p).resolve()):digest(p) for p in sorted(paths)}
@@ -57,11 +57,11 @@ def main():
     assert ownership[5]['retained_current'] and ownership[6]['retained_current']
     assert all(x['physical_qualified'] is False for x in ownership)
     # Preserve older client protocol and ABI compatibility checks with unique coverage.
-    for name,inputs in [('h17g-client',[ROOT/'drivers/AppleDcp/AppleDcpIomfbH17gClientCore.c',ROOT/'drivers/AppleDcp/tests/AppleDcpIomfbH17gClientCoreTests.c']),('interface-abi',[D/'tests/AppleDisplayGpuInterfaceTests.c'])]:
+    for name,inputs in [('h17g-client',[ROOT/'drivers/AppleDcp/AppleDcpIomfbV26ClientCore.c',ROOT/'drivers/AppleDcp/tests/AppleDcpIomfbV26ClientCoreTests.c']),('interface-abi',[D/'tests/AppleDisplayGpuInterfaceTests.c'])]:
         before.update({str(p):digest(p) for p in inputs})
         assert run([compiler,*flags,*inputs,'-o',out/name],out,name+'-compile').returncode==0
         assert run([out/name],out,name).returncode==0
-    platform=(D/'AppleDisplayJ813SessionPlatform.c').read_text()
+    platform=(D/'AppleDisplayDirectSessionPlatform.c').read_text()
     names=['J813sLock','J813sUnlock','J813sDeliver','AppleDisplayJ813ScanoutRegister']
     (out/'platform-bodies.inc').write_text('\n\n'.join(extract(platform,n) for n in names)+'\n')
     assert run([compiler,*flags,'-pthread','-I'+str(D),'-I'+str(out),*src[:-1],HERE/'callback-e2e.c','-o',out/'callback'],out,'callback-compile').returncode==0
@@ -69,7 +69,7 @@ def main():
     callback=json.loads(r.stdout)
     mutations=[]
     if args.mutations:
-        original=(D/'AppleDisplayJ813ScanoutCore.c').read_text()
+        original=(D/'AppleDisplayDirectScanoutCore.c').read_text()
         cases=[('unknown-completion-retires', 'id != b->pending_id ||','0 ||'),
                ('swap-id-published-too-late','    *b->published_id = id;','    /* publication omitted */'),
                ('failed-map-loses-ownership','    *token = f->token;','    *token = status == 0 ? f->token : 0;'),
@@ -77,8 +77,8 @@ def main():
         for name,old,new in cases:
             assert original.count(old)==1,name
             folder=out/('mutation-'+name);folder.mkdir();(folder/'replay').mkdir()
-            path=folder/'AppleDisplayJ813ScanoutCore.c';path.write_text(original.replace(old,new))
-            ms=[str(path) if p==str(D/'AppleDisplayJ813ScanoutCore.c') else p for p in src]
+            path=folder/'AppleDisplayDirectScanoutCore.c';path.write_text(original.replace(old,new))
+            ms=[str(path) if p==str(D/'AppleDisplayDirectScanoutCore.c') else p for p in src]
             assert run([compiler,*flags,'-I'+str(D),*ms,'-o',folder/'session'],folder,'compile').returncode==0
             r=run([folder/'session',folder/'replay'],folder,'session')
             assert r.returncode!=0,'mutant survived: '+name

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Message layouts from the MIT option of the Asahi Linux DCP driver
  * (afk.c, afk.h, systemep.c, parser.c at e50ba38). */
-#include "AppleDcpH17gSystemCore.h"
+#include "AppleDcpSystemV26Core.h"
 
 #include <string.h>
 

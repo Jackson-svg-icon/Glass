@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <sched.h>
 #include <time.h>
-#include "AppleDisplayJ813ScanoutCore.h"
+#include "AppleDisplayDirectScanoutCore.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); abort(); } checks++; } while(0)
 static unsigned checks;
 typedef void VOID;

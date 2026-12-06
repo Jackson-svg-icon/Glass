@@ -25,14 +25,14 @@ and from Linux e50ba38 (spec: side-session notes linux-j813-dcp-startup-spec.md)
 4. dcpep endpoint 0x37 framing: AppleDcp/AppleDcpDcpepCore + RuntimeCore
    (SetShmem, InitComplete, six 0x8000-byte channels, 12-byte call header).
    Expected reusable; to confirm against the Linux spec for H17.
-5. IOMFB client: NEW for H17G (AppleDcpIomfbH17gClientCore): method table
+5. IOMFB client: NEW for H17G (AppleDcpIomfbV26ClientCore): method table
    with H17G wire tags, callback handlers with Linux's replies, the start-up
    and client-open sequence, the default-framebuffer block, inherited boot
    mode. It uses the same synchronous ops interface as the J414s client
    (asi_dcp_iomfb_ops: a callback handler issues its nested calls and returns,
    and the runtime then acks, which is Linux's deferred ack). Swap, blank and
-   brightness records already exist (AppleDcpIomfbH17gCore).
-6. AppleDisplay J813 platform: resources (AppleDisplayJ813Core), mappings,
+   brightness records already exist (AppleDcpIomfbV26Core).
+6. AppleDisplay J813 platform: resources (AppleDisplayDirectCore), mappings,
    polled service worker, KMDOD DDIs. Reuses the J414s AppleDisplay structure
    with J813 constants.
 

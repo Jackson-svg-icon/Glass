@@ -3,7 +3,7 @@
 #define AGXW_J813_RESOURCES_H
 #include <stddef.h>
 #include <stdint.h>
-#include "AppleDisplayJ813Core.h"
+#include "AppleDisplayDirectCore.h"
 #define AGXW_J813_GPU_RESOURCES 9u
 #define AGXW_J813_UNIFIED_RESOURCES (AGXW_J813_GPU_RESOURCES + ASI_J813_RESOURCE_COUNT)
 #define AGXW_J813_UNIFIED_POOL_RESOURCES (AGXW_J813_UNIFIED_RESOURCES + 1u)

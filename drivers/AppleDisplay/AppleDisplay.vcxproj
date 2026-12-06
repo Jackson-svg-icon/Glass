@@ -42,7 +42,7 @@
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
-      <PreprocessorDefinitions>APPLE_DISPLAY_J813_SESSION=1;APPLE_DISPLAY_J813_BURST=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>APPLE_DISPLAY_DIRECT_SESSION=1;APPLE_DISPLAY_DIRECT_BURST=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <BufferSecurityCheck>true</BufferSecurityCheck>
     </ClCompile>
     <Link>
@@ -58,11 +58,11 @@
     <ClCompile Include="AppleDisplayDartPlatform.c" />
     <ClCompile Include="AppleDisplayDcpPlatform.c" />
     <ClCompile Include="AppleDisplayDcpResourceCore.c" />
-    <ClCompile Include="AppleDisplayJ813Core.c" />
-    <ClCompile Include="AppleDisplayJ813Platform.c" />
-    <ClCompile Include="AppleDisplayJ813SessionCore.c" />
-    <ClCompile Include="AppleDisplayJ813ScanoutCore.c" />
-    <ClCompile Include="AppleDisplayJ813SessionPlatform.c" />
+    <ClCompile Include="AppleDisplayDirectCore.c" />
+    <ClCompile Include="AppleDisplayDirectPlatform.c" />
+    <ClCompile Include="AppleDisplayDirectSessionCore.c" />
+    <ClCompile Include="AppleDisplayDirectScanoutCore.c" />
+    <ClCompile Include="AppleDisplayDirectSessionPlatform.c" />
     <ClCompile Include="AppleDisplayRtkitPlatform.c" />
     <ClCompile Include="AppleDisplayBrightnessCore.c" />
     <ClCompile Include="AppleDisplayCursorCore.c" />
@@ -90,10 +90,10 @@
     <ClCompile Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbV27Core.c" />
-    <ClCompile Include="..\AppleDcp\AppleDcpIomfbH17gCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIomfbV26Core.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbV27Core.c" />
-    <ClCompile Include="..\AppleDcp\AppleDcpIomfbH17gClientCore.c" />
-    <ClCompile Include="..\AppleDcp\AppleDcpH17gSystemCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIomfbV26ClientCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpSystemV26Core.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkRuntimeCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
@@ -109,10 +109,10 @@
     <ClInclude Include="AppleDisplayDartPlatform.h" />
     <ClInclude Include="AppleDisplayDcpPlatform.h" />
     <ClInclude Include="AppleDisplayDcpResourceCore.h" />
-    <ClInclude Include="AppleDisplayJ813Core.h" />
-    <ClInclude Include="AppleDisplayJ813Platform.h" />
-    <ClInclude Include="AppleDisplayJ813SessionCore.h" />
-    <ClInclude Include="AppleDisplayJ813SessionPlatform.h" />
+    <ClInclude Include="AppleDisplayDirectCore.h" />
+    <ClInclude Include="AppleDisplayDirectPlatform.h" />
+    <ClInclude Include="AppleDisplayDirectSessionCore.h" />
+    <ClInclude Include="AppleDisplayDirectSessionPlatform.h" />
     <ClInclude Include="AppleDisplayRtkitPlatform.h" />
     <ClInclude Include="AppleDisplayBrightnessCore.h" />
     <ClInclude Include="AppleDisplayCursorCore.h" />
@@ -141,9 +141,9 @@
     <ClInclude Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.h" />
     <ClInclude Include="..\AppleDcp\AppleDcpIomfbCore.h" />
     <ClInclude Include="..\AppleDcp\AppleDcpIomfbV27Core.h" />
-    <ClInclude Include="..\AppleDcp\AppleDcpIomfbH17gCore.h" />
-    <ClInclude Include="..\AppleDcp\AppleDcpIomfbH17gClientCore.h" />
-    <ClInclude Include="..\AppleDcp\AppleDcpH17gSystemCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIomfbV26Core.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIomfbV26ClientCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpSystemV26Core.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkRuntimeCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAscCore.h" />

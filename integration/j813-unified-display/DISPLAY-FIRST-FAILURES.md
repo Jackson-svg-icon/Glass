@@ -84,7 +84,7 @@ DF26. Snapshot pages reclaimed after a display-only stop. Case: after the
      stop the pool is retained, no page is freed, RemoveDevice reports
      reboot-required.
 DF27. DCP session arm handling changed. Case: the embedded core still
-     consumes its own J813DcpSessionArm; the start refuses unless both the
+     consumes its own DcpSessionArm; the start refuses unless both the
      display-first arm and the DCP session arm are present, before consuming
      either.
 DF28. Adapter crash snapshot layout broken silently. Fields are appended

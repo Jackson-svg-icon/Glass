@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Decode AppleDisplayJ813CrashlogV1 (the J813 DCP's RTKit crashlog, copied
+"""Decode AppleDisplayDirectCrashlogV1 (the J813 DCP's RTKit crashlog, copied
 read-only by AppleDisplay: arm 'D13L' or capture-on-crash), or a raw crashlog
 region read from the hypervisor.
 
-Record layout: drivers/AppleDisplay/AppleDisplayJ813SessionCore.h,
+Record layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.h,
 asi_j813_crashlog_record(). Version 1 (0.8.3.0, 0.8.4.0) has a 0x80-byte
 header; version 2 (failure model items 80-86) a 0x100-byte header that adds
 the layout, the re-read result and the display DARTs' error registers, and
@@ -35,7 +35,7 @@ and every mailbox history with times. With --expect FILE, every key in FILE
 must equal the flattened result (the value of "panic_contains" need only be
 contained in the panic text); exit 1 if not.
 
-usage: decode-apple-display-j813-crashlog.py INPUT [--text] [--expect FILE]
+usage: decode-apple-display-direct-crashlog.py INPUT [--text] [--expect FILE]
 """
 import argparse
 import base64
@@ -549,7 +549,7 @@ def dart3(rec, o):
 
 def decode(rec):
     if len(rec) < 8 or u32(rec, 0) != MAGIC or u32(rec, 4) not in HEADERS:
-        raise ValueError("not an AppleDisplayJ813CrashlogV1 record (v1 or v2)")
+        raise ValueError("not an AppleDisplayDirectCrashlogV1 record (v1 or v2)")
     version = u32(rec, 4)
     header = HEADERS[version]
     if len(rec) < header:

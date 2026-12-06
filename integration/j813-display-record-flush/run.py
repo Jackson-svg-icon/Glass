@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""J813 owner record writes (AppleDisplayJ813SessionPlatform.c): which writes flush the key.
+"""J813 owner record writes (AppleDisplayDirectSessionPlatform.c): which writes flush the key.
 
 Harness entry H-U3 of the 0.20.3.0 design (A0). j813-unified-power stubs ZwFlushKey and takes only two SP
 functions (AppleDisplayJ813OwnerActive, AppleDisplayJ813OwnerSetPanelPower), so no workflow reached the record
@@ -28,8 +28,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SP_REL = "drivers/AppleDisplay/AppleDisplayJ813SessionPlatform.c"
-CORE_REL = "drivers/AppleDisplay/AppleDisplayJ813SessionCore.h"
+SP_REL = "drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c"
+CORE_REL = "drivers/AppleDisplay/AppleDisplayDirectSessionCore.h"
 CC = Path("/opt/homebrew/opt/llvm/bin/clang")
 
 # The callers whose record-write call is extracted: (wrapper, the function that holds it, the call's name,
@@ -50,9 +50,9 @@ CALLERS = (
 MUTANTS = (
     # H-U3 (A0), the harness entry shown able to fail: the owner record no longer written.
     {"name": "h-u3-owner-write-gone",
-     "what": "J813sWriteRecords no longer writes AppleDisplayJ813OwnerV1",
-     "old": "    if (J813S_OWNER_ARM(Run->Arm))\n        (VOID)J813sWriteRecord(Run->Pdo, L\"AppleDisplayJ813OwnerV1\",",
-     "new": "    if (0)\n        (VOID)J813sWriteRecord(Run->Pdo, L\"AppleDisplayJ813OwnerV1\",",
+     "what": "J813sWriteRecords no longer writes AppleDisplayDirectOwnerV1",
+     "old": "    if (J813S_OWNER_ARM(Run->Arm))\n        (VOID)J813sWriteRecord(Run->Pdo, L\"AppleDisplayDirectOwnerV1\",",
+     "new": "    if (0)\n        (VOID)J813sWriteRecord(Run->Pdo, L\"AppleDisplayDirectOwnerV1\",",
      "cases": ["record_harness_reach", "c3_periodic", "c3_dirty", "c3_stop", "c3_other_callers"],
      "must_fail": ["FAIL record_harness_reach: a dirty pass writes the session record once and the owner record "
                    "once"]},

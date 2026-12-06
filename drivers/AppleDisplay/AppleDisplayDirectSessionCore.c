@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "AppleDisplayJ813SessionCore.h"
+#include "AppleDisplayDirectSessionCore.h"
 
 #include <string.h>
 
@@ -1962,7 +1962,7 @@ static void put_shared(uint8_t *p, size_t off,
 
 /*
  * Layout (little endian, offsets in hex), decoded by
- * tools/decode-apple-display-j813-session.py:
+ * tools/decode-apple-display-direct-session.py:
  *   000 magic, version, total size, arm, platform status, probe status,
  *       probe CPU_CONTROL, probe I2A, probe A2I            (9 x u32)
  *   024 start status, service status, service rounds, service messages

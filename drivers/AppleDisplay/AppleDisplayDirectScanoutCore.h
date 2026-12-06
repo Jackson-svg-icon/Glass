@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef APPLE_DISPLAY_J813_SCANOUT_CORE_H
 #define APPLE_DISPLAY_J813_SCANOUT_CORE_H
-#include "AppleDisplayJ813SessionCore.h"
+#include "AppleDisplayDirectSessionCore.h"
 #include "AppleDisplayGpuInterface.h"
 #define ASI_J813_EXTERNAL_SURFACES 8u
 struct asi_j813_external_surface {

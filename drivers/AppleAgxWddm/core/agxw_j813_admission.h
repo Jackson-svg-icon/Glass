@@ -34,7 +34,7 @@ enum agxw_j813_mode {
 enum agxw_j813_refusal {
     AGXW_J813_REFUSE_NOT_ARMED = 1,     /* no AgxwJ813UnifiedArm */
     AGXW_J813_REFUSE_UNKNOWN_MODE = 2,  /* AgxwJ813UnifiedArm holds another value */
-    AGXW_J813_REFUSE_DCP_ARM = 3,       /* Parameters\J813DcpSessionArm absent or not accepted */
+    AGXW_J813_REFUSE_DCP_ARM = 3,       /* Parameters\DcpSessionArm absent or not accepted */
     AGXW_J813_REFUSE_BLOCKER = 4,       /* a blocker was not admitted (blocked_after != 0) */
     AGXW_J813_REFUSE_RESOURCES = 5      /* the resource admission failed first */
 };
@@ -51,7 +51,7 @@ enum agxw_j813_reason {
 
 struct agxw_j813_arms {
     uint32_t unified_arm;     /* driver key AgxwJ813UnifiedArm, 0 = absent */
-    uint32_t dcp_session_arm; /* driver key Parameters\J813DcpSessionArm, 0 = absent */
+    uint32_t dcp_session_arm; /* driver key Parameters\DcpSessionArm, 0 = absent */
 };
 
 struct agxw_j813_admission {
@@ -64,7 +64,7 @@ struct agxw_j813_admission {
                                 * (0 when the decision ran outside the mode) */
 };
 
-/* The display core's accepted session-arm values (AppleDisplayJ813Platform.c
+/* The display core's accepted session-arm values (AppleDisplayDirectPlatform.c
  * SessionArms[]); a workflow checks the two lists are equal. */
 int agxw_j813_dcp_session_arm_accepted(uint32_t value);
 

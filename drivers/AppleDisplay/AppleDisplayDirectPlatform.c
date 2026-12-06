@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
-#include "AppleDisplayJ813Platform.h"
-#include "AppleDisplayJ813Core.h"
-#if APPLE_DISPLAY_J813_SESSION
+#include "AppleDisplayDirectPlatform.h"
+#include "AppleDisplayDirectCore.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
 /* Only AppleDisplay.sys builds the session gates; AppleAgxWddm compiles this
  * file without them (tests/J813-GATE-FAILURE-MODEL.md item 15). */
-#include "AppleDisplayJ813SessionCore.h"
-#include "AppleDisplayJ813SessionPlatform.h"
+#include "AppleDisplayDirectSessionCore.h"
+#include "AppleDisplayDirectSessionPlatform.h"
 #endif
 
 #define J813_POOL_TAG 'P31J'
@@ -200,7 +200,7 @@ static ULONG J813ConsumeArm(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
             BOOLEAN Persist = FALSE;
             UNICODE_STRING SessionArmName;
 
-            RtlInitUnicodeString(&SessionArmName, L"J813DcpSessionArm");
+            RtlInitUnicodeString(&SessionArmName, L"DcpSessionArm");
             if (RtlEqualUnicodeString(&ValueName, &SessionArmName, TRUE)) {
                 UCHAR PBuffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) +
                               sizeof(ULONG)];
@@ -209,7 +209,7 @@ static ULONG J813ConsumeArm(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
                 UNICODE_STRING PersistName;
                 ULONG PBytes = 0;
 
-                RtlInitUnicodeString(&PersistName, L"J813DcpSessionPersist");
+                RtlInitUnicodeString(&PersistName, L"DcpSessionPersist");
                 if (NT_SUCCESS(ZwQueryValueKey(Parameters, &PersistName,
                                                KeyValuePartialInformation,
                                                PInfo, sizeof(PBuffer),
@@ -248,7 +248,7 @@ static NTSTATUS J813WriteRecord(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
-    RtlInitUnicodeString(&ValueName, L"AppleDisplayJ813ProbeV1");
+    RtlInitUnicodeString(&ValueName, L"AppleDisplayDirectProbeV1");
     Status = ZwSetValueKey(Key, &ValueName, 0, REG_BINARY, (PVOID)Record,
                            Size);
     if (NT_SUCCESS(Status)) {
@@ -318,7 +318,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
     BOOLEAN Armed;
     ULONG SessionArm = 0;
     static const ULONG ProbeArm = ASI_J813_PROBE_ARM;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     static const ULONG SessionArms[] = {
         ASI_J813_GATE_ARM_B, ASI_J813_GATE_ARM_C, ASI_J813_GATE_ARM_D,
         ASI_J813_GATE_ARM_G, ASI_J813_GATE_ARM_H, ASI_J813_GATE_ARM_I,
@@ -351,25 +351,25 @@ static NTSTATUS J813ProbeStartKnownInventory(
     RtlZeroMemory(&Probe, sizeof(Probe));
     Probe.Board = Board;
 
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     /* A session gate includes the probe: consume both arms, so only one run
      * happens (gate failure model item 1). */
-    SessionArm = J813ConsumeArm(PhysicalDeviceObject, L"J813DcpSessionArm",
+    SessionArm = J813ConsumeArm(PhysicalDeviceObject, L"DcpSessionArm",
                                 SessionArms, RTL_NUMBER_OF(SessionArms));
 #endif
-#if APPLE_DISPLAY_J813_SESSION && APPLE_DISPLAY_J813_BURST
+#if APPLE_DISPLAY_DIRECT_SESSION && APPLE_DISPLAY_DIRECT_BURST
     {
         /* Range build, item 6: the burst switch, consumed at the same
          * StartDevice as the gate arm (volatile like it, off by default). */
         static const ULONG BurstOn = 1;
 
         AppleDisplayJ813SetBurstArmed(
-            J813ConsumeArm(PhysicalDeviceObject, L"J813DcpBurstEnable",
+            J813ConsumeArm(PhysicalDeviceObject, L"DcpBurstEnable",
                            &BurstOn, 1) == BurstOn &&
             SessionArm != 0);
     }
 #endif
-    Armed = J813ConsumeArm(PhysicalDeviceObject, L"J813DcpProbeArm",
+    Armed = J813ConsumeArm(PhysicalDeviceObject, L"DcpProbeArm",
                            &ProbeArm, 1) != 0 ||
             SessionArm != 0;
     if (Armed) {
@@ -416,7 +416,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
                "cpu_control=%08x record=%x\n",
                Board->board_id, Armed ? 1u : 0u, (int)Result->status,
                (ULONG)Result->asc_cpu_control, Status);
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (SessionArm == ASI_J813_GATE_ARM_L) {
         /* Item 74: the crashlog, read-only; nothing is adopted. */
         (VOID)AppleDisplayJ813CrashlogDumpEx(PhysicalDeviceObject, Board,
@@ -440,7 +440,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (SessionArm != 0) {
-        /* Runs only on a clean probe; writes AppleDisplayJ813SessionV1. */
+        /* Runs only on a clean probe; writes AppleDisplayDirectSessionV1. */
         (VOID)AppleDisplayJ813SessionGateRunEx(PhysicalDeviceObject, Board,
                                                SessionArm, Result);
     }
@@ -453,7 +453,7 @@ static NTSTATUS J813ProbeStartKnownInventory(
 
 /* One normalized snapshot, supplied by the enclosing unified resource owner.
  * The same probe/arm/session implementation is used; no second DXGK query. */
-NTSTATUS AppleDisplayJ813PlatformProbeInventoryStart(
+NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
     PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_j813_range *Memory,
     SIZE_T Count, PBOOLEAN Handled)
 {
@@ -470,7 +470,7 @@ NTSTATUS AppleDisplayJ813PlatformProbeInventoryStart(
     return J813ProbeStartKnownInventory(PhysicalDeviceObject, Board, Handled);
 }
 
-NTSTATUS AppleDisplayJ813PlatformProbeStart(
+NTSTATUS AppleDisplayDirectPlatformProbeStart(
     PDEVICE_OBJECT PhysicalDeviceObject, PCM_RESOURCE_LIST TranslatedResources,
     PBOOLEAN Handled)
 {

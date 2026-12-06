@@ -25,8 +25,8 @@
 #include "agxw_g17_bundle.h"
 #include "agxw_g17_job.h"
 #include "agxw_g17_pmc.h"
-#if APPLE_DISPLAY_J813_SESSION
-#include "AppleDisplayJ813SessionPlatform.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
 #endif
 
 #define AGXW_G17_TAG 'B71G'
@@ -469,7 +469,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 (VOID)InterlockedOr(&Adapter->J813IsrIrqlMask, (LONG)(irql << shift));
         }
     }
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     /* Always drain J813 DCP mailbox FIFO (AIC 779 -> GSIV 779) whenever its
      * DIRQL ring is armed, independent of PMGR_GFX power state (G17IrqArmed):
      * DCP is already live from iBoot and its level-high line must never storm. */
@@ -748,7 +748,7 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
         return;
     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
         needSync = TRUE;
-#if APPLE_DISPLAY_J813_SESSION
+#if APPLE_DISPLAY_DIRECT_SESSION
     if (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
                                          : Adapter->J813InterruptCount >= 3u)
     {

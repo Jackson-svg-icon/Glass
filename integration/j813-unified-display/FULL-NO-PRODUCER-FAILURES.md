@@ -129,7 +129,7 @@ FP22. Late or missing D590: a frame released by time, the displayed cookie
      advanced by the timer, or a held frame overwritten. Required case:
      D590 late and never: frames hold, the cookie does not advance, nothing
      is released by time. Coverage: AppleDisplay session test item 56
-     (AppleDisplayJ813SessionCoreTests.c, sim.hold_d590: no D590 in time,
+     (AppleDisplayDirectSessionCoreTests.c, sim.hold_d590: no D590 in time,
      the owner's flip_begin returns BUSY with the frame still in flight,
      nothing lost; the D590 then lands and the owed region is flipped) and
      the standard-scanout workflow's late (5 s) and never (2 s observed)
@@ -143,11 +143,11 @@ FP22. Late or missing D590: a frame released by time, the displayed cookie
 
 FP23. An arm left set after a failed start that consumed one. The FULL
      start consumes AgxwJ813UnifiedArm (driver key) first; the display core
-     later consumes J813DcpSessionArm and, if present, J813DcpProbeArm
+     later consumes DcpSessionArm and, if present, DcpProbeArm
      (driver key\Parameters) inside AppleDisplayLibraryStartDevice. A
      failure between the two (pool, G17 map/boot, params, render init) would
      leave both DCP arms set. Check: after the unified arm is consumed, every
-     failure path deletes J813DcpSessionArm and J813DcpProbeArm before
+     failure path deletes DcpSessionArm and DcpProbeArm before
      returning; cases for each failure stage (profile/arm/marker/pool/boot/
      render-init/display/sources/flip) record which arms remain: none after
      consumption; all three before it (refusals).
@@ -293,9 +293,9 @@ FP32. The SYS is rebuilt from a dirty tree. Built from the commit, clean.
 To set before the start (device driver key unless noted; REG_DWORD):
 - AgxwStartMode = 2 and AgxwDiagnosticHardwareProfile = 1 (the package INF).
 - AgxwJ813UnifiedArm = 0x4a313355 ('J13U'), one-shot.
-- Parameters\J813DcpSessionArm = one of the display core's accepted session
+- Parameters\DcpSessionArm = one of the display core's accepted session
   arms ('D13B','D13C','D13D','D13G','D13H','D13I','D13L'; which one is the
-  display worker's call), one-shot. Parameters\J813DcpProbeArm only if the
+  display worker's call), one-shot. Parameters\DcpProbeArm only if the
   display sheet asks for it.
 - No other start value is required; every tunable read on the way has a
   default (j813-unified-stage-bd.md, answer 5).
@@ -307,12 +307,12 @@ against the code once stage E lands:
 - After a refusal: the arms unchanged; nothing else.
 - After the unified arm is consumed: AgxwJ813UnifiedArm gone; the
   volatile marker HKLM\...\Control\AppleAgxWddmStarted; on any later
-  failure J813DcpSessionArm/J813DcpProbeArm gone (FP23).
+  failure DcpSessionArm/DcpProbeArm gone (FP23).
 - After the G17 boot: AgxwG17BootTrace (v3), AgxwG17BootResources,
   AgxwG17BootOutcome; render init: AgxwG17DdiJournal (worker flush),
   AgxwG17RefusalCount.
 - After the display start: AgxwAdmissionTrace (display start stage), the
-  display core's AppleDisplayJ813ProbeV1 and owner record.
+  display core's AppleDisplayDirectProbeV1 and owner record.
 - Refused submits after the start: DDI journal entries with
   AGXW_G17_REASON_NO_PRODUCER and the per-kind counts in V2's live copy
   [to be decided in code: persisted with the journal flush].

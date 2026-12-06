@@ -1,6 +1,6 @@
 # H17G (J813 / M5) swap codec: failure model
 
-Written before `AppleDcpIomfbH17gCore.c`. The codec is the first piece of the
+Written before `AppleDcpIomfbV26Core.c`. The codec is the first piece of the
 J813 DCP display path for AppleDisplay and the embedded AppleAgxWddm display.
 It only builds and parses byte records; it owns no session, mapping, timer or
 MMIO. The reference is public aurora-silicon/linux e50ba38

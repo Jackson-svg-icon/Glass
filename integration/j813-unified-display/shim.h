@@ -69,7 +69,7 @@ BOOLEAN AppleJ813DisplayTableAdmitted(const EFI_ACPI_DESCRIPTION_HEADER*,UINTN);
 #define STATUS_REVISION_MISMATCH -7
 #define NT_SUCCESS(s) ((s)>=0)
 #define AGXW_START_MODE_FULL 2
-#define APPLE_DISPLAY_J813_SESSION 1
+#define APPLE_DISPLAY_DIRECT_SESSION 1
 #define DevicePropertyHardwareID 7
 #define RTL_SIZEOF_THROUGH_FIELD(t,f) (offsetof(t,f)+sizeof(((t*)0)->f))
 #define RtlZeroMemory(p,n) memset(p,0,n)

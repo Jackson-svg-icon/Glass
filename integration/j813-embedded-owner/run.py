@@ -14,7 +14,7 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--expect-baseline-failure',action='store_true');a=p.parse_args()
  out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
  source=R/'drivers/AppleDisplay/AppleDisplay.c';s=source.read_text()
- core=R/'drivers/AppleDisplay/AppleDisplayJ813Core.c';c=core.read_text()
+ core=R/'drivers/AppleDisplay/AppleDisplayDirectCore.c';c=core.read_text()
  start=c.index('static const struct asi_j813_range j813_windows');ranges=c[start:c.index('\n};',start)+3]
  start=s.index('static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;');end=s.index('\n#else',start)
  block=s[start:end]
@@ -31,7 +31,7 @@ def main():
  else:
   assert have and r.returncode==0,r.stderr
   startbody=function(s,'AppleDisplayStartDevice')
-  assert startbody.index('AppleDisplayJ813EmbeddedEnter(Device)')<startbody.index('AppleDisplayJ813PlatformProbeInventoryStart(')
+  assert startbody.index('AppleDisplayJ813EmbeddedEnter(Device)')<startbody.index('AppleDisplayDirectPlatformProbeInventoryStart(')
  inputs={str(x):digest(x) for x in [source,core,core.with_suffix('.h'),compiler,*sorted(H.glob('*'))] if x.is_file()}
  result={'result':'BASELINE_FAILURE_REPRODUCED' if a.expect_baseline_failure else 'PASS','hardware_qualified':False,'command':cmd,'returncode':r.returncode,'workflow':None if r.returncode else json.loads(r.stdout),'inputs':inputs,'artifacts':{str(x.relative_to(out)):digest(x) for x in out.iterdir() if x.is_file()},'limits':['Actual setter/resource validator/remove body; Windows cleanup boundaries modeled.','No firmware retirement, Windows run or post-entry cleanup completion.']}
  (out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({k:result[k] for k in ['result','returncode','workflow']}))

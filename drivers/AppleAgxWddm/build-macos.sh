@@ -58,7 +58,7 @@ cflags=(
     # thousands of logical PTEs in one VidMm callback; clang-cl's implicit
     # /Od turns the bounded ledger walks into multi-minute kernel stalls.
     /c /std:c11 /O2 /W4 /WX /kernel /GS /guard:cf /Zl
-    /DAPPLE_DISPLAY_J813_SESSION=1 /DAPPLE_DISPLAY_J813_BURST=0
+    /DAPPLE_DISPLAY_DIRECT_SESSION=1 /DAPPLE_DISPLAY_DIRECT_BURST=0
     # Windows may enable strict alignment checking in kernel threads.  The
     # portable AGX serializers intentionally operate on packed firmware ABI
     # records, so prohibit Clang from widening byte/word accesses into an
@@ -260,20 +260,20 @@ sources=(
     "$project_dir/drivers/AppleDart/AppleDartX1n1Core.c"
     "$project_dir/drivers/AppleDart/AppleDartX1n1Platform.c"
     "$project_dir/drivers/AppleDcp/AppleDcpIomfbV27Core.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIomfbH17gCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIomfbH17gClientCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpH17gSystemCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbV26Core.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbV26ClientCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpSystemV26Core.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkRuntimeCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAscCore.c"
     "$project_dir/drivers/AppleRtkit/AppleRtkitCore.c"
     "$project_dir/drivers/AppleRtkit/AppleRtkitRuntimeCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813Core.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813Platform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813SessionCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813ScanoutCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813SessionPlatform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813DmmCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectSessionCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectScanoutCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectDmmCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
 )
 

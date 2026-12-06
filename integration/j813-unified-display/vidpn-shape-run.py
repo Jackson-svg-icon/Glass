@@ -6,7 +6,7 @@ Extracts the ACTUAL bodies from drivers/AppleDisplay/AppleDisplay.c (the explici
 with its predicate and the AppleDisplayFillDmmSignalInfo macro, the signal compare, the source and target add and
 rebuild checks with their census helpers, the cofunc enumeration (inner), the pinned-mode check,
 RecommendMonitorModes (inner) with its census, AppleDisplayLibraryGetVSyncFrequency) and compiles them twice with
-the real AppleDisplayModeCore.c, AppleDisplayEdidCore.c and AppleDisplayJ813DmmCore.c: with
+the real AppleDisplayModeCore.c, AppleDisplayEdidCore.c and AppleDisplayDirectDmmCore.c: with
 APPLE_DISPLAY_EMBEDDED_LIBRARY (the unified AppleAgxWddm build) and without it (the standalone display-only
 driver). Modeled: dxgkrnl/DMM, monitor.sys's mode from the EDID DTD, registry writes, the fast mutex.
 
@@ -80,7 +80,7 @@ def generate(o, src):
     ids = re.findall(r'(?m)^#define APPLE_DISPLAY_VIDPN_(?:SOURCE|TARGET)_ID\s+\w+$', (D / 'AppleDisplay.h').read_text())
     assert len(ids) == 2
     parts = ids + parts
-    a = src.index('#if APPLE_DISPLAY_J813_SESSION\n#include "AppleDisplayJ813DmmCore.h"')
+    a = src.index('#if APPLE_DISPLAY_DIRECT_SESSION\n#include "AppleDisplayDirectDmmCore.h"')
     e = src.index('#define AppleDisplayFillDmmSignalInfo AppleDisplayJ813FillDmmSignalInfo\n', a)
     j813 = src[a:e] + '#define AppleDisplayFillDmmSignalInfo AppleDisplayJ813FillDmmSignalInfo\n'
     tail = '#else\n#define AppleDisplayFillDmmSignalInfo AppleDisplayFillSignalInfo\n#endif\n'
@@ -101,13 +101,13 @@ def generate(o, src):
 
 
 def build(o, name, cc, embedded):
-    defs = ['-DAPPLE_DISPLAY_J813_SESSION=1', '-DSHAPE_OPTION_' + OPTION + '=1']
+    defs = ['-DAPPLE_DISPLAY_DIRECT_SESSION=1', '-DSHAPE_OPTION_' + OPTION + '=1']
     if embedded:
         defs.append('-DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1')
     cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
            '-Wno-sign-compare', '-fsanitize=address,undefined', '-g', *defs, '-I' + str(o), '-I' + str(D),
            '-I' + str(CORE), '-o', str(o / name), str(H / 'vidpn-shape-e2e.c'), str(D / 'AppleDisplayModeCore.c'),
-           str(D / 'AppleDisplayEdidCore.c'), str(D / 'AppleDisplayJ813DmmCore.c'), str(CORE / 'agxw_j813_cadence.c')]
+           str(D / 'AppleDisplayEdidCore.c'), str(D / 'AppleDisplayDirectDmmCore.c'), str(CORE / 'agxw_j813_cadence.c')]
     p = subprocess.run(cmd, capture_output=True, text=True)
     (o / (name + '.build.log')).write_text(p.stdout + p.stderr)
     assert p.returncode == 0, (name, p.stderr[-3000:])
@@ -133,7 +133,7 @@ def preprocess(o, name, src_file, embedded):
                                     .replace('&##_variable', '&_variable', 1), errors='surrogateescape')
     cmd = [str(CLANG_CL), '--target=aarch64-pc-windows-msvc', '/nologo', '/EP', '/kernel', '/D_ARM64_', '/DARM64',
            '/D_WIN64', '/D_KERNEL_MODE', '/DPOOL_NX_OPTIN=1', '/DNTDDI_VERSION=0x0A000010', '/D_WIN32_WINNT=0x0A00',
-           '/DAPPLE_DISPLAY_J813_SESSION=1', '/DAPPLE_DISPLAY_J813_BURST=0',
+           '/DAPPLE_DISPLAY_DIRECT_SESSION=1', '/DAPPLE_DISPLAY_DIRECT_BURST=0',
            '/I', str(shim), '/I', str(wi / 'km/crt'), '/I', str(wi / 'km'), '/I', str(wi / 'shared'),
            '/I', str(si / 'shared'), '/I', str(si / 'ucrt'), '/I', str(D)]
     if embedded:
@@ -156,8 +156,8 @@ def main():
     o.mkdir(parents=True, exist_ok=False)
     inputs = [H / 'vidpn-shape-e2e.c', H / 'vidpn-shape-run.py', H / 'VIDPN-SHAPE-FAILURES.md', D / 'AppleDisplay.c',
               D / 'AppleDisplay.h', D / 'AppleDisplayModeCore.c', D / 'AppleDisplayModeCore.h',
-              D / 'AppleDisplayEdidCore.c', D / 'AppleDisplayEdidCore.h', D / 'AppleDisplayJ813DmmCore.c',
-              D / 'AppleDisplayJ813DmmCore.h', D / 'AppleDisplayModeSetCensus.h', D / 'AppleDisplayRuntimeTelemetry.h',
+              D / 'AppleDisplayEdidCore.c', D / 'AppleDisplayEdidCore.h', D / 'AppleDisplayDirectDmmCore.c',
+              D / 'AppleDisplayDirectDmmCore.h', D / 'AppleDisplayModeSetCensus.h', D / 'AppleDisplayRuntimeTelemetry.h',
               D / 'AppleDisplayPresentCore.h', D / 'AppleDisplayLibrary.h', R / 'drivers/AppleAgxWddm/build-macos.sh',
               D / 'build-macos.sh', CORE / 'agxw_j813_cadence.c', CORE / 'agxw_j813_admission.h', CLANG_CL]
     before = {str(p): pin(p) for p in inputs}
@@ -203,11 +203,11 @@ def main():
     TESTS_PREFIX = 'drivers/AppleDisplay/tests/'
     allowed_tests = sorted(x for x in other if x.startswith(TESTS_PREFIX))
     other = [x for x in other if not x.startswith(TESTS_PREFIX)]
-    # 0.20.3.0 U3 (design F, its own expectation commit): AppleDisplayJ813SessionPlatform.c drops the key flush of
+    # 0.20.3.0 U3 (design F, its own expectation commit): AppleDisplayDirectSessionPlatform.c drops the key flush of
     # the periodic owner/session record write (17.2 ms mean, 48.4 ms max, on the D590 service thread on boot 162).
     # That ONE named file is allowed, nothing more general. The check keeps its meaning: that file holds no VidPN
     # code, and AppleDisplay.c's preprocessed identity below is checked as before.
-    U3_FILE = 'drivers/AppleDisplay/AppleDisplayJ813SessionPlatform.c'
+    U3_FILE = 'drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c'
     allowed_u3 = sorted(x for x in other if x == U3_FILE)
     other = [x for x in other if x != U3_FILE]
     agxw_build = (R / 'drivers/AppleAgxWddm/build-macos.sh').read_text()
@@ -236,8 +236,8 @@ def main():
             sorted(set(pred_sites)) == sorted(PREDICATE_SITES),
         'AppleDisplayFillSignalInfo(Device, ...) is called directly only at the expected sites':
             sorted(direct) == sorted(want_direct),
-        'the unified build defines APPLE_DISPLAY_J813_SESSION for every file and APPLE_DISPLAY_EMBEDDED_LIBRARY for '
-        'AppleDisplay.c only': '/DAPPLE_DISPLAY_J813_SESSION=1' in agxw_build and
+        'the unified build defines APPLE_DISPLAY_DIRECT_SESSION for every file and APPLE_DISPLAY_EMBEDDED_LIBRARY for '
+        'AppleDisplay.c only': '/DAPPLE_DISPLAY_DIRECT_SESSION=1' in agxw_build and
             agxw_build.count('/DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1') == 1 and
             re.search(r'if \[\[ \$src == "\$project_dir/drivers/AppleDisplay/AppleDisplay\.c" \]\]; then\n(?:\s*#.*\n)*'
                       r'\s*extra_flags=\(/DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1', agxw_build) is not None,
@@ -408,7 +408,7 @@ def main():
                          'allowed_file_seen': allowed_u3},
         'edid_sha256': hashlib.sha256(edid).hexdigest(), 'build_command': cmd_e, 'preprocess_command': pp_cmd,
         'inputs': before, 'hardware_qualified': False,
-        'limits': ['dxgkrnl/DMM is modeled; its target-add rule is the hardware table in AppleDisplayJ813DmmTests.c '
+        'limits': ['dxgkrnl/DMM is modeled; its target-add rule is the hardware table in AppleDisplayDirectDmmTests.c '
                    '(no J813 boot has offered the explicit J813 raster to a full-WDDM2 adapter).',
                    "monitor.sys's mode from the DTD is modeled on the J414s 60 Hz census (.268/.269); the J813's "
                    'EDID-mode fields were never recorded on hardware.',

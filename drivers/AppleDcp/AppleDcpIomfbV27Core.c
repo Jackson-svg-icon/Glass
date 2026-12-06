@@ -4,7 +4,7 @@
  * Derived from iomfb_v27.{c,h}, iomfb_template.{c,h}, iomfb_plane.h and
  * plane.c, using their MIT license option. See tests/V27-PROVENANCE.json. */
 #include "AppleDcpIomfbV27Core.h"
-#include "AppleDcpIomfbH17gCore.h"
+#include "AppleDcpIomfbV26Core.h"
 #include <string.h>
 
 static void put32(uint8_t *p, uint32_t v)

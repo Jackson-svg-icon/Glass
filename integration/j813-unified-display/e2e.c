@@ -50,7 +50,7 @@ NTSTATUS ZwSetValueKey(HANDLE k,UNICODE_STRING*n,int t,int type,void*v,ULONG byt
  assert(named(n,L"AgxwJ813UnifiedAdmissionV1")&&bytes<=sizeof(record));memcpy(record,v,bytes);record_size=bytes;reg_writes++;return 0;}
 BOOLEAN AgxwReadDriverKeyDword(void*p,PCWSTR name,ULONG*v){(void)p;UNICODE_STRING u;RtlInitUnicodeString(&u,name);assert(named(&u,L"AgxwJ813UnifiedArm"));if(!arm_unified)return 0;*v=arm_unified;return 1;}
 NTSTATUS ZwOpenKey(HANDLE*k,ULONG access,OBJECT_ATTRIBUTES*o){assert(access==KEY_QUERY_VALUE&&o->RootDirectory==(void*)1&&named(o->ObjectName,L"Parameters"));if(!parameters_key)return STATUS_OBJECT_NAME_NOT_FOUND;*k=(void*)2;return 0;}
-NTSTATUS ZwQueryValueKey(HANDLE k,UNICODE_STRING*n,int c,void*out,ULONG cap,ULONG*bytes){assert(k==(void*)2&&c==KeyValuePartialInformation&&named(n,L"J813DcpSessionArm"));
+NTSTATUS ZwQueryValueKey(HANDLE k,UNICODE_STRING*n,int c,void*out,ULONG cap,ULONG*bytes){assert(k==(void*)2&&c==KeyValuePartialInformation&&named(n,L"DcpSessionArm"));
  if(!arm_dcp)return STATUS_OBJECT_NAME_NOT_FOUND;PKEY_VALUE_PARTIAL_INFORMATION i=out;*bytes=(ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION,Data)+4);assert(cap>=*bytes);i->Type=REG_DWORD;i->DataLength=4;memcpy(i->Data,&arm_dcp,4);return 0;}
 NTSTATUS ZwDeleteValueKey(HANDLE k,UNICODE_STRING*n){(void)k;(void)n;reg_deletes++;return 0;}
 NTSTATUS ZwFlushKey(HANDLE k){(void)k;return 0;}void ZwClose(HANDLE k){(void)k;}
