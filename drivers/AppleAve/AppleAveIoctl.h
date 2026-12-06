@@ -24,6 +24,10 @@ typedef signed long long int64_t;
 #define APPLE_AVE_DEVICE_NAME      L"\\Device\\AppleAve"
 #define APPLE_AVE_DOS_DEVICE_NAME  L"\\DosDevices\\AppleAve"
 #define APPLE_AVE_USER_PATH        "\\\\.\\AppleAve"
+#define APPLE_AVE_DEV0_NAME        L"\\Device\\AppleAve0"
+#define APPLE_AVE_DOS0_NAME        L"\\DosDevices\\AppleAve0"
+#define APPLE_AVE_DEV1_NAME        L"\\Device\\AppleAve1"
+#define APPLE_AVE_DOS1_NAME        L"\\DosDevices\\AppleAve1"
 
 #define FILE_DEVICE_APPLE_AVE      0x00008361u
 
@@ -64,6 +68,7 @@ typedef signed long long int64_t;
 #define APPLE_AVE_LAYOUT_UNKNOWN   0u
 #define APPLE_AVE_LAYOUT_9003_78_0 1u
 #define APPLE_AVE_LAYOUT_26A428    2u
+#define APPLE_AVE_LAYOUT_26B123    3u
 
 /* Capabilities bitmask */
 #define APPLE_AVE_CAP_H264         (1u << 0)

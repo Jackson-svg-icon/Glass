@@ -22,29 +22,88 @@
 #include "AppleDartCore.h"
 #include "AppleAvdIoctl.h"
 #include "avd_fw_v5_t2.h"
+#include "avd_fw_v4_t0.h"
 
 #define AVD_POOL_TAG                  'dvAA'
+#define AVD_ADT_EL2_PHYS              0x5300000000ULL
+#define AVD_ADT_SCAN_BYTES            0x64000u
+#define AVD_MAX_FABRIC_PARENTS        4u
 
-/* T8142 (J813 / M5) hardware physical addresses (from t8142-j813-avd.dtsi). */
-#define AVD_PMGR_BASE_PHYS            0x380700000ULL
-#define AVD_PMGR_MAP_SIZE             0x1000u
-#define AVD_PMGR_PS_AVD_SYS_OFF       0x310u
+typedef struct _AVD_SOC_PROFILE {
+    uint32_t SocId;
+    uint64_t PmgrBase;
+    uint32_t PmgrSize;
+    uint32_t FabricParentCount;
+    uint32_t FabricParentOff[AVD_MAX_FABRIC_PARENTS];
+    uint32_t AvdSysOff;
+    uint64_t DartBase;
+    uint32_t DartSize;
+    uint64_t CodeBase;
+    uint32_t CodeSize;
+    uint64_t SramBase;
+    uint32_t SramSize;
+    uint64_t MboxBase;
+    uint32_t MboxSize;
+    uint64_t CtrlBase;
+    uint32_t CtrlSize;
+    uint32_t ExpectedAperture;
+    const uint32_t *FwWords;
+    uint32_t FwWordCount;
+    uint32_t Quirks;
+} AVD_SOC_PROFILE;
 
-#define AVD_DART_BASE_PHYS            0x501020000ULL
-#define AVD_DART_MAP_SIZE             0x20000u
+/* T8142 (J813 / M5): v5-t2 CM3 firmware, 3 AV1 VPs, v5 quirks. */
+static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
+    .SocId = 0x8142u,
+    .PmgrBase = 0x380700000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 0u,
+    .FabricParentOff = { 0u, 0u, 0u, 0u },
+    .AvdSysOff = 0x310u,
+    .DartBase = 0x501020000ULL,
+    .DartSize = 0x20000u,
+    .CodeBase = 0x501080000ULL,
+    .CodeSize = 0x14000u,
+    .SramBase = 0x501094000ULL,
+    .SramSize = 0x14000u,
+    .MboxBase = 0x5010A8000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x501100000ULL,
+    .CtrlSize = 0x10000u,
+    .ExpectedAperture = 0x01094000u,
+    .FwWords = g_AppleAvdFwV5T2,
+    .FwWordCount = APPLE_AVD_FW_V5_T2_WORDS,
+    .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128,
+};
+
+/* T6031 (J516c / M3 Max): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
+ * Live silicon maps CM3 code at +0x80000 (0x10000) and SRAM at +0x90000 (0x12000),
+ * matching T8122 hardware layout. */
+static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
+    .SocId = 0x6031u,
+    .PmgrBase = 0x292800000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 4u,
+    /* AFI -> AFNC1_IOA -> AFNC1_LS -> AFNC1_LW0 (enable-only; never power-gate). */
+    .FabricParentOff = { 0x2b0u, 0x330u, 0x370u, 0x3b0u },
+    .AvdSysOff = 0x410u,
+    .DartBase = 0x2CD010000ULL,
+    .DartSize = 0x4000u,
+    .CodeBase = 0x2CD080000ULL,
+    .CodeSize = 0x10000u,
+    .SramBase = 0x2CD090000ULL,
+    .SramSize = 0x12000u,
+    .MboxBase = 0x2CD0A4000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x2CD100000ULL,
+    .CtrlSize = 0x10000u,
+    .ExpectedAperture = 0x01092000u,
+    .FwWords = g_AppleAvdFwV4T0,
+    .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
+    .Quirks = 0u,
+};
+
 #define AVD_DART_SID_COUNT_USED       3u /* SIDs 0, 1, 2 */
-
-#define AVD_CODE_BASE_PHYS            0x501080000ULL
-#define AVD_CODE_MAP_SIZE             0x14000u
-#define AVD_SRAM_BASE_PHYS            0x501094000ULL
-#define AVD_SRAM_MAP_SIZE             0x14000u
-#define AVD_MBOX_BASE_PHYS            0x5010A8000ULL
-#define AVD_MBOX_MAP_SIZE             0x4000u
-#define AVD_CTRL_BASE_PHYS            0x501100000ULL
-#define AVD_CTRL_MAP_SIZE             0x10000u
-
-/* CM3 aperture for SRAM byte 0: 0x01000000 + 0x80000 + (sram - code). */
-#define AVD_QFW_EXPECTED_APERTURE     0x01094000u
 
 /* PMGR additional bits */
 #define AVD_PMGR_PS_RESET             (1u << 29)
@@ -203,6 +262,7 @@ typedef struct _AVD_HANDLE_CTX {
 
 typedef struct _AVD_DEVICE_STATE {
     PDEVICE_OBJECT DeviceObject;
+    const AVD_SOC_PROFILE *Profile;
     FAST_MUTEX HwLock;
     FAST_MUTEX DartLock;
 
@@ -286,19 +346,66 @@ AvdDelayMs(_In_ uint32_t Ms)
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
+/* --------------------------------------------------------- SoC Detection */
+
+static BOOLEAN
+AvdBufContainsStr(_In_reads_bytes_(Len) const uint8_t *Buf,
+                  _In_ uint32_t Len,
+                  _In_z_ const char *Needle)
+{
+    uint32_t nlen = 0;
+    while (Needle[nlen] != '\0')
+        nlen++;
+    if (nlen == 0u || Len < nlen)
+        return FALSE;
+    for (uint32_t i = 0; i + nlen <= Len; ++i) {
+        if (RtlEqualMemory(Buf + i, Needle, nlen))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static const AVD_SOC_PROFILE *
+AvdSelectProfileFromAdt(VOID)
+{
+    /*
+     * Aura EL2 maps the live unfiltered ADT at 0x5300000000 with Stage-2
+     * Normal WB. Map with MmCached (never MmNonCached, which is Device-nGnRnE
+     * and faults on unaligned accesses) within 0x64000 bytes (smaller than
+     * both J813 0x7C000 and J516c 0x98000).
+     */
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)AVD_ADT_EL2_PHYS;
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, AVD_ADT_SCAN_BYTES, MmCached);
+    if (!adt)
+        return &g_AvdProfileT8142;
+
+    const AVD_SOC_PROFILE *selected = &g_AvdProfileT8142;
+    uint32_t nProps = 0, nChildren = 0;
+    RtlCopyMemory(&nProps, adt + 0, 4);
+    RtlCopyMemory(&nChildren, adt + 4, 4);
+    if (nProps > 0u && nProps < 128u && nChildren > 0u && nChildren < 128u) {
+        if (AvdBufContainsStr(adt, AVD_ADT_SCAN_BYTES, "arm-io,t6031"))
+            selected = &g_AvdProfileT6031;
+    }
+
+    MmUnmapIoSpace((PVOID)adt, AVD_ADT_SCAN_BYTES);
+    return selected;
+}
+
 /* --------------------------------------------------------- PMGR control */
 
 static NTSTATUS
-AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
+AvdPmgrEnableOne(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint32_t Off, _In_ BOOLEAN AllowResetFallback)
 {
-    uint32_t old = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+    uint32_t old = AvdRead32(Dev->Pmgr, Off);
     uint32_t req = apple_pmgr_set_mode_value(old, APPLE_PMGR_PS_ACTIVE);
     req &= ~(APPLE_PMGR_DEV_DISABLE | AVD_PMGR_PS_RESET | AVD_PMGR_BUSY);
 
-    AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF, req);
+    AvdWrite32(Dev->Pmgr, Off, req);
 
     for (uint32_t i = 0; i < APPLE_PMGR_POLL_TIMEOUT; ++i) {
-        uint32_t cur = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+        uint32_t cur = AvdRead32(Dev->Pmgr, Off);
         if (apple_pmgr_mode_reached(cur, APPLE_PMGR_PS_ACTIVE) &&
             (cur & AVD_PMGR_BUSY) == 0u) {
             return STATUS_SUCCESS;
@@ -306,29 +413,32 @@ AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
         KeStallExecutionProcessor(1);
     }
 
+    if (!AllowResetFallback)
+        return STATUS_IO_TIMEOUT;
+
     /* Fallback: clear BUSY latch via PS reset while off, then re-enable. */
-    uint32_t cur = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+    uint32_t cur = AvdRead32(Dev->Pmgr, Off);
     if ((cur & AVD_PMGR_BUSY) != 0u) {
         uint32_t off = (req & ~APPLE_PMGR_PS_TARGET_MASK) | APPLE_PMGR_PS_PWRGATE;
-        AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF, off);
+        AvdWrite32(Dev->Pmgr, Off, off);
         for (uint32_t i = 0; i < 2000u; ++i) {
-            cur = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+            cur = AvdRead32(Dev->Pmgr, Off);
             if (apple_pmgr_ps_actual(cur) == 0u)
                 break;
             KeStallExecutionProcessor(1);
         }
-        AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF, off | AVD_PMGR_PS_RESET);
+        AvdWrite32(Dev->Pmgr, Off, off | AVD_PMGR_PS_RESET);
         for (uint32_t i = 0; i < 2000u; ++i) {
-            cur = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+            cur = AvdRead32(Dev->Pmgr, Off);
             if ((cur & AVD_PMGR_BUSY) == 0u)
                 break;
             KeStallExecutionProcessor(1);
         }
-        AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF, off);
+        AvdWrite32(Dev->Pmgr, Off, off);
         KeStallExecutionProcessor(10);
-        AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF, req);
+        AvdWrite32(Dev->Pmgr, Off, req);
         for (uint32_t i = 0; i < APPLE_PMGR_POLL_TIMEOUT; ++i) {
-            cur = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+            cur = AvdRead32(Dev->Pmgr, Off);
             if (apple_pmgr_mode_reached(cur, APPLE_PMGR_PS_ACTIVE) &&
                 (cur & AVD_PMGR_BUSY) == 0u) {
                 return STATUS_SUCCESS;
@@ -338,6 +448,17 @@ AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
     }
 
     return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS
+AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    for (uint32_t i = 0; i < Dev->Profile->FabricParentCount; ++i) {
+        NTSTATUS st = AvdPmgrEnableOne(Dev, Dev->Profile->FabricParentOff[i], FALSE);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    return AvdPmgrEnableOne(Dev, Dev->Profile->AvdSysOff, TRUE);
 }
 
 /* --------------------------------------------------------- IOVA allocator */
@@ -929,9 +1050,14 @@ AvdFirmwareBootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     /* Clear stale AVQ1 magic before reloading CM3 code. */
     AvdWrite32(Dev->Sram, AVDQ_INFO, 0u);
 
-    /* Copy MIT avd-fw-v5-t2.bin into CM3 code SRAM using 32-bit writes. */
-    for (uint32_t i = 0; i < APPLE_AVD_FW_V5_T2_WORDS; ++i) {
-        AvdWrite32(Dev->Code, i * 4u, g_AppleAvdFwV5T2[i]);
+    /* Copy MIT CM3 queue firmware into code SRAM using 32-bit writes,
+     * clamped to the mapped code aperture size. */
+    uint32_t copyWords = Dev->Profile->FwWordCount;
+    uint32_t maxCodeWords = Dev->Profile->CodeSize / 4u;
+    if (copyWords > maxCodeWords)
+        copyWords = maxCodeWords;
+    for (uint32_t i = 0; i < copyWords; ++i) {
+        AvdWrite32(Dev->Code, i * 4u, Dev->Profile->FwWords[i]);
     }
     KeMemoryBarrier();
 
@@ -979,7 +1105,7 @@ AvdFirmwareBootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 
     if (info[0] != AVDQ_MAGIC || info[1] != AVDQ_VERSION ||
         info[2] != AVDQ_COUNT || info[3] != AVDQ_DESC_BYTES ||
-        info[4] != AVD_QFW_EXPECTED_APERTURE || info[5] != AVDQ_RING_OFFSET ||
+        info[4] != Dev->Profile->ExpectedAperture || info[5] != AVDQ_RING_OFFSET ||
         (info[11] & AVDQ_FEAT_SRAM_RING) == 0u ||
         (info[11] & AVDQ_FEAT_MULTI_KICK) == 0u ||
         info[13] < 1024u || (info[12] & 3u) != 0u ||
@@ -1015,14 +1141,15 @@ AvdFirmwareBootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 static NTSTATUS
 AvdPmgrResetSafe(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    uint32_t reg = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+    uint32_t sysOff = Dev->Profile->AvdSysOff;
+    uint32_t reg = AvdRead32(Dev->Pmgr, sysOff);
     reg &= ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED | AVD_PMGR_BUSY);
 
     /* Step 1: Quiesce via DEV_DISABLE alone, then wait for !BUSY (Linux pmgr-pwrstate.c). */
-    AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF, reg | APPLE_PMGR_DEV_DISABLE);
+    AvdWrite32(Dev->Pmgr, sysOff, reg | APPLE_PMGR_DEV_DISABLE);
     BOOLEAN quiesced = FALSE;
     for (uint32_t i = 0; i < APPLE_PMGR_POLL_TIMEOUT; ++i) {
-        uint32_t cur = AvdRead32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF);
+        uint32_t cur = AvdRead32(Dev->Pmgr, sysOff);
         if ((cur & AVD_PMGR_BUSY) == 0u) {
             quiesced = TRUE;
             break;
@@ -1035,16 +1162,16 @@ AvdPmgrResetSafe(_Inout_ AVD_DEVICE_STATE *Dev)
     }
 
     /* Step 2: Assert RESET while DEV_DISABLE is held. */
-    AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF,
+    AvdWrite32(Dev->Pmgr, sysOff,
                reg | APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_RESET);
     KeStallExecutionProcessor(50);
 
     /* Step 3: Deassert RESET, then DEV_DISABLE. */
-    AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF,
+    AvdWrite32(Dev->Pmgr, sysOff,
                (reg | APPLE_PMGR_DEV_DISABLE) & ~APPLE_PMGR_RESET);
     KeStallExecutionProcessor(20);
 
-    AvdWrite32(Dev->Pmgr, AVD_PMGR_PS_AVD_SYS_OFF,
+    AvdWrite32(Dev->Pmgr, sysOff,
                reg & ~(APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_RESET));
     KeStallExecutionProcessor(20);
     return STATUS_SUCCESS;
@@ -1284,7 +1411,7 @@ AvdSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
     (void)AvdRead32(Dev->Sram, descOff + D_STATE);
 
     /* Ring CM3 doorbell with descriptor aperture address. */
-    AvdWrite32(Dev->Mbox, AVD_REG_MBOX0_SEND, AVD_QFW_EXPECTED_APERTURE + descOff);
+    AvdWrite32(Dev->Mbox, AVD_REG_MBOX0_SEND, Dev->Profile->ExpectedAperture + descOff);
 
     /* Stream instruction words into SRAM ring while CM3 feeds VP FIFO. */
     NTSTATUS streamSt = AvdQfwStreamWordsLocked(Dev, In->Words, In->ProgWords);
@@ -1701,7 +1828,7 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         out->AbiVersion = 1u;
         out->HwVersion = g_Avd.HwVersion;
         out->Capabilities = g_Avd.Capabilities;
-        out->Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128;
+        out->Quirks = g_Avd.Profile ? g_Avd.Profile->Quirks : 0u;
         out->QfwActive = g_Avd.QfwActive;
         out->FifoSlots = g_Avd.FifoSlots;
         out->MultiVp = g_Avd.MultiVp;
@@ -1828,12 +1955,15 @@ AvdMapMmio(_In_ uint64_t Phys, _In_ SIZE_T Size)
 static void
 AvdUnmapAllMmio(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    if (Dev->Ctrl) { MmUnmapIoSpace(Dev->Ctrl, AVD_CTRL_MAP_SIZE); Dev->Ctrl = NULL; }
-    if (Dev->Mbox) { MmUnmapIoSpace(Dev->Mbox, AVD_MBOX_MAP_SIZE); Dev->Mbox = NULL; }
-    if (Dev->Sram) { MmUnmapIoSpace(Dev->Sram, AVD_SRAM_MAP_SIZE); Dev->Sram = NULL; }
-    if (Dev->Code) { MmUnmapIoSpace(Dev->Code, AVD_CODE_MAP_SIZE); Dev->Code = NULL; }
-    if (Dev->Dart) { MmUnmapIoSpace(Dev->Dart, AVD_DART_MAP_SIZE); Dev->Dart = NULL; }
-    if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, AVD_PMGR_MAP_SIZE); Dev->Pmgr = NULL; }
+    const AVD_SOC_PROFILE *p = Dev->Profile;
+    if (!p)
+        return;
+    if (Dev->Ctrl) { MmUnmapIoSpace(Dev->Ctrl, p->CtrlSize); Dev->Ctrl = NULL; }
+    if (Dev->Mbox) { MmUnmapIoSpace(Dev->Mbox, p->MboxSize); Dev->Mbox = NULL; }
+    if (Dev->Sram) { MmUnmapIoSpace(Dev->Sram, p->SramSize); Dev->Sram = NULL; }
+    if (Dev->Code) { MmUnmapIoSpace(Dev->Code, p->CodeSize); Dev->Code = NULL; }
+    if (Dev->Dart) { MmUnmapIoSpace(Dev->Dart, p->DartSize); Dev->Dart = NULL; }
+    if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, p->PmgrSize); Dev->Pmgr = NULL; }
 }
 
 static VOID
@@ -1872,13 +2002,15 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ExInitializeFastMutex(&g_Avd.HwLock);
     ExInitializeFastMutex(&g_Avd.DartLock);
 
-    /* Map MMIO apertures for T8142 PMGR, dart-avd, and AVD. */
-    g_Avd.Pmgr = (PUCHAR)AvdMapMmio(AVD_PMGR_BASE_PHYS, AVD_PMGR_MAP_SIZE);
-    g_Avd.Dart = (PUCHAR)AvdMapMmio(AVD_DART_BASE_PHYS, AVD_DART_MAP_SIZE);
-    g_Avd.Code = (PUCHAR)AvdMapMmio(AVD_CODE_BASE_PHYS, AVD_CODE_MAP_SIZE);
-    g_Avd.Sram = (PUCHAR)AvdMapMmio(AVD_SRAM_BASE_PHYS, AVD_SRAM_MAP_SIZE);
-    g_Avd.Mbox = (PUCHAR)AvdMapMmio(AVD_MBOX_BASE_PHYS, AVD_MBOX_MAP_SIZE);
-    g_Avd.Ctrl = (PUCHAR)AvdMapMmio(AVD_CTRL_BASE_PHYS, AVD_CTRL_MAP_SIZE);
+    g_Avd.Profile = AvdSelectProfileFromAdt();
+
+    /* Map MMIO apertures for the detected SoC's PMGR, dart-avd, and AVD. */
+    g_Avd.Pmgr = (PUCHAR)AvdMapMmio(g_Avd.Profile->PmgrBase, g_Avd.Profile->PmgrSize);
+    g_Avd.Dart = (PUCHAR)AvdMapMmio(g_Avd.Profile->DartBase, g_Avd.Profile->DartSize);
+    g_Avd.Code = (PUCHAR)AvdMapMmio(g_Avd.Profile->CodeBase, g_Avd.Profile->CodeSize);
+    g_Avd.Sram = (PUCHAR)AvdMapMmio(g_Avd.Profile->SramBase, g_Avd.Profile->SramSize);
+    g_Avd.Mbox = (PUCHAR)AvdMapMmio(g_Avd.Profile->MboxBase, g_Avd.Profile->MboxSize);
+    g_Avd.Ctrl = (PUCHAR)AvdMapMmio(g_Avd.Profile->CtrlBase, g_Avd.Profile->CtrlSize);
     if (!g_Avd.Pmgr || !g_Avd.Dart || !g_Avd.Code || !g_Avd.Sram || !g_Avd.Mbox || !g_Avd.Ctrl) {
         AvdUnmapAllMmio(&g_Avd);
         return STATUS_INSUFFICIENT_RESOURCES;

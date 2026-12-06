@@ -66,6 +66,7 @@ int main(int argc, char **argv)
     uint32_t width = 1920, height = 1080, fps = 60, bitrate = 8000000, frames = 60, gop = 60;
     uint32_t rc_mode = APPLE_AVE_RC_VBR;
     const char *out_path = NULL;
+    const char *dev_path = APPLE_AVE_USER_PATH;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--caps-only") == 0) caps_only = 1;
@@ -81,6 +82,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--gop") == 0 && i + 1 < argc) gop = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+        else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) dev_path = argv[++i];
         else if (strcmp(argv[i], "--devid") == 0 && i + 1 < argc) {
             unsigned a = 0, b = 0;
             if (sscanf(argv[++i], "%u:%u", &a, &b) == 2) {
@@ -91,11 +93,11 @@ int main(int argc, char **argv)
         }
     }
 
-    HANDLE h = CreateFileA(APPLE_AVE_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(dev_path, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "FAIL: CreateFile(%s) gle=%lu\n", APPLE_AVE_USER_PATH, GetLastError());
+        fprintf(stderr, "FAIL: CreateFile(%s) gle=%lu\n", dev_path, GetLastError());
         return 1;
     }
 
