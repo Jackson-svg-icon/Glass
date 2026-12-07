@@ -48,9 +48,12 @@ typedef struct _APPLE_KBL_BRIGHTNESS {
 } APPLE_KBL_BRIGHTNESS;
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
-#define APPLE_SMCGPIO_DIAG_VERSION  3u
-#define APPLE_SMCGPIO_DIAG_READ_KEY 2u
-#define APPLE_SMCGPIO_DIAG_MAX_READ 32u
+#define APPLE_SMCGPIO_DIAG_VERSION          3u
+#define APPLE_SMCGPIO_DIAG_READ_KEY         2u
+#define APPLE_SMCGPIO_DIAG_SET_FAN_TARGET   4u
+#define APPLE_SMCGPIO_DIAG_SET_FAN_AUTO     5u
+#define APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT 7u
+#define APPLE_SMCGPIO_DIAG_MAX_READ         32u
 
 typedef struct _APPLE_SMCGPIO_DIAG_IN {
     UINT32 Version;
@@ -85,6 +88,13 @@ typedef struct _APPLE_SMCGPIO_DIAG_OUT {
 #define ID_BTN_KBL_50    1012
 #define ID_BTN_KBL_75    1013
 #define ID_BTN_KBL_100   1014
+#define ID_BTN_FAN_AUTO  1020
+#define ID_BTN_FAN_2500  1021
+#define ID_BTN_FAN_4000  1022
+#define ID_BTN_FAN_6000  1023
+#define ID_BTN_FAN_MAX   1024
+#define ID_BTN_CHG_80    1030
+#define ID_BTN_CHG_100   1031
 #define ID_TIMER_POLL    2001
 #define WM_TRAYICON      (WM_APP + 1)
 #define ID_TRAY_SHOW     3001
@@ -127,16 +137,26 @@ typedef struct _TELEMETRY_SNAPSHOT {
 
     BOOL  SmcOk;
     float TDie;      /* TVD0 */
-    float TPcore;    /* Tp00 */
-    float TEcore;    /* Te04 */
-    float TGpu;      /* Tg04 */
-    float TAgx;      /* Ta00 */
-    float TSkinL;    /* Ts0P */
-    float TSkinR;    /* Ts1P */
+    float TPcore;    /* TVDP / Tp05 / Tp00 */
+    float TEcore;    /* TVDE / Te07 / Te04 */
+    float TGpu;      /* TVDG / Tg07 / Tg04 */
+    float TAgx;      /* Ta0O / Ta00 */
+    float TSkinL;    /* TVS0 / Ts0P */
+    float TSkinR;    /* TVS1 / Ts1P */
     float TBatt;     /* TB0T */
-    float TSsd;      /* TH0T */
+    float TSsd;      /* TH0x / TH0A / TH0T */
     float PowerSysW; /* PSTR */
     float PowerDcW;  /* PDTR */
+
+    BOOL  HasFan;    /* FNum >= 1 (MacBook Pro J804 M6) */
+    float FanRpm;    /* F0Ac */
+    float FanTarget; /* F0Tg */
+    float FanMin;    /* F0Mn */
+    float FanMax;    /* F0Mx */
+    UINT8 FanMode;   /* F0Md: 0=Auto, 1=Manual */
+
+    BOOL  ChargeLimOk;
+    UINT8 ChargeLim80; /* CHWA: 1=80%, 0=100% */
 
     BOOL  CpuOk;
     APPLE_CPUFREQ_PEP_STATUS Cpu;
@@ -239,16 +259,24 @@ KblSet(UINT32 Val)
 }
 
 static BOOL
-SmcReadFloat(const char Key[4], float *OutVal)
+SmcEnsureOpen(void)
+{
+    if (gSmcHandle != INVALID_HANDLE_VALUE)
+        return TRUE;
+    gSmcHandle = OpenFirstDeviceInterface(&kSmcGuid, GENERIC_READ | GENERIC_WRITE);
+    if (gSmcHandle == INVALID_HANDLE_VALUE)
+        gSmcHandle = OpenFirstDeviceInterface(&kSmcGuid, GENERIC_READ);
+    return gSmcHandle != INVALID_HANDLE_VALUE;
+}
+
+static BOOL
+SmcReadKeyRaw(const char Key[4], UINT32 Size, UCHAR *OutData, UINT32 *OutSize)
 {
     APPLE_SMCGPIO_DIAG_IN inBuf;
     APPLE_SMCGPIO_DIAG_OUT outBuf;
     DWORD ret = 0;
-    float v = 0.0f;
 
-    if (gSmcHandle == INVALID_HANDLE_VALUE)
-        gSmcHandle = OpenFirstDeviceInterface(&kSmcGuid, GENERIC_READ | GENERIC_WRITE);
-    if (gSmcHandle == INVALID_HANDLE_VALUE)
+    if (!SmcEnsureOpen())
         return FALSE;
 
     ZeroMemory(&inBuf, sizeof(inBuf));
@@ -256,30 +284,132 @@ SmcReadFloat(const char Key[4], float *OutVal)
     inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
     inBuf.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
     memcpy(inBuf.Key, Key, 4);
-    inBuf.Size = 4u;
+    inBuf.Size = Size;
 
     if (!DeviceIoControl(
             gSmcHandle, IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
             &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL)) {
-        CloseHandle(gSmcHandle);
-        gSmcHandle = INVALID_HANDLE_VALUE;
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NOT_FOUND &&
+            err != ERROR_NOT_SUPPORTED && err != ERROR_INVALID_PARAMETER) {
+            CloseHandle(gSmcHandle);
+            gSmcHandle = INVALID_HANDLE_VALUE;
+        }
         return FALSE;
     }
-    if (outBuf.Size < 4u)
+    if (outBuf.Size < Size || outBuf.Size > APPLE_SMCGPIO_DIAG_MAX_READ)
         return FALSE;
-    memcpy(&v, outBuf.Data, 4);
+    memcpy(OutData, outBuf.Data, Size);
+    if (OutSize != NULL)
+        *OutSize = outBuf.Size;
+    return TRUE;
+}
+
+static BOOL
+SmcReadFloat(const char Key[4], float *OutVal)
+{
+    UCHAR raw[4];
+    float v = 0.0f;
+    if (!SmcReadKeyRaw(Key, 4u, raw, NULL))
+        return FALSE;
+    memcpy(&v, raw, 4);
     if (!isfinite(v))
         return FALSE;
     *OutVal = v;
     return TRUE;
 }
 
+static BOOL
+SmcReadFloatAny(const char *const *Keys, size_t Count, float *OutVal)
+{
+    size_t i;
+    for (i = 0; i < Count; i++) {
+        if (SmcReadFloat(Keys[i], OutVal))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL
+SmcReadU8(const char Key[4], UINT8 *OutVal)
+{
+    return SmcReadKeyRaw(Key, 1u, OutVal, NULL);
+}
+
+static BOOL
+SmcSetFanAuto(UINT32 FanIndex)
+{
+    APPLE_SMCGPIO_DIAG_IN inBuf;
+    APPLE_SMCGPIO_DIAG_OUT outBuf;
+    DWORD ret = 0;
+
+    if (!SmcEnsureOpen())
+        return FALSE;
+    ZeroMemory(&inBuf, sizeof(inBuf));
+    ZeroMemory(&outBuf, sizeof(outBuf));
+    inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    inBuf.Function = APPLE_SMCGPIO_DIAG_SET_FAN_AUTO;
+    inBuf.FanIndex = FanIndex;
+    return DeviceIoControl(
+        gSmcHandle, IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
+        &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL);
+}
+
+static BOOL
+SmcSetFanTarget(UINT32 FanIndex, float Rpm)
+{
+    APPLE_SMCGPIO_DIAG_IN inBuf;
+    APPLE_SMCGPIO_DIAG_OUT outBuf;
+    DWORD ret = 0;
+    UINT32 bits = 0;
+
+    if (!SmcEnsureOpen())
+        return FALSE;
+    memcpy(&bits, &Rpm, 4);
+    ZeroMemory(&inBuf, sizeof(inBuf));
+    ZeroMemory(&outBuf, sizeof(outBuf));
+    inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    inBuf.Function = APPLE_SMCGPIO_DIAG_SET_FAN_TARGET;
+    inBuf.FanIndex = FanIndex;
+    inBuf.TargetRpmBits = bits;
+    return DeviceIoControl(
+        gSmcHandle, IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
+        &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL);
+}
+
+static BOOL
+SmcSetChargeLimit(UINT32 Percent)
+{
+    APPLE_SMCGPIO_DIAG_IN inBuf;
+    APPLE_SMCGPIO_DIAG_OUT outBuf;
+    DWORD ret = 0;
+
+    if (!SmcEnsureOpen())
+        return FALSE;
+    ZeroMemory(&inBuf, sizeof(inBuf));
+    ZeroMemory(&outBuf, sizeof(outBuf));
+    inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    inBuf.Function = APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT;
+    inBuf.Size = Percent;
+    return DeviceIoControl(
+        gSmcHandle, IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
+        &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL);
+}
+
 static void
 PollTelemetry(void)
 {
+    static const char *const kPcoreKeys[] = { "TVDP", "Tp05", "Tp00" };
+    static const char *const kEcoreKeys[] = { "TVDE", "Te07", "Te04" };
+    static const char *const kGpuKeys[]   = { "TVDG", "Tg07", "Tg04" };
+    static const char *const kAgxKeys[]   = { "Ta0O", "Ta00" };
+    static const char *const kSkinLKeys[] = { "TVS0", "Ts0P" };
+    static const char *const kSkinRKeys[] = { "TVS1", "Ts1P" };
+    static const char *const kSsdKeys[]   = { "TH0x", "TH0A", "TH0T" };
     SYSTEM_POWER_STATUS sps;
     DWORD ret = 0;
     UINT32 kVal = 0, kMax = 255u;
+    UINT8 fnum = 0, fmode = 0, chwa = 0;
 
     gSnap.KblOk = KblGet(&kVal, &kMax);
     if (gSnap.KblOk) {
@@ -295,16 +425,30 @@ PollTelemetry(void)
 
     gSnap.SmcOk = SmcReadFloat("TVD0", &gSnap.TDie);
     if (gSnap.SmcOk) {
-        (void)SmcReadFloat("Tp00", &gSnap.TPcore);
-        (void)SmcReadFloat("Te04", &gSnap.TEcore);
-        (void)SmcReadFloat("Tg04", &gSnap.TGpu);
-        (void)SmcReadFloat("Ta00", &gSnap.TAgx);
-        (void)SmcReadFloat("Ts0P", &gSnap.TSkinL);
-        (void)SmcReadFloat("Ts1P", &gSnap.TSkinR);
+        (void)SmcReadFloatAny(kPcoreKeys, 3, &gSnap.TPcore);
+        (void)SmcReadFloatAny(kEcoreKeys, 3, &gSnap.TEcore);
+        (void)SmcReadFloatAny(kGpuKeys,   3, &gSnap.TGpu);
+        (void)SmcReadFloatAny(kAgxKeys,   2, &gSnap.TAgx);
+        (void)SmcReadFloatAny(kSkinLKeys, 2, &gSnap.TSkinL);
+        (void)SmcReadFloatAny(kSkinRKeys, 2, &gSnap.TSkinR);
         (void)SmcReadFloat("TB0T", &gSnap.TBatt);
-        (void)SmcReadFloat("TH0T", &gSnap.TSsd);
+        (void)SmcReadFloatAny(kSsdKeys,   3, &gSnap.TSsd);
         (void)SmcReadFloat("PSTR", &gSnap.PowerSysW);
         (void)SmcReadFloat("PDTR", &gSnap.PowerDcW);
+
+        if (SmcReadU8("FNum", &fnum) && fnum >= 1u) {
+            gSnap.HasFan = TRUE;
+            (void)SmcReadFloat("F0Ac", &gSnap.FanRpm);
+            (void)SmcReadFloat("F0Tg", &gSnap.FanTarget);
+            (void)SmcReadFloat("F0Mn", &gSnap.FanMin);
+            (void)SmcReadFloat("F0Mx", &gSnap.FanMax);
+            if (SmcReadU8("F0Md", &fmode))
+                gSnap.FanMode = fmode;
+        }
+        if (SmcReadU8("CHWA", &chwa)) {
+            gSnap.ChargeLimOk = TRUE;
+            gSnap.ChargeLim80 = (chwa != 0u) ? 1u : 0u;
+        }
     }
 
     if (gCpuHandle == INVALID_HANDLE_VALUE) {
@@ -340,12 +484,15 @@ PollTelemetry(void)
     }
 
     if (gTrayAdded) {
-        if (gSnap.SmcOk) {
+        if (gSnap.SmcOk && gSnap.HasFan) {
+            swprintf(gNid.szTip, 128, L"Aurora Control M6 | Die %.1f\x00B0C | Fan %.0f RPM | %.1fW",
+                     gSnap.TDie, gSnap.FanRpm, gSnap.PowerSysW);
+        } else if (gSnap.SmcOk) {
             swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | %.1fW | KBL %u%%",
                      gSnap.TDie, gSnap.PowerSysW,
                      gSnap.KblOk ? ((gSnap.KblVal * 100u + 127u) / gSnap.KblMax) : 0u);
         } else {
-            wcscpy(gNid.szTip, L"Aurora Control (Apple M5)");
+            wcscpy(gNid.szTip, L"Aurora Control (Apple Silicon)");
         }
         Shell_NotifyIconW(NIM_MODIFY, &gNid);
     }
@@ -421,7 +568,11 @@ PaintWindow(HWND hwnd, HDC hdc)
 
         SelectObject(hdc, gFontBody);
         SetTextColor(hdc, CLR_MUTED);
-        if (gSnap.BattPct >= 0) {
+        if (gSnap.BattPct >= 0 && gSnap.HasFan) {
+            swprintf(buf, 160, L"Apple Silicon  |  Battery %d%% (%ls)  |  %.1f W  |  Fan %.0f RPM",
+                     gSnap.BattPct, gSnap.OnAc ? L"AC" : L"Battery",
+                     gSnap.SmcOk ? gSnap.PowerSysW : 0.0f, gSnap.FanRpm);
+        } else if (gSnap.BattPct >= 0) {
             swprintf(buf, 160, L"Apple Silicon  |  Battery %d%% (%ls)  |  System %.1f W",
                      gSnap.BattPct, gSnap.OnAc ? L"AC" : L"Battery",
                      gSnap.SmcOk ? gSnap.PowerSysW : 0.0f);
@@ -449,7 +600,8 @@ PaintWindow(HWND hwnd, HDC hdc)
     }
 
     /* Card 2: Thermals & Power (y = 218, h = 186) */
-    DrawCard(hdc, pad, 218, cw, 186, L"M5 SMC THERMALS & POWER (FANLESS)");
+    DrawCard(hdc, pad, 218, cw, 186,
+             gSnap.HasFan ? L"SMC THERMALS & POWER" : L"SMC THERMALS & POWER (FANLESS)");
     if (gSnap.SmcOk) {
         int colW = (cw - 48) / 2;
         int x1 = pad + 16;
@@ -460,29 +612,29 @@ PaintWindow(HWND hwnd, HDC hdc)
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TDie);
         DrawMetricRow(hdc, x1, y, colW, L"SoC Die (TVD0)", buf, TempColor(gSnap.TDie, 78.0f, 86.0f, 93.0f));
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TGpu);
-        DrawMetricRow(hdc, x2, y, colW, L"GPU Core (Tg04)", buf, TempColor(gSnap.TGpu, 78.0f, 86.0f, 93.0f));
+        DrawMetricRow(hdc, x2, y, colW, L"GPU Core", buf, TempColor(gSnap.TGpu, 78.0f, 86.0f, 93.0f));
         y += 28;
 
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TPcore);
-        DrawMetricRow(hdc, x1, y, colW, L"CPU P-Core (Tp00)", buf, TempColor(gSnap.TPcore, 78.0f, 86.0f, 93.0f));
+        DrawMetricRow(hdc, x1, y, colW, L"CPU P-Core", buf, TempColor(gSnap.TPcore, 78.0f, 86.0f, 93.0f));
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TEcore);
-        DrawMetricRow(hdc, x2, y, colW, L"CPU E-Core (Te04)", buf, TempColor(gSnap.TEcore, 78.0f, 86.0f, 93.0f));
+        DrawMetricRow(hdc, x2, y, colW, L"CPU E-Core", buf, TempColor(gSnap.TEcore, 78.0f, 86.0f, 93.0f));
         y += 28;
 
         swprintf(buf, 160, L"%.1f \x00B0C", maxSkin);
-        DrawMetricRow(hdc, x1, y, colW, L"Chassis Skin (Ts0P/1P)", buf, TempColor(maxSkin, 42.0f, 46.0f, 50.0f));
+        DrawMetricRow(hdc, x1, y, colW, L"Chassis Skin", buf, TempColor(maxSkin, 42.0f, 46.0f, 50.0f));
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TBatt);
         DrawMetricRow(hdc, x2, y, colW, L"Battery (TB0T)", buf, TempColor(gSnap.TBatt, 38.0f, 43.0f, 48.0f));
         y += 28;
 
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TSsd);
-        DrawMetricRow(hdc, x1, y, colW, L"NVMe SSD (TH0T)", buf, TempColor(gSnap.TSsd, 55.0f, 65.0f, 75.0f));
+        DrawMetricRow(hdc, x1, y, colW, L"NVMe SSD", buf, TempColor(gSnap.TSsd, 55.0f, 65.0f, 75.0f));
         swprintf(buf, 160, L"%.1f W", gSnap.PowerSysW);
-        DrawMetricRow(hdc, x2, y, colW, L"System Power (PSTR)", buf, TempColor(gSnap.PowerSysW, 11.0f, 15.0f, 20.0f));
+        DrawMetricRow(hdc, x2, y, colW, L"System Power (PSTR)", buf, TempColor(gSnap.PowerSysW, 18.0f, 28.0f, 40.0f));
         y += 28;
 
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TAgx);
-        DrawMetricRow(hdc, x1, y, colW, L"AGX Fabric (Ta00)", buf, TempColor(gSnap.TAgx, 78.0f, 86.0f, 93.0f));
+        DrawMetricRow(hdc, x1, y, colW, L"AGX Fabric", buf, TempColor(gSnap.TAgx, 78.0f, 86.0f, 93.0f));
         swprintf(buf, 160, L"%.1f W", gSnap.PowerDcW);
         DrawMetricRow(hdc, x2, y, colW, L"DC Rail (PDTR)", buf, CLR_TEXT);
     } else {
@@ -492,62 +644,84 @@ PaintWindow(HWND hwnd, HDC hdc)
         DrawTextW(hdc, L"AppleSmcGpio sensor interface unavailable", -1, &rm, DT_LEFT | DT_SINGLELINE);
     }
 
-    /* Card 3: CPU Clocks & Thermal Throttling (y = 416, h = 128) */
-    DrawCard(hdc, pad, 416, cw, 128, L"CPU DVFS & THERMAL PROTECTION (PEP)");
-    if (gSnap.CpuOk) {
-        static const wchar_t *kLevels[4] = {
-            L"NORMAL (Full Boost)",
-            L"WARM (Stage 1 Cap)",
-            L"HOT (Stage 2 Cap)",
-            L"CRITICAL (Stage 3 Cap)"
-        };
-        static const COLORREF kLevelClr[4] = { CLR_OK, CLR_WARN, CLR_HOT, CLR_CRIT };
-        ULONG lvl = (gSnap.Cpu.ThermalLevel < 4u) ? gSnap.Cpu.ThermalLevel : 3u;
-        int x = pad + 16;
-        int w = cw - 32;
+    /* Card 3: Fan Control & Battery Health on J804, or CPU DVFS PEP on J813 (y = 416, h = 156) */
+    if (gSnap.HasFan || !gSnap.CpuOk) {
+        DrawCard(hdc, pad, 416, cw, 156, L"COOLING FAN & BATTERY HEALTH (SMC)");
+        {
+            RECT r1 = { pad + 16, 450, pad + cw - 16, 474 };
+            RECT r2 = { pad + 16, 514, pad + 310, 538 };
+            SelectObject(hdc, gFontBody);
+            if (gSnap.HasFan) {
+                swprintf(buf, 160, L"Fan: %.0f RPM  (Target: %.0f RPM  |  Mode: %ls  |  Range %.0f-%.0f)",
+                         gSnap.FanRpm, gSnap.FanTarget,
+                         gSnap.FanMode ? L"Manual" : L"SMC Auto",
+                         gSnap.FanMin, gSnap.FanMax);
+                SetTextColor(hdc, CLR_TEXT);
+            } else {
+                wcscpy(buf, L"Fan: Hardware fan not present (fanless system)");
+                SetTextColor(hdc, CLR_MUTED);
+            }
+            DrawTextW(hdc, buf, -1, &r1, DT_LEFT | DT_SINGLELINE);
 
-        wchar_t lbl[96];
-        swprintf(lbl, 96, L"E-Cluster (%lu cores, max %lu MHz)",
-                 gSnap.Cpu.Domain[0].Members, gSnap.Cpu.Domain[0].MaxMhz);
-        swprintf(buf, 160, L"%lu MHz  (E%lu / cap E%lu)",
-                 gSnap.Cpu.Domain[0].CurrentMhz,
-                 gSnap.Cpu.Domain[0].CurrentState,
-                 gSnap.Cpu.Domain[0].ThermalMaxState);
-        DrawMetricRow(hdc, x, 452, w, lbl, buf, CLR_TEXT);
-
-        if (gSnap.Cpu.Domains >= 3u) {
-            ULONG pMhz = gSnap.Cpu.Domain[1].CurrentMhz;
-            if (gSnap.Cpu.Domain[2].CurrentMhz > pMhz)
-                pMhz = gSnap.Cpu.Domain[2].CurrentMhz;
-            swprintf(lbl, 96, L"P-Clusters (%lu+%lu cores, max %lu MHz)",
-                     gSnap.Cpu.Domain[1].Members, gSnap.Cpu.Domain[2].Members,
-                     gSnap.Cpu.Domain[1].MaxMhz);
-            swprintf(buf, 160, L"%lu MHz  (P%lu/%lu / cap P%lu)",
-                     pMhz,
-                     gSnap.Cpu.Domain[1].CurrentState,
-                     gSnap.Cpu.Domain[2].CurrentState,
-                     gSnap.Cpu.Domain[1].ThermalMaxState);
-        } else {
-            swprintf(lbl, 96, L"P-Cluster (%lu cores, max %lu MHz)",
-                     gSnap.Cpu.Domain[1].Members, gSnap.Cpu.Domain[1].MaxMhz);
-            swprintf(buf, 160, L"%lu MHz  (P%lu / cap P%lu)",
-                     gSnap.Cpu.Domain[1].CurrentMhz,
-                     gSnap.Cpu.Domain[1].CurrentState,
-                     gSnap.Cpu.Domain[1].ThermalMaxState);
+            if (gSnap.ChargeLimOk) {
+                swprintf(buf, 160, L"Battery Charge Limit: %ls",
+                         gSnap.ChargeLim80 ? L"80% (Longevity)" : L"100% (Full Charge)");
+                SetTextColor(hdc, gSnap.ChargeLim80 ? CLR_OK : CLR_TEXT);
+            } else {
+                wcscpy(buf, L"Battery Charge Limit (CHWA): Active");
+                SetTextColor(hdc, CLR_MUTED);
+            }
+            DrawTextW(hdc, buf, -1, &r2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         }
-        DrawMetricRow(hdc, x, 480, w, lbl, buf, CLR_TEXT);
-
-        swprintf(buf, 160, L"%ls  (SMC polls: %lu)",
-                 kLevels[lvl], gSnap.Cpu.SmcPolls);
-        DrawMetricRow(hdc, x, 508, w, L"Thermal Governor", buf, kLevelClr[lvl]);
     } else {
-        RECT rm = { pad + 16, 460, pad + cw - 16, 510 };
-        SelectObject(hdc, gFontBody);
-        SetTextColor(hdc, CLR_MUTED);
-        DrawTextW(hdc,
-                  L"Boot-start AppleCpuFreqPep driver not active on this boot.\n"
-                  L"It will automatically populate live E/P clocks & thermal guard after reboot.",
-                  -1, &rm, DT_LEFT | DT_WORDBREAK);
+        DrawCard(hdc, pad, 416, cw, 156, L"CPU DVFS & THERMAL PROTECTION (PEP)");
+        {
+            static const wchar_t *kLevels[4] = {
+                L"NORMAL (Full Boost)",
+                L"WARM (Stage 1 Cap)",
+                L"HOT (Stage 2 Cap)",
+                L"CRITICAL (Stage 3 Cap)"
+            };
+            static const COLORREF kLevelClr[4] = { CLR_OK, CLR_WARN, CLR_HOT, CLR_CRIT };
+            ULONG lvl = (gSnap.Cpu.ThermalLevel < 4u) ? gSnap.Cpu.ThermalLevel : 3u;
+            int x = pad + 16;
+            int w = cw - 32;
+            wchar_t lbl[96];
+
+            swprintf(lbl, 96, L"E-Cluster (%lu cores, max %lu MHz)",
+                     gSnap.Cpu.Domain[0].Members, gSnap.Cpu.Domain[0].MaxMhz);
+            swprintf(buf, 160, L"%lu MHz  (E%lu / cap E%lu)",
+                     gSnap.Cpu.Domain[0].CurrentMhz,
+                     gSnap.Cpu.Domain[0].CurrentState,
+                     gSnap.Cpu.Domain[0].ThermalMaxState);
+            DrawMetricRow(hdc, x, 452, w, lbl, buf, CLR_TEXT);
+
+            if (gSnap.Cpu.Domains >= 3u) {
+                ULONG pMhz = gSnap.Cpu.Domain[1].CurrentMhz;
+                if (gSnap.Cpu.Domain[2].CurrentMhz > pMhz)
+                    pMhz = gSnap.Cpu.Domain[2].CurrentMhz;
+                swprintf(lbl, 96, L"P-Clusters (%lu+%lu cores, max %lu MHz)",
+                         gSnap.Cpu.Domain[1].Members, gSnap.Cpu.Domain[2].Members,
+                         gSnap.Cpu.Domain[1].MaxMhz);
+                swprintf(buf, 160, L"%lu MHz  (P%lu/%lu / cap P%lu)",
+                         pMhz,
+                         gSnap.Cpu.Domain[1].CurrentState,
+                         gSnap.Cpu.Domain[2].CurrentState,
+                         gSnap.Cpu.Domain[1].ThermalMaxState);
+            } else {
+                swprintf(lbl, 96, L"P-Cluster (%lu cores, max %lu MHz)",
+                         gSnap.Cpu.Domain[1].Members, gSnap.Cpu.Domain[1].MaxMhz);
+                swprintf(buf, 160, L"%lu MHz  (P%lu / cap P%lu)",
+                         gSnap.Cpu.Domain[1].CurrentMhz,
+                         gSnap.Cpu.Domain[1].CurrentState,
+                         gSnap.Cpu.Domain[1].ThermalMaxState);
+            }
+            DrawMetricRow(hdc, x, 480, w, lbl, buf, CLR_TEXT);
+
+            swprintf(buf, 160, L"%ls  (SMC polls: %lu)",
+                     kLevels[lvl], gSnap.Cpu.SmcPolls);
+            DrawMetricRow(hdc, x, 508, w, L"Thermal Governor", buf, kLevelClr[lvl]);
+        }
     }
 }
 
@@ -606,10 +780,40 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         gNid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         gNid.uCallbackMessage = WM_TRAYICON;
         gNid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-        wcscpy(gNid.szTip, L"Aurora Control (Apple M5)");
+        wcscpy(gNid.szTip, L"Aurora Control (Apple Silicon)");
         gTrayAdded = Shell_NotifyIconW(NIM_ADD, &gNid);
 
         PollTelemetry();
+
+        if (gSnap.HasFan || !gSnap.CpuOk) {
+            static const wchar_t *kFanLabels[5] = {
+                L"Auto", L"2500", L"4000", L"6000", L"Max"
+            };
+            for (i = 0; i < 5; i++) {
+                HWND btn = CreateWindowExW(
+                    0, L"BUTTON", kFanLabels[i],
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    bx + i * (btnW + gap), 478, btnW, 28,
+                    hwnd, (HMENU)(INT_PTR)(ID_BTN_FAN_AUTO + i), NULL, NULL);
+                SendMessageW(btn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
+                if (!gSnap.HasFan) EnableWindow(btn, FALSE);
+            }
+            {
+                HWND b80 = CreateWindowExW(
+                    0, L"BUTTON", L"80% Limit",
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    pad + cw - 208, 514, 92, 28,
+                    hwnd, (HMENU)(INT_PTR)ID_BTN_CHG_80, NULL, NULL);
+                HWND b100 = CreateWindowExW(
+                    0, L"BUTTON", L"100% Full",
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    pad + cw - 108, 514, 92, 28,
+                    hwnd, (HMENU)(INT_PTR)ID_BTN_CHG_100, NULL, NULL);
+                SendMessageW(b80, WM_SETFONT, (WPARAM)gFontBody, TRUE);
+                SendMessageW(b100, WM_SETFONT, (WPARAM)gFontBody, TRUE);
+            }
+        }
+
         SetTimer(hwnd, ID_TIMER_POLL, 1000, NULL);
         return 0;
     }
@@ -636,6 +840,41 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case ID_BTN_KBL_50:  SetKblPercent(50);  return 0;
         case ID_BTN_KBL_75:  SetKblPercent(75);  return 0;
         case ID_BTN_KBL_100: SetKblPercent(100); return 0;
+        case ID_BTN_FAN_AUTO:
+            (void)SmcSetFanAuto(0u);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case ID_BTN_FAN_2500:
+            (void)SmcSetFanTarget(0u, 2500.0f);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case ID_BTN_FAN_4000:
+            (void)SmcSetFanTarget(0u, 4000.0f);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case ID_BTN_FAN_6000:
+            (void)SmcSetFanTarget(0u, 6000.0f);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case ID_BTN_FAN_MAX:
+            (void)SmcSetFanTarget(0u, gSnap.FanMax > 2000.0f ? gSnap.FanMax : 8250.0f);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case ID_BTN_CHG_80:
+            (void)SmcSetChargeLimit(80u);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case ID_BTN_CHG_100:
+            (void)SmcSetChargeLimit(100u);
+            PollTelemetry();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         case ID_TRAY_SHOW:
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -707,13 +946,15 @@ int WINAPI
 wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdShow)
 {
     WNDCLASSEXW wc;
-    RECT wr = { 0, 0, 560, 562 };
+    RECT wr = { 0, 0, 560, 592 };
     BOOL darkMode = TRUE;
+    BOOL startMinimized = FALSE;
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES };
     MSG msg;
 
     (void)hPrev;
-    (void)cmdLine;
+    if (cmdLine != NULL && (wcsstr(cmdLine, L"--tray") != NULL || wcsstr(cmdLine, L"--minimized") != NULL))
+        startMinimized = TRUE;
 
     /* Single-instance check */
     {
@@ -767,7 +1008,7 @@ wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdShow)
     /* Windows 11 dark title bar (DWMWA_USE_IMMERSIVE_DARK_MODE = 20) */
     (void)DwmSetWindowAttribute(gHwnd, 20, &darkMode, sizeof(darkMode));
 
-    ShowWindow(gHwnd, nCmdShow);
+    ShowWindow(gHwnd, startMinimized ? SW_HIDE : nCmdShow);
     UpdateWindow(gHwnd);
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
