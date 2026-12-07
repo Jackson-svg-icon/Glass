@@ -13,6 +13,7 @@ typedef struct _BUS_CONTEXT {
     CEN_PLATFORM_PROVIDER Provider; struct cen_pcie Pcie;
     PUCHAR Mapped[5],Bars[3]; SIZE_T BarLengths[3];
     PUCHAR Firmware; ULONG FirmwareLength; UCHAR FirmwareHash[32];
+    ULONG BoardId;
     BOOLEAN InitialDrain,ColdAdmitted,Closing,ResourcesHeld;
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
@@ -203,30 +204,34 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
 }
 static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     DECLARE_CONST_UNICODE_STRING(name,L"FirmwareSha256");
-    static const PCWSTR j813Paths[2]={
-        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j813-ftab.bin",
-        L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",
+    /* Each FTAB is board-specific; the file found decides the ROM board word. */
+    typedef struct { PCWSTR Path; ULONG BoardId; } FTAB_PATH;
+    static const FTAB_PATH j813Paths[3]={
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j815-ftab.bin",0x26},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j813-ftab.bin",0x24},
+        {L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",0x24},
     };
-    static const PCWSTR j804Paths[3]={
-        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j804-ftab.bin",
-        L"\\SystemRoot\\System32\\drivers\\j804-ftab-ticket.bin",
-        L"\\SystemRoot\\System32\\drivers\\j804-ftab.bin",
+    static const FTAB_PATH j804Paths[3]={
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j804-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\j804-ftab-ticket.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\j804-ftab.bin",0x22},
     };
-    const PCWSTR *paths=b->Pcie.t8152?j804Paths:j813Paths;
+    const FTAB_PATH *paths=b->Pcie.t8152?j804Paths:j813Paths;
     ULONG pathCount=b->Pcie.t8152?RTL_NUMBER_OF(j804Paths):RTL_NUMBER_OF(j813Paths);
     WDFKEY key;ULONG length=0,type=0,i;HANDLE file=NULL;
     IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;NTSTATUS status=STATUS_OBJECT_NAME_NOT_FOUND;
+    b->BoardId=b->Pcie.t8152?0x22:0x24;
     status=WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ,WDF_NO_OBJECT_ATTRIBUTES,&key);
     if(!NT_SUCCESS(status))return status;
     status=WdfRegistryQueryValue(key,&name,sizeof(b->FirmwareHash),b->FirmwareHash,&length,&type);WdfRegistryClose(key);
     if(!NT_SUCCESS(status) || type!=REG_BINARY || length!=32)return STATUS_INVALID_IMAGE_HASH;
     for(i=0;i<pathCount;i++) {
         UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;
-        RtlInitUnicodeString(&path,paths[i]);
+        RtlInitUnicodeString(&path,paths[i].Path);
         InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
         status=ZwCreateFile(&file,FILE_READ_DATA|SYNCHRONIZE,&attributes,&io,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
             FILE_OPEN,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT,NULL,0);
-        if(NT_SUCCESS(status))break;
+        if(NT_SUCCESS(status)){b->BoardId=paths[i].BoardId;break;}
     }
     if(!NT_SUCCESS(status))return status;
     status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);
@@ -475,6 +480,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     b->Pcie.t8152=isJ804?1u:0u;
     if(isJ804){config.chip=0x8152;config.board=0x22;}
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
+    config.board=b->BoardId;
     for(i=0;i<5;i++) {PHYSICAL_ADDRESS pa;pa.QuadPart=bases[i];b->Mapped[i]=MmMapIoSpaceEx(pa,Sizes[i],PAGE_READWRITE|PAGE_NOCACHE);
         if(!b->Mapped[i]){Unmap(b);return STATUS_INSUFFICIENT_RESOURCES;}}
     b->ResourcesHeld=TRUE;
