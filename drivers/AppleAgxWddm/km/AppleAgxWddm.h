@@ -4277,6 +4277,15 @@ typedef struct _AGXW_ADAPTER {
     PVOID DisplayFlipThread;
     /* Pure UMA reporting-only dedicated VRAM size (default 512 MiB, zero RAM). */
     SIZE_T UmaDedicatedVramSize;
+    /* 0.1.879.0 (J815): AGXW_VAPROT_SINGLE_PAGE updates that are not a fill
+     * (writable, non-repeating, mixed or 64 KiB source PTEs) and passed the
+     * ordinary allocation-range check, so they were encoded as an ordinary
+     * map instead of dropped. First one's SP_* detail, entry count and VA. */
+    volatile LONG PagingSinglePageFallbacks;
+    LONG PagingSinglePageFallbackFirstDetail;
+    LONG PagingSinglePageFallbackFirstCount;
+    LONG PagingSinglePageFallbackReserved;
+    LONG64 PagingSinglePageFallbackFirstVa;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4694,7 +4703,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
  *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bef8u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bf10u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
