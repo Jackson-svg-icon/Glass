@@ -53,7 +53,12 @@ Provider = %ProviderName%
 ;          support (ASC 0x30C600000/0x74000, SRAM 0x30DE00000/0x120000,
 ;          mailbox page 0x30C710000/0x4000 +0x80) with AP-power ACK ordering,
 ;          while preserving legacy 2-window J414s/J813/J516c behavior.
-DriverVer = 12/05/2026,0.7.2.0
+; 0.7.3.0: Parameters\ReleaseResetPinsAtStart (pin mask, default absent =
+;          nothing) drives the named allow-listed reset lines deasserted once
+;          the SMC session is up; plain DWORD AppleSmcGpioPinDiag* values in
+;          the driver key count GpioClx connects/disconnects and record the
+;          last connect refusal.
+DriverVer = 12/07/2026,0.7.3.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

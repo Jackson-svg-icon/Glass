@@ -531,6 +531,119 @@ AppleSmcGpioReleaseController(
     return STATUS_SUCCESS;
 }
 
+/*
+ * Plain DWORD diagnostics next to the binary record, readable with reg.exe
+ * from a job script: how many connects GpioClx delivered, the last refusal
+ * this miniport returned to one, and the reset-release-at-start outcome.
+ */
+static VOID
+AppleSmcGpioPublishPinDiag(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    static const PCWSTR names[] = {
+        L"AppleSmcGpioPinDiagConnectCalls",
+        L"AppleSmcGpioPinDiagDisconnectCalls",
+        L"AppleSmcGpioPinDiagLastConnectRefusal",
+        L"AppleSmcGpioPinDiagReleaseMask",
+        L"AppleSmcGpioPinDiagReleaseStatus",
+        L"AppleSmcGpioPinDiagPinWrites",
+    };
+    ULONG values[RTL_NUMBER_OF(names)];
+    WDFKEY key;
+    ULONG index;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (Context->Device == NULL)
+        return;
+    values[0] = Context->ConnectCalls;
+    values[1] = Context->DisconnectCalls;
+    values[2] = (ULONG)Context->LastConnectRefusal;
+    values[3] = Context->ReleaseAtStartMask;
+    values[4] = (ULONG)Context->ReleaseAtStartStatus;
+    values[5] = Context->PinWrites;
+    status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
+                                      KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
+                                      &key);
+    if (!NT_SUCCESS(status))
+        return;
+    for (index = 0; index < RTL_NUMBER_OF(names); index++) {
+        UNICODE_STRING name;
+
+        RtlInitUnicodeString(&name, names[index]);
+        (void)WdfRegistryAssignULong(key, &name, values[index]);
+    }
+    WdfRegistryClose(key);
+}
+
+/*
+ * Drive the reset lines named by Parameters\ReleaseResetPinsAtStart (a pin
+ * mask, bits 0..31, absent = 0 = nothing) to their deasserted level (1: the
+ * MTP reset lines are active-low) once the SMC session is up.
+ *
+ * Why: AppleMtpHid's own IOCTL_GPIO_WRITE_PINS through the resource hub is
+ * refused before it reaches this miniport (boot 21: GpioStatus 0xC0000182,
+ * no connect or write ever recorded here), so after an OS that left the
+ * multitouch AFE in reset the sensor never comes up, while a warm Windows
+ * reboot (line already released) works.  Releasing the line here reproduces
+ * the warm state before the MTP firmware upload.  Pins outside the allow-list
+ * are never touched.  Caller holds AppleSmcGpioHwLock, session is up.
+ */
+static VOID
+AppleSmcGpioReleaseResetPinsAtStart(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"ReleaseResetPinsAtStart");
+    WDFKEY key;
+    ULONG mask = 0;
+    ULONG pin;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &mask)))
+            mask = 0;
+        WdfRegistryClose(key);
+    }
+    Context->ReleaseAtStartMask = mask;
+    Context->ReleaseAtStartStatus = STATUS_SUCCESS;
+    if (mask == 0)
+        return;
+
+    for (pin = 0; pin < 32u; pin++) {
+        uint32_t smcKey;
+
+        if ((mask & (1UL << pin)) == 0)
+            continue;
+        if (!ntasi_smcgpio_pin_allowed(pin) ||
+            ntasi_smcgpio_key_for_pin(pin, &smcKey) != NTASI_SMCGPIO_OK) {
+            Context->ReleaseAtStartStatus = STATUS_INVALID_PARAMETER;
+            continue;
+        }
+        status = AppleSmcHwWriteU32(&Context->Hw, smcKey,
+                                    ntasi_smcgpio_output_command(true));
+        SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL
+                                       : DPFLTR_ERROR_LEVEL,
+                    "release-at-start pin %lu key %08lX (%08lX)\n",
+                    pin, smcKey, (ULONG)status);
+        if (!NT_SUCCESS(status)) {
+            Context->ReleaseAtStartStatus = status;
+            continue;
+        }
+        if (Context->PinWrites != MAXULONG)
+            Context->PinWrites++;
+        Context->StartTelemetry.flags |=
+            APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_WRITTEN;
+        AppleSmcGpioStageReached(Context, APPLE_SMC_GPIO_STAGE_PIN_WRITTEN);
+    }
+}
+
 NTSTATUS
 AppleSmcGpioStartController(
     PVOID Context,
@@ -569,9 +682,11 @@ AppleSmcGpioStartController(
         SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "SMC session up, shmem %llx\n",
                     context->Hw.Session.shmem_address);
         AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_SESSION_UP);
+        AppleSmcGpioReleaseResetPinsAtStart(context);
     }
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioPublishTelemetry(context, TRUE);
+    AppleSmcGpioPublishPinDiag(context);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
 
     if (NT_SUCCESS(status))
@@ -725,26 +840,45 @@ AppleSmcGpioConnectIoPins(
     USHORT index;
     NTSTATUS status;
 
-    if (ConnectParameters->BankId != 0)
-        return STATUS_INVALID_PARAMETER;
-    if (ConnectParameters->ConnectMode != ConnectModeOutput) {
+    NTSTATUS refusal = STATUS_SUCCESS;
+
+    if (ConnectParameters->BankId != 0) {
+        refusal = STATUS_INVALID_PARAMETER;
+    } else if (ConnectParameters->ConnectMode != ConnectModeOutput) {
         /* Output-only controller: the reset lines are never inputs. */
         SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
                     "refusing non-output connect mode %d\n",
                     (int)ConnectParameters->ConnectMode);
-        return STATUS_NOT_SUPPORTED;
+        refusal = STATUS_NOT_SUPPORTED;
+    } else if (ConnectParameters->PullConfiguration !=
+                   GPIO_PIN_PULL_CONFIGURATION_DEFAULT &&
+               ConnectParameters->PullConfiguration !=
+                   GPIO_PIN_PULL_CONFIGURATION_NONE) {
+        /* The SMC applies no host-visible pull configuration; only the
+         * ACPI PullNone/PullDefault encodings are acceptable. */
+        refusal = STATUS_NOT_SUPPORTED;
+    } else if (ConnectParameters->PinCount == 0) {
+        refusal = STATUS_INVALID_PARAMETER;
     }
-    /* The SMC applies no host-visible pull configuration; only the ACPI
-     * PullNone/PullDefault encodings are acceptable. */
-    if (ConnectParameters->PullConfiguration !=
-            GPIO_PIN_PULL_CONFIGURATION_DEFAULT &&
-        ConnectParameters->PullConfiguration !=
-            GPIO_PIN_PULL_CONFIGURATION_NONE)
-        return STATUS_NOT_SUPPORTED;
-    if (ConnectParameters->PinCount == 0)
-        return STATUS_INVALID_PARAMETER;
 
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    if (context->ConnectCalls != MAXULONG)
+        context->ConnectCalls++;
+    if (!NT_SUCCESS(refusal)) {
+        /* Seen, with the mode/pull that GpioClx handed over, instead of a
+         * silent return nobody can find after the fact. */
+        context->LastConnectRefusal =
+            (NTSTATUS)(((ULONG)refusal & 0xFFFF0000UL) |
+                       (((ULONG)ConnectParameters->ConnectMode & 0xFFUL)
+                        << 8) |
+                       ((ULONG)ConnectParameters->PullConfiguration &
+                        0xFFUL));
+        context->StartTelemetry.last_connect_status = (int32_t)refusal;
+        AppleSmcGpioPublishTelemetry(context, TRUE);
+        AppleSmcGpioPublishPinDiag(context);
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        return refusal;
+    }
     for (index = 0; index < ConnectParameters->PinCount; index++) {
         PIN_NUMBER pin = ConnectParameters->PinNumberTable[index];
 
@@ -758,7 +892,9 @@ AppleSmcGpioConnectIoPins(
                 (int32_t)STATUS_INVALID_PARAMETER;
             context->StartTelemetry.terminal_status =
                 (int32_t)STATUS_INVALID_PARAMETER;
+            context->LastConnectRefusal = STATUS_INVALID_PARAMETER;
             AppleSmcGpioPublishTelemetry(context, TRUE);
+            AppleSmcGpioPublishPinDiag(context);
             WdfWaitLockRelease(AppleSmcGpioHwLock);
             return STATUS_INVALID_PARAMETER;
         }
@@ -787,6 +923,7 @@ AppleSmcGpioConnectIoPins(
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_PINS_CONNECTED);
     AppleSmcGpioPublishTelemetry(context, TRUE);
+    AppleSmcGpioPublishPinDiag(context);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
@@ -803,12 +940,15 @@ AppleSmcGpioDisconnectIoPins(
     if (DisconnectParameters->BankId != 0)
         return STATUS_INVALID_PARAMETER;
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    if (context->DisconnectCalls != MAXULONG)
+        context->DisconnectCalls++;
     for (index = 0; index < DisconnectParameters->PinCount; index++) {
         PIN_NUMBER pin = DisconnectParameters->PinNumberTable[index];
 
         if (ntasi_smcgpio_pin_valid(pin))
             context->ConnectedMask &= ~(UINT64_C(1) << pin);
     }
+    AppleSmcGpioPublishPinDiag(context);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
