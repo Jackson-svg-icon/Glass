@@ -11,12 +11,20 @@
 #include <gpio.h>
 #define RESHUB_USE_HELPER_ROUTINES
 #include <reshub.h>
+#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 
 /* Byte-identical to GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT in
  * AppleKbdBacklightIoctl.h; kept local so no uuid.lib / INITGUID is required. */
 static const GUID kAppleMtpKblInterfaceGuid = {
     0x60950781U, 0x5aa4U, 0x40c0U,
     { 0xa3U, 0xfeU, 0xe0U, 0x2dU, 0xeeU, 0xe1U, 0x0dU, 0x6eU }
+};
+
+/* Byte-identical to GUID_DEVINTERFACE_APPLE_SMC in ../AppleSmc/AppleSmcIoctl.h
+ * (published by AppleSmcGpio, the SMC owner). */
+static const GUID kAppleMtpSmcInterfaceGuid = {
+    0x7f3ea6f2U, 0x96a4U, 0x4c0fU,
+    { 0xb6U, 0xa8U, 0x2aU, 0x8aU, 0x55U, 0xe0U, 0xbeU, 0x26U }
 };
 
 /* Byte-identical to GUID_DEVINTERFACE_APPLE_MTP_HID in AppleMtpHidIoctl.h. */
@@ -586,6 +594,75 @@ AppleMtpBootstrapReportId(
 }
 
 static NTSTATUS
+AppleMtpWriteGpio(
+    WDFIOTARGET Target,
+    UCHAR Value
+    );
+
+/*
+ * Drive the multitouch reset line through the SMC owner's own interface
+ * (AppleSmcGpio APPLE_SMCGPIO_DIAG_SET_MTP_RESET): 0 asserts, 1 releases.
+ * The SMC driver decides which pin that is (its ReleaseResetPinsAtStart mask);
+ * nothing here names one.  Used when GpioClx refuses the AFE reset GpioIo
+ * connection (J815: open STATUS_GPIO_INCOMPATIBLE_CONNECT_MODE or write
+ * STATUS_ACCESS_DENIED, the controller's ConnectIoPins never called), because
+ * the AFE must be held in reset through the firmware upload.  PASSIVE_LEVEL;
+ * one open, one IOCTL, one close.
+ */
+static NTSTATUS
+AppleMtpSmcSetMtpReset(
+    UCHAR Level
+    )
+{
+    PWSTR links = NULL;
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK iosb;
+    HANDLE handle = NULL;
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = IoGetDeviceInterfaces(&kAppleMtpSmcInterfaceGuid, NULL, 0,
+                                   &links);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (links == NULL || links[0] == UNICODE_NULL) {
+        if (links != NULL)
+            ExFreePool(links);
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+    RtlInitUnicodeString(&name, links);
+    InitializeObjectAttributes(&attributes, &name,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = ZwCreateFile(&handle, FILE_READ_DATA | SYNCHRONIZE, &attributes,
+                          &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    ExFreePool(links);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    RtlZeroMemory(&in, sizeof(in));
+    RtlZeroMemory(&out, sizeof(out));
+    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_SET_MTP_RESET;
+    in.Key[0] = Level != 0U ? 1U : 0U;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = ZwDeviceIoControlFile(handle, NULL, NULL, NULL, &iosb,
+                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
+                                   &in, sizeof(in), &out, sizeof(out));
+    if (status == STATUS_PENDING)
+        status = STATUS_INVALID_DEVICE_STATE;
+    (VOID)ZwClose(handle);
+    return status;
+}
+
+static NTSTATUS
 AppleMtpSendBootstrapCommand(
     PAPPLE_MTP_ENDPOINT Endpoint,
     APPLE_MTP_BOOTSTRAP_COMMAND Command
@@ -625,6 +702,82 @@ AppleMtpSendBootstrapCommand(
         }
     }
 
+    /*
+     * On power-method-2 machines with an ACPI afe-reset GpioIo connection
+     * (e.g. J815 macOS 27.x MTP firmware, SMC GPIO 28 / gP1c active-low),
+     * match Linux dockchannel-hid: hold AFE reset asserted across firmware
+     * upload and WillChange(OFF)->HasChanged(OFF), then release it and settle
+     * 50 ms between WillChange(ON) and HasChanged(ON).
+     */
+    if (Endpoint->Kind == AppleMtpHidMultiTouch &&
+        Endpoint->Bootstrap.PowerMethod ==
+            APPLE_MTP_POWER_METHOD_TRANSACTIONAL) {
+        BOOLEAN doGpio = FALSE;
+        UCHAR gpioLevel = 1U;
+        BOOLEAN doDelay = FALSE;
+
+        /* The board declares an AFE reset line: drive it, through GpioClx
+         * when that connection works and through the SMC owner otherwise. */
+        BOOLEAN haveAfe = context->GpioConnections[
+            APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present;
+
+        if (Command == AppleMtpBootstrapCommandFirmware && haveAfe) {
+            doGpio = TRUE;
+            gpioLevel = 0U;
+            doDelay = TRUE;
+        } else if (Command == AppleMtpBootstrapCommandResetAssertHas &&
+                   haveAfe) {
+            doGpio = TRUE;
+            gpioLevel = 0U;
+            doDelay = TRUE;
+        } else if (Command == AppleMtpBootstrapCommandResetReleaseHas) {
+            if (haveAfe) {
+                doGpio = TRUE;
+                gpioLevel = 1U;
+            }
+            doDelay = TRUE;
+        }
+        if (doGpio || doDelay) {
+            WDFIOTARGET afeTarget = context->Pm2AfeResetTarget;
+            NTSTATUS gpioWriteStatus = STATUS_SUCCESS;
+
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+            if (doGpio) {
+                gpioWriteStatus = afeTarget != NULL ?
+                    AppleMtpWriteGpio(afeTarget, gpioLevel) :
+                    STATUS_DEVICE_NOT_READY;
+                if (!NT_SUCCESS(gpioWriteStatus)) {
+                    NTSTATUS smcStatus = AppleMtpSmcSetMtpReset(gpioLevel);
+
+                    context->MtDiagGpioSmcStatus = smcStatus;
+                    if (NT_SUCCESS(smcStatus)) {
+                        context->MtDiagGpioSmcWrites++;
+                        gpioWriteStatus = smcStatus;
+                    }
+                }
+                context->MtDiagGpioStatus = gpioWriteStatus;
+                if (NT_SUCCESS(gpioWriteStatus))
+                    context->MtDiagGpioWrites++;
+                MTP_LOG(NT_SUCCESS(gpioWriteStatus) ?
+                            DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+                        "interface=%u pm2 afe-reset=%u cmd=%u status=%08lx\n",
+                        Endpoint->Interface, gpioLevel, Command,
+                        (ULONG)gpioWriteStatus);
+            }
+            if (doDelay) {
+                LARGE_INTEGER delay;
+
+                delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
+                (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+            if (InterlockedCompareExchange(&context->Active, 1, 1) == 0) {
+                KeReleaseSpinLock(&context->TransportLock, oldIrql);
+                return STATUS_DEVICE_NOT_READY;
+            }
+        }
+    }
+
     sequence = context->TxSequence[APPLE_MTP_INTERFACE_COMM]++;
     switch (Command) {
     case AppleMtpBootstrapCommandEnable:
@@ -651,17 +804,6 @@ AppleMtpSendBootstrapCommand(
              Command == AppleMtpBootstrapCommandResetReleaseWill) ?
                 APPLE_MTP_POWER_PHASE_WILL_CHANGE :
                 APPLE_MTP_POWER_PHASE_HAS_CHANGED;
-
-        if (Endpoint->Bootstrap.PowerMethod ==
-                APPLE_MTP_POWER_METHOD_TRANSACTIONAL &&
-            Command == AppleMtpBootstrapCommandResetReleaseHas) {
-            LARGE_INTEGER delay;
-
-            delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
-            KeReleaseSpinLock(&context->TransportLock, oldIrql);
-            KeDelayExecutionThread(KernelMode, FALSE, &delay);
-            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
-        }
 
         mtpStatus = AppleMtpBuildResetInterfacePacket(
             sequence, Endpoint->Interface, state,
@@ -2015,7 +2157,7 @@ AppleMtpOpenGpioTarget(
     if (!NT_SUCCESS(status))
         return status;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
-        &openParams, &path, GENERIC_WRITE);
+        &openParams, &path, GENERIC_READ | GENERIC_WRITE);
     status = WdfIoTargetOpen(GpioInterface->Target, &openParams);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(GpioInterface->Target);
@@ -2205,6 +2347,56 @@ AppleMtpServicePendingGpio(
 }
 
 static NTSTATUS
+AppleMtpOpenPm2AfeResetTarget(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_GPIO_CONNECTION connection;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    UNICODE_STRING path;
+    WCHAR pathBuffer[RESOURCE_HUB_PATH_CHARS];
+    NTSTATUS status;
+
+    if (Context->Pm2AfeResetTarget != NULL)
+        return STATUS_SUCCESS;
+    connection =
+        &Context->GpioConnections[APPLE_MTP_GPIO_CONNECTION_AFE_RESET];
+    if (!connection->Present)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    RtlZeroMemory(pathBuffer, sizeof(pathBuffer));
+    path.Buffer = pathBuffer;
+    path.Length = 0;
+    path.MaximumLength = sizeof(pathBuffer);
+    status = RESOURCE_HUB_CREATE_PATH_FROM_ID(
+        &path, connection->IdLowPart, connection->IdHighPart);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Context->Device;
+    status = WdfIoTargetCreate(
+        Context->Device, &attributes, &Context->Pm2AfeResetTarget);
+    if (!NT_SUCCESS(status))
+        return status;
+    /*
+     * Read+write, as in the documented GpioClx output-pin pattern.  J815
+     * boot 27: a GENERIC_WRITE-only handle opened, but GpioClx failed every
+     * IOCTL_GPIO_WRITE_PINS on it with STATUS_ACCESS_DENIED without ever
+     * calling the controller's ConnectIoPins (SMC GPIO ConnectCalls 0).
+     */
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
+        &openParams, &path, GENERIC_READ | GENERIC_WRITE);
+    status = WdfIoTargetOpen(Context->Pm2AfeResetTarget, &openParams);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(Context->Pm2AfeResetTarget);
+        Context->Pm2AfeResetTarget = NULL;
+    }
+    return status;
+}
+
+static NTSTATUS
 AppleMtpPrepareEndpointResources(
     PAPPLE_MTP_ENDPOINT Endpoint
     )
@@ -2221,9 +2413,18 @@ AppleMtpPrepareEndpointResources(
         else
             gpioStatus = AppleMtpOpenGpioTarget(
                 Endpoint->Device, gpioInterface);
+    } else if (Endpoint->Kind == AppleMtpHidMultiTouch &&
+               Endpoint->Device->GpioConnections[
+                   APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present) {
+        /* Soft-fail: record status but never disable keyboard/MTP if SMC GPIO
+         * is momentarily unavailable. */
+        Endpoint->Device->MtDiagGpioStatus =
+            AppleMtpOpenPm2AfeResetTarget(Endpoint->Device);
     }
-    if (Endpoint->Bootstrap.RequiresFirmware)
+    if (Endpoint->Bootstrap.RequiresFirmware) {
         firmwareStatus = AppleMtpLoadTrackpadFirmware(Endpoint);
+        Endpoint->Device->MtDiagFwStatus = firmwareStatus;
+    }
     status = AppleMtpBootstrapResourcesReady(
         &Endpoint->Bootstrap, NT_SUCCESS(gpioStatus),
         NT_SUCCESS(firmwareStatus));
@@ -2665,6 +2866,91 @@ AppleMtpPublishTelemetry(
     WdfRegistryClose(paramsKey);
 }
 
+static void
+AppleMtpPublishMtDiag(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_ENDPOINT mtEndpoint;
+    WDFKEY paramsKey = NULL;
+    WDFKEY diagKey = NULL;
+    UNICODE_STRING subkeyName;
+    KIRQL oldIrql;
+    ULONG state = 0U;
+    ULONG powerMethod = 0U;
+    ULONG readyObserved = 0U;
+    ULONG fwLen = 0U;
+    ULONG vhfCreated = 0U;
+    ULONG gpioPresent = 0U;
+    ULONG gpioOpen = 0U;
+    ULONG reportsTranslated = 0U;
+    ULONG fingerprint;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    mtEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+    gpioPresent = Context->GpioConnections[
+        APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present ? 1U : 0U;
+    gpioOpen = Context->Pm2AfeResetTarget != NULL ? 1U : 0U;
+    if (mtEndpoint != NULL) {
+        state = (ULONG)mtEndpoint->Bootstrap.State;
+        powerMethod = (ULONG)mtEndpoint->Bootstrap.PowerMethod;
+        readyObserved = mtEndpoint->Bootstrap.ReadyObserved ? 1U : 0U;
+        fwLen = mtEndpoint->FirmwareLength;
+        vhfCreated = mtEndpoint->Vhf != NULL ? 1U : 0U;
+        reportsTranslated = mtEndpoint->PrecisionReportsTranslated;
+    }
+    fingerprint = (state & 0xFFU) | ((powerMethod & 0xFU) << 8) |
+                  ((readyObserved & 1U) << 12) | ((vhfCreated & 1U) << 13) |
+                  ((gpioPresent & 1U) << 14) | ((gpioOpen & 1U) << 15) |
+                  ((Context->MtDiagGpioWrites & 0xFFU) << 16) |
+                  ((Context->MtDiagLastCmd & 0xFFU) << 24);
+    if (fingerprint == Context->MtDiagLastState) {
+        KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+        return;
+    }
+    Context->MtDiagLastState = fingerprint;
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return;
+
+    RtlInitUnicodeString(&subkeyName, L"MtDiag");
+    if (NT_SUCCESS(WdfRegistryCreateKey(
+            paramsKey, &subkeyName, KEY_WRITE, REG_OPTION_NON_VOLATILE, NULL,
+            WDF_NO_OBJECT_ATTRIBUTES, &diagKey))) {
+        AppleMtpWriteStatusUlong(diagKey, L"DriverVersion",
+                                 APPLE_MTP_HID_TELEMETRY_VERSION);
+        AppleMtpWriteStatusUlong(diagKey, L"State", state);
+        AppleMtpWriteStatusUlong(diagKey, L"PowerMethod", powerMethod);
+        AppleMtpWriteStatusUlong(diagKey, L"ReadyObserved", readyObserved);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioPresent", gpioPresent);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioOpen", gpioOpen);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioStatus",
+                                 (ULONG)Context->MtDiagGpioStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioWrites",
+                                 Context->MtDiagGpioWrites);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioSmcWrites",
+                                 Context->MtDiagGpioSmcWrites);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioSmcStatus",
+                                 (ULONG)Context->MtDiagGpioSmcStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"FwStatus",
+                                 (ULONG)Context->MtDiagFwStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"FwLen", fwLen);
+        AppleMtpWriteStatusUlong(diagKey, L"LastCmd", Context->MtDiagLastCmd);
+        AppleMtpWriteStatusUlong(diagKey, L"LastCmdStatus",
+                                 (ULONG)Context->MtDiagLastCmdStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"VhfCreated", vhfCreated);
+        AppleMtpWriteStatusUlong(diagKey, L"VhfStatus",
+                                 (ULONG)Context->MtDiagVhfStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"ReportsTranslated",
+                                 reportsTranslated);
+        WdfRegistryClose(diagKey);
+    }
+    WdfRegistryClose(paramsKey);
+}
+
 VOID
 AppleMtpEvtEndpointWorkItem(
     WDFWORKITEM WorkItem
@@ -2750,6 +3036,10 @@ AppleMtpEvtEndpointWorkItem(
             status = AppleMtpSendBootstrapCommand(endpoint, command);
             if (status == STATUS_DEVICE_BUSY)
                 continue;
+            if (endpoint->Kind == AppleMtpHidMultiTouch) {
+                context->MtDiagLastCmd = (ULONG)command;
+                context->MtDiagLastCmdStatus = (ULONG)status;
+            }
             if (!NT_SUCCESS(status)) {
                 AppleMtpBootstrapFail(&endpoint->Bootstrap);
                 endpoint->CreatePending = FALSE;
@@ -2758,6 +3048,7 @@ AppleMtpEvtEndpointWorkItem(
                         DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                     "interface=%u bootstrap-command=%u status=%08lx\n",
                     endpoint->Interface, command, status);
+            AppleMtpPublishMtDiag(context);
             /* One COMM transaction per pass. Its ACK queues the next pass. */
             return;
         }
@@ -2846,6 +3137,9 @@ AppleMtpEvtEndpointWorkItem(
                 "interface=%u kind=%u descriptor=%u vhf=%08lx\n",
                 endpoint->Interface, endpoint->Kind,
                 endpoint->DescriptorLength, status);
+        if (endpoint->Kind == AppleMtpHidMultiTouch) {
+            context->MtDiagVhfStatus = status;
+        }
         if (NT_SUCCESS(status) &&
             (endpoint->Kind == AppleMtpHidMultiTouch ||
              endpoint->Kind == AppleMtpHidActuator)) {
@@ -2858,6 +3152,7 @@ AppleMtpEvtEndpointWorkItem(
     }
     AppleMtpStepActuatorInit(context);
     AppleMtpPersistSettings(context);
+    AppleMtpPublishMtDiag(context);
     AppleMtpPublishTelemetry(context);
 }
 
@@ -3165,6 +3460,11 @@ AppleMtpEvtPrepareHardware(
     return STATUS_SUCCESS;
 
 Exit:
+    if (context->Pm2AfeResetTarget != NULL) {
+        WdfIoTargetClose(context->Pm2AfeResetTarget);
+        WdfObjectDelete(context->Pm2AfeResetTarget);
+        context->Pm2AfeResetTarget = NULL;
+    }
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
     InterlockedExchange(&context->StmReady, 0);
@@ -3238,6 +3538,11 @@ AppleMtpEvtReleaseHardware(
         context->GpioInterfaces[index].EventPending = FALSE;
         RtlZeroMemory(context->GpioInterfaces[index].PendingWire,
                       sizeof(context->GpioInterfaces[index].PendingWire));
+    }
+    if (context->Pm2AfeResetTarget != NULL) {
+        WdfIoTargetClose(context->Pm2AfeResetTarget);
+        WdfObjectDelete(context->Pm2AfeResetTarget);
+        context->Pm2AfeResetTarget = NULL;
     }
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
