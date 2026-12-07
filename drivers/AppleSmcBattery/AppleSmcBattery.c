@@ -329,6 +329,27 @@ AppleSmcBatteryEvtDeviceAdd(
         AppleSmcBatteryEvtSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 
+    /*
+     * Battery IOCTLs go to battc as raw IRPs, before KMDF makes a WDFREQUEST
+     * out of them.  battc completes (or pends, with its own cancel routine)
+     * every IRP it accepts, so a WDFREQUEST wrapped around one is never
+     * returned to the framework and KMDF counts it as driver-owned forever.
+     * J815 boot 23: a driver update sent IRP_MN_QUERY_REMOVE to NTAS0053 and
+     * it never completed ("Detected driver hang while installing device"),
+     * which held the PnP engine until power-off; Windows shutdown spins on
+     * the same kind of wait.  Only what battc refuses (STATUS_NOT_SUPPORTED)
+     * reaches the queue below.
+     */
+    {
+        UCHAR major = IRP_MJ_DEVICE_CONTROL;
+
+        status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+            DeviceInit, AppleSmcBatteryEvtWdmPreprocessDeviceControl,
+            major, NULL, 0);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
     /* battc's IOCTL contract is METHOD_BUFFERED throughout (poclass.h). */
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
@@ -1325,6 +1346,28 @@ AppleSmcBatteryDisableStatusNotify(
 
 /* -- IOCTL ----------------------------------------------------------------- */
 
+NTSTATUS
+AppleSmcBatteryEvtWdmPreprocessDeviceControl(
+    WDFDEVICE Device,
+    PIRP Irp
+    )
+{
+    PAPPLE_SMC_BATTERY_CONTEXT context = AppleSmcBatteryGetContext(Device);
+    PVOID classHandle = context->ClassHandle;
+    NTSTATUS status;
+
+    if (classHandle != NULL) {
+        /* battc owns the IRP unless it says STATUS_NOT_SUPPORTED. */
+        status = BatteryClassIoctl(classHandle, Irp);
+        if (status != STATUS_NOT_SUPPORTED)
+            return status;
+    }
+    /* Not a battery IOCTL (or no battc registration yet): KMDF's queue
+     * completes it with a real WDFREQUEST. */
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
 VOID
 AppleSmcBatteryEvtIoDeviceControl(
     WDFQUEUE Queue,
@@ -1370,7 +1413,9 @@ AppleSmcBatteryEvtIoDeviceControl(
      * driver's teardown path (StopPolling, LinkClose, BatteryClassUnload) does
      * not drain, on purpose.
      */
-    status = BatteryClassIoctl(classHandle, WdfRequestWdmGetIrp(Request));
-    if (status == STATUS_NOT_SUPPORTED)
-        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+    /* Since 0.5.2.0 battc sees every IOCTL first, in the WDM preprocess
+     * callback; what reaches the queue is what battc already refused. */
+    UNREFERENCED_PARAMETER(classHandle);
+    status = STATUS_INVALID_DEVICE_REQUEST;
+    WdfRequestComplete(Request, status);
 }
