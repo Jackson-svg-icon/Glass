@@ -185,7 +185,7 @@ int ntasi_t8152_setup_build_ring_reply(uint64_t tx_dva, uint64_t rx_dva,
 #define NTASI_AOP_DEV_CIN                0x63696E20u /* "cin " */
 
 #define NTASI_AOP_POWER_STATE_PW0        0x70773020u /* "pw0 " */
-#define NTASI_AOP_RET_BUSY               0xE00002D5u /* kIOReturnBusy */
+#define NTASI_AOP_RET_BUSY               0xE00002D5u /* busy status */
 
 #define NTASI_T8152_AOP_TIMEBASE_HZ      24000000ULL
 
