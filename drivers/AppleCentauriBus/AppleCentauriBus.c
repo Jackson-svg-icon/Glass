@@ -246,6 +246,25 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     ZwClose(file);if(NT_SUCCESS(status) && Authenticate(b,b->Firmware,b->FirmwareLength))status=STATUS_INVALID_IMAGE_HASH;
     return status;
 }
+/* The Wi-Fi image names its own build: "Rev a.b.c" (e.g. "Rev 92.4.10"). Returns
+ * a << 16 | b << 8 | c from the first well-formed occurrence, 0 if none. Data from
+ * the image the bus just authenticated, so radios can follow the firmware's
+ * command formats instead of guessing them from the chip. */
+static ULONG FirmwareRevision(const UCHAR *Image, ULONG Length) {
+    ULONG i,j,part,value[3],digits;
+    for(i=0;Image && i+8<=Length;i++) {
+        if(Image[i]!='R'||Image[i+1]!='e'||Image[i+2]!='v'||Image[i+3]!=' ')continue;
+        j=i+4;
+        for(part=0;part<3;part++) {
+            value[part]=0;digits=0;
+            while(j<Length && Image[j]>='0' && Image[j]<='9' && digits<3){value[part]=value[part]*10+(Image[j]-'0');j++;digits++;}
+            if(!digits||value[part]>255)break;
+            if(part<2){if(j>=Length||Image[j]!='.')break;j++;}
+        }
+        if(part==3)return value[0]<<16|value[1]<<8|value[2];
+    }
+    return 0;
+}
 static VOID ConfigReference(PVOID Context) {
     CHILD_CONTEXT *c=Context;
     WdfObjectReference(c->Device);WdfObjectReference(c->Bus->Device);
@@ -445,7 +464,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     BOOLEAN isJ804;const UINT64 *bases;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
-    struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000};
+    struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000,0};
     if(b->ResourcesHeld)return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
@@ -481,6 +500,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(isJ804){config.chip=0x8152;config.board=0x22;}
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
     config.board=b->BoardId;
+    config.fw_rev=FirmwareRevision(b->Firmware,b->FirmwareLength);
     for(i=0;i<5;i++) {PHYSICAL_ADDRESS pa;pa.QuadPart=bases[i];b->Mapped[i]=MmMapIoSpaceEx(pa,Sizes[i],PAGE_READWRITE|PAGE_NOCACHE);
         if(!b->Mapped[i]){Unmap(b);return STATUS_INSUFFICIENT_RESOURCES;}}
     b->ResourcesHeld=TRUE;
