@@ -420,9 +420,31 @@ AneDdiStartDevice(
         return st;
     }
 
-    /* Bring up real Apple H17 ANE silicon (ADT -> PMGR/PWGATE -> 3x DART -> RTKit) */
+    /* Bring up real Apple ANE silicon (ADT/handoff -> PMGR -> DART -> RTKit) */
     a->StartHwStatus = AneHwInit(a->Hw, ANE_STAGE_READY);
     AneDiagWriteDword(&a->ServiceRegPath, L"StartHwStatus", (ULONG)a->StartHwStatus);
+    AneDiagWriteDword(&a->ServiceRegPath, L"HasInterrupt", a->HasInterrupt ? 1u : 0u);
+    {
+        ANE_CAPS_OUT caps;
+        uint32_t written = 0u;
+        RtlZeroMemory(&caps, sizeof(caps));
+        if (NT_SUCCESS(AneHwDispatch(a->Hw, IOCTL_ANE_GET_CAPS, NULL, 0u,
+                                     &caps, sizeof(caps), &written))) {
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwSocId", caps.SocId);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwStage", caps.Stage);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwFailStep", caps.FailStep);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwLastError", caps.LastError);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwPmgrSys", caps.PmgrSys);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwPmgrCpu", caps.PmgrCpu);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwPmgrSub", caps.PmgrSub);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwWrapperStatus", caps.WrapperStatus);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwCeStateLo", (ULONG)(caps.CeState & 0xffffffffULL));
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwScratch0", caps.Scratch[0]);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwScratch7", caps.Scratch[7]);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwDartVer0", caps.DartVer[0]);
+            AneDiagWriteDword(&a->ServiceRegPath, L"HwDartErr0", caps.DartErr[0]);
+        }
+    }
 
     a->Started = TRUE;
     AneDiagNote(a, 29u, STATUS_SUCCESS);
