@@ -894,6 +894,31 @@ AppleSmcBatteryPollOnce(
         }
     }
 
+    /*
+     * B0RM's byte order from the firmware generation (macsmc-power.c:
+     * b0rm_native = BCF0 is 1 byte).  Learned once per driver start; until
+     * GET_KEY_INFO answers for BCF0, plausibility decides as before.
+     */
+    if (!Context->B0rmOrderKnown && Context->B0rmOrderAttempts < 5) {
+        UCHAR bcf0Size = 0;
+
+        Context->B0rmOrderAttempts++;
+
+        status = AppleSmcBatteryLinkGetKeyInfo(
+            &Context->Link, (const UCHAR *)"BCF0", &bcf0Size);
+        if (NT_SUCCESS(status) && (bcf0Size == 1 || bcf0Size == 4)) {
+            Context->B0rmOrderKnown = TRUE;
+            Context->B0rmNative = (bcf0Size == 1);
+            BATT_LOG(DPFLTR_INFO_LEVEL, "BCF0 width %u: B0RM %s order\n",
+                     (unsigned)bcf0Size,
+                     Context->B0rmNative ? "native" : "big-endian");
+        }
+    }
+    if (Context->B0rmOrderKnown) {
+        sample.b0rm_native.present = true;
+        sample.b0rm_native.value = Context->B0rmNative != FALSE;
+    }
+
     ntasi_smc_battery_derive(&sample, &report);
     AppleSmcBatteryCommit(Context, &report, &stats, TRUE, failedRequired,
                           failedRequiredFirmwareSize);
