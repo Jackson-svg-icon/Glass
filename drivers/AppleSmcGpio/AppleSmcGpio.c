@@ -472,6 +472,7 @@ AppleSmcGpioPrepareController(
 
     RtlZeroMemory(context, sizeof(*context));
     context->Device = Device;
+    context->MtpResetLastLevel = MAXULONG;
     /* GpioClx allocates this context, so DEVICE_ADD is recorded here: the
      * only way to reach PrepareController is through EvtDeviceAdd. */
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_DEVICE_ADD);
@@ -548,6 +549,8 @@ AppleSmcGpioPublishPinDiag(
         L"AppleSmcGpioPinDiagReleaseMask",
         L"AppleSmcGpioPinDiagReleaseStatus",
         L"AppleSmcGpioPinDiagPinWrites",
+        L"AppleSmcGpioPinDiagMtpResetDrives",
+        L"AppleSmcGpioPinDiagMtpResetLastLevel",
     };
     ULONG values[RTL_NUMBER_OF(names)];
     WDFKEY key;
@@ -564,6 +567,8 @@ AppleSmcGpioPublishPinDiag(
     values[3] = Context->ReleaseAtStartMask;
     values[4] = (ULONG)Context->ReleaseAtStartStatus;
     values[5] = Context->PinWrites;
+    values[6] = Context->MtpResetDrives;
+    values[7] = Context->MtpResetLastLevel;
     status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
                                       KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
                                       &key);
@@ -1956,10 +1961,66 @@ AppleSmcGpioDiagIo(
         break;
     }
 
+    case APPLE_SMCGPIO_DIAG_SET_MTP_RESET: {
+        ULONG pin;
+
+        /*
+         * The multitouch reset lines, and nothing else: the pins named by
+         * this driver's own Parameters\ReleaseResetPinsAtStart mask (the
+         * same lines it already releases at start), driven to Key[0] (0 =
+         * asserted, 1 = released; the lines are active-low).  The caller
+         * cannot name a pin.  This exists because GpioClx refuses
+         * AppleMtpHid's resource-hub connection on J815 (an open with
+         * STATUS_GPIO_INCOMPATIBLE_CONNECT_MODE, or a write with
+         * STATUS_ACCESS_DENIED, ConnectIoPins never called), and the AFE
+         * must be held in reset through the trackpad firmware upload.
+         */
+        if (in.Version < 3u || in.Key[0] > 1u)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        if (Context->ReleaseAtStartMask == 0)
+            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED,
+                                          FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        for (pin = 0; pin < 32u; pin++) {
+            uint32_t smcKey;
+
+            if ((Context->ReleaseAtStartMask & (1UL << pin)) == 0)
+                continue;
+            if (!ntasi_smcgpio_pin_allowed(pin) ||
+                ntasi_smcgpio_key_for_pin(pin, &smcKey) != NTASI_SMCGPIO_OK)
+                return AppleSmcGpioDiagResult(Context,
+                                              STATUS_INVALID_PARAMETER,
+                                              FALSE);
+            status = AppleSmcHwWriteU32(
+                &Context->Hw, smcKey,
+                ntasi_smcgpio_output_command(in.Key[0] != 0u));
+            SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL
+                                           : DPFLTR_ERROR_LEVEL,
+                        "mtp reset pin %lu -> %u (%08lX)\n", pin,
+                        (unsigned)in.Key[0], (ULONG)status);
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+            if (Context->PinWrites != MAXULONG)
+                Context->PinWrites++;
+            if (Context->MtpResetDrives != MAXULONG)
+                Context->MtpResetDrives++;
+            Context->StartTelemetry.flags |=
+                APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_WRITTEN;
+            AppleSmcGpioStageReached(Context,
+                                     APPLE_SMC_GPIO_STAGE_PIN_WRITTEN);
+        }
+        Context->MtpResetLastLevel = in.Key[0];
+        AppleSmcGpioPublishPinDiag(Context);
+        break;
+    }
+
     default:
-        /* No other function exists, and no function will ever be added that
-         * can drive a pin from this path; the only writable objects are the
-         * firmware-enumerated fan target/mode keys above. */
+        /* No other function exists.  The only writable objects are the
+         * firmware-enumerated fan target/mode keys, the charge limit and the
+         * multitouch reset lines above. */
         return AppleSmcGpioDiagResult(Context, STATUS_INVALID_DEVICE_REQUEST,
                                       TRUE);
     }

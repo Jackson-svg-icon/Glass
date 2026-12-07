@@ -58,6 +58,10 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 ConnectCalls;
     UINT32 DisconnectCalls;
     NTSTATUS LastConnectRefusal;
+    /* APPLE_SMCGPIO_DIAG_SET_MTP_RESET: pin drives and the last level
+     * (0 asserted, 1 released; 0xFFFFFFFF until first use). */
+    UINT32 MtpResetDrives;
+    UINT32 MtpResetLastLevel;
 
     /*
      * The record itself, plus the copy last written, so the IOCTL path only

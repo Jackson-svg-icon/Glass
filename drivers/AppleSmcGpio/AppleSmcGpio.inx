@@ -61,7 +61,10 @@ Provider = %ProviderName%
 ; 0.7.4.0: the IRP_MJ_DEVICE_CONTROL preprocess skips its stack location
 ;   before handing a request back to KMDF, so GpioClx sees the real IOCTL
 ;   (AppleMtpHid's AFE-reset writes were refused with 0xC0000182 before).
-DriverVer = 12/07/2026,0.7.4.0
+; 0.7.5.0: diagnostic function SET_MTP_RESET drives the reset lines of the
+;   ReleaseResetPinsAtStart mask (and only those) for AppleMtpHid, whose
+;   GpioIo connection GpioClx refuses on J815.
+DriverVer = 12/07/2026,0.7.5.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 
