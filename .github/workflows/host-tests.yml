@@ -36,12 +36,14 @@ jobs:
 
       - name: Run portable C driver host test suites
         run: |
-          drivers/AppleAgxWddm/tests/run-host-tests.sh
+          drivers/AppleAgxWddm/tests/run-host-tests.sh --cc "$(command -v clang)"
           drivers/AppleDisplay/tests/run-host-tests.sh
           drivers/AppleDcp/tests/run-host-tests.sh
           drivers/AppleAic/tests/run-host-tests.sh
           drivers/AppleNvme/tests/run-host-tests.sh
           drivers/AppleIsp/tests/run-host-tests.sh
+          drivers/AppleAopAudio/tests/run-host-tests.sh
+          drivers/AppleRtkit/tests/run-host-tests.sh
           drivers/AppleSmcButtons/tests/run-host-tests.sh
           drivers/AppleSmcGpio/tests/run-host-tests.sh
           drivers/AppleBcmWifi/tests/run-host-tests.sh
