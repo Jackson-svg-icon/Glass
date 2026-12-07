@@ -78,8 +78,8 @@ const struct asi_dcp_board_config asi_dcp_board_j815 = {
     .sid_scanout = ASI_J813_SCANOUT_SID,
     .require_range_inv = 1u,
     .dva_base = ASI_J813_DVA_BASE,
-    .arena_base = ASI_J813_ARENA_BASE,
-    .arena_length = ASI_J813_ARENA_LENGTH,
+    .arena_base = ASI_J815_ARENA_BASE,
+    .arena_length = ASI_J815_ARENA_LENGTH,
     .d411_regs = {
         {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
         {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},

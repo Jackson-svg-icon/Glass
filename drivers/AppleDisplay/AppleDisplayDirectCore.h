@@ -120,6 +120,13 @@ enum asi_direct_role {
  * iBoot uses (boot-56 probe). One root slot spans 32 MiB. */
 #define ASI_J813_ARENA_BASE UINT64_C(0x10008000000)
 #define ASI_J813_ARENA_LENGTH UINT64_C(0x10000000)
+/* J815 (15" panel, 2880x1864): iBoot's DCP stream maps up to 0x10008224000
+ * (crash log at 0x100081fc000 + 0x20000, then 0x1000821c000 + 0x8000), so
+ * root slot 4 is busy and J813's arena cannot be adopted. Reserve slots
+ * 8..15 instead, as on J516c; every iBoot mapping of the DCP, PIODMA and
+ * scanout streams ends below slot 5 on J815. */
+#define ASI_J815_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_J815_ARENA_LENGTH UINT64_C(0x10000000)
 #define ASI_DIRECT_ROOT_SLOT_SPAN UINT64_C(0x2000000)
 #define ASI_DIRECT_ROOT_ENTRIES 2048u
 

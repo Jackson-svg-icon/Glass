@@ -559,6 +559,18 @@ int main(void)
         CHECK(j815->panel_width == 2880u && j815->panel_height == 1864u &&
               j815->panel_stride == 11520u && j815->panel_width_mm == 326u &&
               j815->panel_height_mm == 211u);
+        /* J815 iBoot maps the DCP stream up to 0x10008224000, inside
+         * J813's arena slot 4: the J815 arena must start above it. */
+        {
+            static uint64_t root[ASI_DIRECT_ROOT_ENTRIES];
+            uint32_t busy = 0u;
+            CHECK(j815->arena_base >= UINT64_C(0x10008224000));
+            root[asi_direct_root_slot_ex(j815, UINT64_C(0x1000821c000))] = 1u;
+            CHECK(asi_direct_arena_check_ex(&asi_dcp_board_j813, root, &busy) ==
+                      ASI_DIRECT_ERR_AMBIGUOUS &&
+                  busy == 4u);
+            CHECK(asi_direct_arena_check_ex(j815, root, &busy) == ASI_DIRECT_OK);
+        }
         CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
                                                   UINT64_C(17039360)) ==
               &asi_dcp_board_j813);
