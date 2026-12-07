@@ -12,7 +12,7 @@
  * device interface below is a real symbol and not just a declaration. */
 #include <initguid.h>
 
-#include "../AppleSmc/AppleSmcHw.h"
+#include "AppleSmcGpioHw.h"
 /* GUID_DEVINTERFACE_APPLE_SMC: the interface this miniport publishes so
  * AppleSmcBattery.sys, which lives on a different devnode and owns no SMC
  * resources, can reach the read-only diagnostic surface. */

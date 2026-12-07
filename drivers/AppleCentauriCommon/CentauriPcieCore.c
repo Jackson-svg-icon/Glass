@@ -95,7 +95,8 @@ int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     uint32_t id,link;uint16_t exp;
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
     p->io=*io;p->step=1;p->msi_multi=0;
-    if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;if(id!=0x100c106b)return -1;
+    if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;
+    if(p->t8152 ? ((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff) : id!=0x100c106b)return -1;
     p->step=2;if(rd(p,CEN_PAD,0,0,4,&p->pad) || (p->pad&(1u<<21)))return -1;
     p->step=3;if(cap(p,3,0x10,&exp) || !exp || rd(p,CEN_ECAM,3,exp+0x12,2,&link))return -1;
     /* Linux uses one lane when the width is not valid (link down). */
@@ -198,7 +199,10 @@ int cen_pcie_cycle(struct cen_pcie *p) {
     for(i=0;i<sizeof(reset)/sizeof(reset[0]);i++)DO(wr(p,CEN_PORT,0,reset[i][0],4,reset[i][1]));
     for(i=0;i<16;i++)DO(wr(p,CEN_PORT,0,0x3000+4*i,4,0));
     for(i=0;i<256;i++)DO(wr(p,CEN_PORT,0,0x3800+4*i,4,0));
-    for(i=0;i<sizeof(tune)/sizeof(tune[0]);i++)DO(wr(p,CEN_PORT,0,tune[i][0],4,tune[i][1]));
+    for(i=0;i<sizeof(tune)/sizeof(tune[0]);i++) {
+        uint32_t val=(p->t8152 && tune[i][0]==0x130)?0x208u:tune[i][1];
+        DO(wr(p,CEN_PORT,0,tune[i][0],4,val));
+    }
     DO(change(p,CEN_PORT,0,0x800,0,1));p->io.delay_us(p->io.context,10);
     p->step=52;DO(change(p,CEN_PHY,0,0,0,1));DO(waitbits(p,CEN_PHY,0,0,4,4,4,50000));
     p->step=53;DO(change(p,CEN_PHY,0,0,0,2));DO(waitbits(p,CEN_PHY,0,0,4,8,8,50000));

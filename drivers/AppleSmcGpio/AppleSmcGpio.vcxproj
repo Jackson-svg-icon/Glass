@@ -54,13 +54,14 @@
   <ItemGroup>
     <ClCompile Include="AppleSmcGpio.c" />
     <ClCompile Include="AppleSmcGpioCore.c" />
+    <ClCompile Include="AppleSmcGpioHw.c" />
+    <ClCompile Include="AppleSmcGpioSession.c" />
     <ClCompile Include="..\AppleSmc\AppleSmcCore.c" />
-    <ClCompile Include="..\AppleSmc\AppleSmcSessionCore.c" />
-    <ClCompile Include="..\AppleSmc\AppleSmcHw.c" />
     <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleRtkitCore.c" />
     <ClInclude Include="AppleSmcGpio.h" />
     <ClInclude Include="AppleSmcGpioCore.h" />
+    <ClInclude Include="AppleSmcGpioHw.h" />
     <ClInclude Include="AppleSmcGpioIoctl.h" />
     <ClInclude Include="AppleSmcGpioTelemetry.h" />
     <Inf Include="AppleSmcGpio.inx">

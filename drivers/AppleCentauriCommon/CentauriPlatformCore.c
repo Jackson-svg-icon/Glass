@@ -30,6 +30,7 @@ static int write32(struct cen_core *c,enum cen_space s,unsigned f,uint32_t off,u
 static int fence(struct cen_core *c) {return c->host.barrier(c->host.context)?CEN_IO:CEN_OK;}
 static int idle(struct cen_core *c) {
     unsigned i;uint32_t v;
+    if(c->dart_version>=0x300)return CEN_OK;
     for(i=0;i<100;i++) {
         if(read32(c,CEN_DART,0,0x80,&v))return CEN_IO;
         if(!(v&0x80000000u))return CEN_OK;
@@ -44,7 +45,13 @@ static int command(struct cen_core *c,uint32_t value) {
     if(!result)result=idle(c);
     return result;
 }
-static int flush(struct cen_core *c) {return command(c,c->tlb_command);}
+static int flush(struct cen_core *c) {
+    if(c->dart_version>=0x300) {
+        int result=fence(c);
+        return result?result:write32(c,CEN_DART,0,CEN_DART_GEN3_TLBI_REG,c->config.sid);
+    }
+    return command(c,c->tlb_command);
+}
 static int admit_stream_state(struct cen_core *c) {
     unsigned sid;uint32_t tcr,ttbr;
     for(sid=0;sid<c->dart_streams;sid++) {
@@ -78,6 +85,7 @@ static int admit_fault_state(struct cen_core *c) {
             if(pending)return CEN_QUARANTINED;
         }
     }
+    if(c->dart_version>=0x300)return CEN_OK;
     if(c->dart_version>=0x203) {
         if(read32(c,CEN_DART,0,0x704,&c->block_error))return CEN_IO;
         if(c->block_error&0x777)return CEN_QUARANTINED;
@@ -169,7 +177,8 @@ int cen_core_init(struct cen_core *c,const struct cen_host *h,const struct cen_c
     if(!c || !h || !cfg || c->phase!=CEN_NEW || c->tables.va)return CEN_ARGUMENT;
     if(!h->allocate || !h->release || !h->read32 || !h->write32 || !h->barrier || !h->delay_ms ||
        !h->quiet || !h->prepare || !h->cycle || !h->authenticate)return CEN_ARGUMENT;
-    if(cfg->chip!=0x8142 || cfg->board!=0x24 || cfg->profile!=CEN_CORE_PROFILE || cfg->sid ||
+    if(!((cfg->chip==0x8142 && cfg->board==0x24) || (cfg->chip==0x8152 && cfg->board==0x22)) ||
+       cfg->profile!=CEN_CORE_PROFILE || cfg->sid ||
        cfg->rid[0]!=0x100 || cfg->rid[1]!=0x101 || cfg->rid[2]!=0x102 ||
        cfg->iova_base<0x2000000 || cfg->iova_base>UINT64_C(0x100000000)-CEN_CORE_APERTURE ||
        (cfg->iova_base&0x1ffffff))return CEN_IDENTITY;
@@ -182,8 +191,8 @@ int cen_core_init(struct cen_core *c,const struct cen_host *h,const struct cen_c
         return fail(c,CEN_IDENTITY);
     }
     if(((p1>>24)&15)!=14 || ((p3>>24)&63)!=42 || ((p3>>16)&63)<36 || ((p3>>16)&63)>42 ||
-       (p3&0xffff)<0x100 || (p3&0xffff)>=0x300 || !(p4&511) || (p4&511)>256 ||
-        (protect&1))return fail(c,CEN_IDENTITY);
+       (cfg->chip==0x8152 ? (p3&0xffff)!=0x300 : ((p3&0xffff)<0x100 || (p3&0xffff)>=0x300)) ||
+       !(p4&511) || (p4&511)>256 || (protect&1))return fail(c,CEN_IDENTITY);
     c->tlb_command=0x100 | ((p3&0xffff)>=0x202?0x8000:0);
     c->dart_version=p3&0xffff;c->dart_streams=p4&511;
     result=idle(c);if(result)return fail(c,result);
@@ -288,7 +297,7 @@ int cen_core_boot(struct cen_core *c,const void *firmware,size_t size) {
     STEP(allocate(c,0,CEN_CORE_PAGE,&desc));STEP(allocate(c,0,CEN_CORE_PAGE,&msi));
     put64(desc.va,image.iova);put32((uint8_t *)desc.va+8,(uint32_t)((size+4095)&~(size_t)4095));
     STEP(c->host.prepare(c->host.context,0,msi.iova)?CEN_IO:CEN_OK);
-    STEP(write32(c,CEN_BAR,0,0x807c,0x248142));STEP(write32(c,CEN_BAR,0,0x803c,0));
+    STEP(write32(c,CEN_BAR,0,0x807c,(c->config.board<<16)|c->config.chip));STEP(write32(c,CEN_BAR,0,0x803c,0));
     STEP(address(c,CEN_BAR,0,0x8044,desc.iova));STEP(write32(c,CEN_BAR,0,0x804c,0x20));
     STEP(fence(c));STEP(write32(c,CEN_BAR,0,0x9000,1));
     for(i=0;i<20000;i++) {

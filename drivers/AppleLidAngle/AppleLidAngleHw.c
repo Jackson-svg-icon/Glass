@@ -105,14 +105,14 @@ static void AppleLidAngleAscService(void *opaque)
 }
 
 static const struct ntasi_asc_ops AppleLidAngleAscOps = {
-    AppleLidAngleAscCpuRead32,
-    AppleLidAngleAscCpuWrite32,
-    AppleLidAngleAscMailboxRead32,
-    AppleLidAngleAscMailboxRead64,
-    AppleLidAngleAscMailboxWrite64,
-    AppleLidAngleAscBarrier,
-    AppleLidAngleAscBarrier,
-    AppleLidAngleAscService,
+    .cpu_read32 = AppleLidAngleAscCpuRead32,
+    .cpu_write32 = AppleLidAngleAscCpuWrite32,
+    .mailbox_read32 = AppleLidAngleAscMailboxRead32,
+    .mailbox_read64 = AppleLidAngleAscMailboxRead64,
+    .mailbox_write64 = AppleLidAngleAscMailboxWrite64,
+    .dma_read_barrier = AppleLidAngleAscBarrier,
+    .dma_write_barrier = AppleLidAngleAscBarrier,
+    .service = AppleLidAngleAscService,
 };
 
 /* ------------------------------------------------------ boot decision ---- */

@@ -26,10 +26,17 @@ build_and_run "$compiler" smc-gpio-core AppleSmcGpioCoreTests.c \
 # here with no WDK in the include path is itself part of the contract -- an
 # offline decoder can only be generated from a header that stands alone.
 build_and_run "$compiler" smc-gpio-telemetry AppleSmcGpioTelemetryTests.c
+build_and_run "$compiler" smc-gpio-session AppleSmcGpioSessionTests.c \
+    "$root/AppleSmcGpioSession.c" "$root/../AppleSmc/AppleSmcCore.c" \
+    "$root/../AppleRtkit/AppleAscCore.c" "$root/../AppleRtkit/AppleRtkitCore.c"
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang smc-gpio-core-sanitize AppleSmcGpioCoreTests.c \
         "$root/AppleSmcGpioCore.c" -fsanitize=address,undefined
     build_and_run clang smc-gpio-telemetry-sanitize \
         AppleSmcGpioTelemetryTests.c -fsanitize=address,undefined
+    build_and_run clang smc-gpio-session-sanitize AppleSmcGpioSessionTests.c \
+        "$root/AppleSmcGpioSession.c" "$root/../AppleSmc/AppleSmcCore.c" \
+        "$root/../AppleRtkit/AppleAscCore.c" "$root/../AppleRtkit/AppleRtkitCore.c" \
+        -fsanitize=address,undefined
 fi

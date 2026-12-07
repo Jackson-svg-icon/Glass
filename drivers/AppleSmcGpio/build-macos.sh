@@ -51,8 +51,8 @@ sources=(
     "$driver/AppleSmcGpioCore.c"
     "$driver/AppleSmcGpio.c"
     "$driver/../AppleSmc/AppleSmcCore.c"
-    "$driver/../AppleSmc/AppleSmcSessionCore.c"
-    "$driver/../AppleSmc/AppleSmcHw.c"
+    "$driver/AppleSmcGpioSession.c"
+    "$driver/AppleSmcGpioHw.c"
     "$driver/../AppleRtkit/AppleAscCore.c"
     "$driver/../AppleRtkit/AppleRtkitCore.c"
 )

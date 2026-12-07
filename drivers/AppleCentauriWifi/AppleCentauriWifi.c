@@ -1049,6 +1049,15 @@ NTSTATUS WifiRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     WifiStopMark(w, NT_SUCCESS(status) ? 0x24 : 0x25);
     return status;
 }
+static NTSTATUS WifiReadInitBinary(PWDFDEVICE_INIT Init, PCUNICODE_STRING Name, PVOID Value, ULONG Length) {
+    WDFKEY key; ULONG length, type; NTSTATUS status;
+    status = WdfFdoInitOpenRegistryKey(Init, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) return status;
+    status = WdfRegistryQueryValue(key, Name, Length, Value, &length, &type);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status)) return status;
+    return type == REG_BINARY && length == Length ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
 static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step, WDFDEVICE *Created) {
     static const GUID control = CEN_WIFI_INTERFACE_GUID;
     DECLARE_CONST_UNICODE_STRING(addressName, L"WifiAddress");
@@ -1056,14 +1065,29 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     WDFDEVICE device; WDF_PNPPOWER_EVENT_CALLBACKS callbacks; WDF_FDO_EVENT_CALLBACKS fdo;
     WDF_OBJECT_ATTRIBUTES attributes; WDF_TIMER_CONFIG timer;
     WDF_IO_QUEUE_CONFIG queue; WIFI_DEVICE *w; NTSTATUS status;
+    UCHAR address[6], country[2];
     UNREFERENCED_PARAMETER(Driver);
+    /* Validate provisioned identity BEFORE attaching NetAdapterCx/WifiCx so a
+     * missing WifiAddress/WifiCountry on first enumeration fails AddDevice
+     * cleanly instead of tearing down a WDFDEVICE with WifiCx attached prior to
+     * WifiDeviceInitialize (which faults WifiCx.sys on cleanup). */
+    *Step = 1; status = WifiReadInitBinary(Init, &addressName, address, sizeof(address));
+    if (!NT_SUCCESS(status)) return status;
+    if (!(address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) ||
+        (address[0] & address[1] & address[2] & address[3] & address[4] & address[5]) == 0xff ||
+        (address[0] & 1))
+        return STATUS_INVALID_PARAMETER;
+    *Step = 2; status = WifiReadInitBinary(Init, &countryName, country, sizeof(country));
+    if (!NT_SUCCESS(status)) return status;
+    if (country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z')
+        return STATUS_INVALID_PARAMETER;
     /* Steps 2-3 were the FDO name and SDDL. The N1-11 build failed NDIS miniport
      * creation inside NetAdapterCreate (step 9, 0xC000000D) with them; the NDIS
      * FDO name is NetAdapterCx/NDIS state, so the driver no longer assigns one. */
-    *Step = 1; status = NetDeviceInitConfig(Init); if (!NT_SUCCESS(status)) return status;
+    *Step = 3; status = NetDeviceInitConfig(Init); if (!NT_SUCCESS(status)) return status;
     /* WifiCx must be attached to the same device init, before the device exists;
      * it then owns the default station adapter's creation (see WifiCxInitialize). */
-    *Step = 2; status = WifiCxDeviceInitConfig(Init); if (!NT_SUCCESS(status)) return status;
+    status = WifiCxDeviceInitConfig(Init); if (!NT_SUCCESS(status)) return status;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = WifiPrepare; callbacks.EvtDeviceReleaseHardware = WifiRelease;
     callbacks.EvtDeviceD0Entry = WifiEnter; callbacks.EvtDeviceD0Exit = WifiExit;
@@ -1076,12 +1100,8 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     w = WifiGet(device); w->Bus.Device = device; w->Stopping = 1;
     KeInitializeSpinLock(&w->QueueLock); KeInitializeSpinLock(&w->DataLock);
     CenFifoInitialize(&w->Tx); CenFifoInitialize(&w->Rx);
-    *Step = 5; status = CenReadAddress(device, &addressName, w->Address); if (!NT_SUCCESS(status)) return status;
-    *Step = 6; if (w->Address[0] & 1) return STATUS_INVALID_PARAMETER;
-    *Step = 7; status = CenReadBinary(device, &countryName, w->Country, 2); if (!NT_SUCCESS(status)) return status;
-    *Step = 8; if (w->Country[0] < 'A' || w->Country[0] > 'Z' || w->Country[1] < 'A' || w->Country[1] > 'Z')
-        return STATUS_INVALID_PARAMETER;
-    w->Country[2] = 1;
+    RtlCopyMemory(w->Address, address, sizeof(address));
+    w->Country[0] = country[0]; w->Country[1] = country[1]; w->Country[2] = 1;
     /* Step 9 used to create the NetAdapter here. The station adapter is now
      * created by WifiCx's EvtWifiDeviceCreateAdapter after prepare-hardware. */
     *Step = 9; status = WifiCxInitialize(w, device); if (!NT_SUCCESS(status)) return status;

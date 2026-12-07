@@ -12,6 +12,7 @@ PnpLockdown = 1
 %Provider% = Models,NT$ARCH$.10.0...26100
 [Models.NT$ARCH$.10.0...26100]
 %Description% = Install, ACPI\AURA8130
+%DescriptionJ804% = Install, ACPI\AURA8040
 [Install.NT]
 CopyFiles = DriverFiles
 [Install.NT.Services]
@@ -47,4 +48,5 @@ AppleCentauriBus.sys = 1
 [Strings]
 Provider = "Aurora Silicon"
 Description = "Apple N1 exclusive J813 bus (experimental)"
+DescriptionJ804 = "Apple N1 exclusive J804 bus (experimental)"
 Disk = "Aurora N1 driver build"

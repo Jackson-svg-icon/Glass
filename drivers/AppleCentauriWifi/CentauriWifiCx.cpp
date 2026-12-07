@@ -95,8 +95,16 @@ static const char CxFirmwareVersion[] = "Centauri N1 Alpha";
 /*------------------------------------------------------------ capabilities */
 
 static NTSTATUS CxSetDeviceCapabilities(WDFDEVICE Device) {
-    WIFI_DEVICE_CAPABILITIES capabilities;
+    /* Pad behind the WiFiCx 1.0 struct with zeroes so newer WifiCx.sys builds
+     * (e.g. 26100.4202) reading trailing 1.1/1.2 fields without a Size guard
+     * never read uninitialized stack / security cookie / LR. */
+    union {
+        WIFI_DEVICE_CAPABILITIES Caps;
+        UCHAR ZeroPad[sizeof(WIFI_DEVICE_CAPABILITIES) + 64];
+    } storage;
+    WIFI_DEVICE_CAPABILITIES &capabilities = storage.Caps;
     NTSTATUS status;
+    RtlZeroMemory(&storage, sizeof(storage));
     WIFI_DEVICE_CAPABILITIES_INIT(&capabilities);
     capabilities.HardwareRadioState = TRUE;
     capabilities.SoftwareRadioState = TRUE;
@@ -118,7 +126,17 @@ static NTSTATUS CxSetDeviceCapabilities(WDFDEVICE Device) {
 }
 
 static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device) {
-    WIFI_STATION_CAPABILITIES capabilities;
+    /* Windows 11 26100.4202 WifiCx.sys passes a WiFiCx 1.0 (0x88-byte)
+     * WIFI_STATION_CAPABILITIES pointer straight to its internal 1.2 handler,
+     * which reads +0x88..+0xb8 (NumAkmsSupported, AkmsList, etc.) without
+     * checking Size. Zero-pad the backing storage to 256 bytes so trailing
+     * 1.2 fields always read as zero instead of stack cookie / return address. */
+    union {
+        WIFI_STATION_CAPABILITIES Caps;
+        UCHAR ZeroPad[256];
+    } storage;
+    WIFI_STATION_CAPABILITIES &capabilities = storage.Caps;
+    RtlZeroMemory(&storage, sizeof(storage));
     WIFI_STATION_CAPABILITIES_INIT(&capabilities);
     /* The firmware owns the medium; Windows' supplicant owns the RSNA 4-way
      * handshake (the connect is keyless) and hands the driver its keys through
@@ -558,11 +576,14 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         status = STATUS_CANCELLED;
     } else if (!cx->RadioOn || !W->Ready || !CenHealthy(&W->Bus)) {
         status = STATUS_INVALID_DEVICE_STATE;
-    } else if (!req.SsidLength || !req.RsnaPsk || !req.Ccmp || req.MfpEnabled) {
+    } else if (!req.SsidLength || !req.RsnaPsk || !req.Ccmp) {
         status = STATUS_NOT_SUPPORTED;
     } else {
         /* Keyless join: no key lookup. Windows' supplicant runs the handshake
-         * after the association result below reports the port unauthorized. */
+         * after the association result below reports the port unauthorized.
+         * Accept req.MfpEnabled for WPA2/WPA3 transition APs (MFPC=1, MFPR=0)
+         * and associate with MFPC=0/pmf=0; reject only APs requiring MFP
+         * (RsnCapabilities bit 6 = MFPR). */
         if (W->Connected || W->UsedSession) {
             (void)WifiDisconnect(W);
             cx->Associated = FALSE;
@@ -572,7 +593,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             CHAR bestRssi = -127;
             for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
                 const CEN_WIFI_BSS *b = &W->Known[i];
-                if (b->Wpa2Ccmp && b->Band <= 1 && b->SsidLength == req.SsidLength &&
+                if (b->Wpa2Ccmp && b->Band <= 1 && !(b->RsnCapabilities & 0x40u) &&
+                    b->SsidLength == req.SsidLength &&
                     RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
                     (!req.BssCount || b->Rssi > bestRssi)) {
                     bestRssi = b->Rssi;
@@ -583,6 +605,50 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
                 }
             }
         }
+        /* If Windows passed only a single 2.4 GHz BSSID, prefer a strong
+         * matching 5 GHz (802.11ac) BSS from the known table first. */
+        if (req.BssCount == 1) {
+            const CEN_WIFI_BSS *best5 = NULL;
+            for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
+                const CEN_WIFI_BSS *b = &W->Known[i];
+                if (b->Wpa2Ccmp && b->Band == 1 && !(b->RsnCapabilities & 0x40u) &&
+                    b->SsidLength == req.SsidLength &&
+                    RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
+                    RtlCompareMemory(b->Bssid, req.Bss[0].Bssid, 6) != 6 &&
+                    (!best5 || b->Rssi > best5->Rssi)) {
+                    best5 = b;
+                }
+            }
+            if (best5) {
+                req.Bss[1] = req.Bss[0];
+                RtlCopyMemory(req.Bss[0].Bssid, best5->Bssid, 6);
+                req.Bss[0].Channel = best5->Channel;
+                req.Bss[0].Band = best5->Band;
+                req.BssCount = 2;
+            }
+        }
+        /* Prefer 5 GHz (802.11ac) BSSes over 2.4 GHz when Windows supplies
+         * multiple BSSIDs for the same SSID, and rotate across matching BSSes
+         * on repeated connect retries so a single non-responding AP cannot
+         * starve the rest of the ESS. */
+        if (req.BssCount > 1) {
+            ULONG pass, j;
+            for (pass = 0; pass < req.BssCount; ++pass) {
+                for (j = 0; j + 1 < req.BssCount; ++j) {
+                    const CEN_WIFI_BSS *a = CxLookupBss(W, req.Bss[j].Bssid, req.Ssid, req.SsidLength,
+                                                        &frameCopy, &frameLen, &probeResp);
+                    if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
+                    const CEN_WIFI_BSS *b = CxLookupBss(W, req.Bss[j + 1].Bssid, req.Ssid, req.SsidLength,
+                                                        &frameCopy, &frameLen, &probeResp);
+                    if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
+                    if (a && b && a->Band == 0 && b->Band == 1) {
+                        auto tmp = req.Bss[j];
+                        req.Bss[j] = req.Bss[j + 1];
+                        req.Bss[j + 1] = tmp;
+                    }
+                }
+            }
+        }
         status = STATUS_NOT_FOUND;
         for (i = 0; i < req.BssCount; ++i) {
             if (cx->ConnectAbort || W->Stopping) { status = STATUS_CANCELLED; break; }
@@ -590,6 +656,10 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             const CEN_WIFI_BSS *bss = CxLookupBss(W, req.Bss[i].Bssid, req.Ssid, req.SsidLength,
                                                   &frameCopy, &frameLen, &probeResp);
             if (!bss) continue;
+            if (bss->RsnCapabilities & 0x40u) {
+                status = STATUS_NOT_SUPPORTED;
+                continue;
+            }
             chosenBss = *bss;
             attempted = TRUE;
             RtlZeroMemory(&join, sizeof(join));
@@ -613,10 +683,61 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             }
             if (W->Bus.Faulted || cx->ConnectAbort || W->Stopping) break;
         }
+        /* Fallback: if none of Windows' preferred BSSIDs were in our partial
+         * scan/known table, try the strongest known matching SSID candidate. */
+        if (!attempted && !cx->ConnectAbort && !W->Stopping && !W->Bus.Faulted) {
+            const CEN_WIFI_BSS *best = NULL;
+            for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
+                const CEN_WIFI_BSS *b = &W->Known[i];
+                if (b->Wpa2Ccmp && b->Band <= 1 && !(b->RsnCapabilities & 0x40u) &&
+                    b->SsidLength == req.SsidLength &&
+                    RtlCompareMemory(b->Ssid, req.Ssid, req.SsidLength) == req.SsidLength &&
+                    (!best || b->Rssi > best->Rssi)) {
+                    best = b;
+                }
+            }
+            if (best) {
+                if (frameCopy) { ExFreePoolWithTag(frameCopy, 'fneC'); frameCopy = NULL; frameLen = 0; probeResp = FALSE; }
+                const CEN_WIFI_BSS *bss = CxLookupBss(W, best->Bssid, req.Ssid, req.SsidLength,
+                                                      &frameCopy, &frameLen, &probeResp);
+                if (bss) {
+                    chosenBss = *bss;
+                    attempted = TRUE;
+                    RtlZeroMemory(&join, sizeof(join));
+                    RtlCopyMemory(join.Bssid, chosenBss.Bssid, 6);
+                    join.SsidLength = req.SsidLength;
+                    RtlCopyMemory(join.Ssid, req.Ssid, req.SsidLength);
+                    status = WifiConnect(W, &join);
+                    connectCount = WifiConnectSnapshot(W, connectRecord);
+                    if (NT_SUCCESS(status)) {
+                        cx->Associated = TRUE;
+                        cx->AssociatedPort = portId;
+                        cx->DisconnectNotify = FALSE;
+                        RtlCopyMemory(cx->Bssid, chosenBss.Bssid, 6);
+                        cx->Band = chosenBss.Band;
+                        cx->Channel = chosenBss.Channel;
+                        cx->Rssi = chosenBss.Rssi;
+                        assocRequestLength = CxAssociationRequest(W, &join, assocRequest);
+                        ++cx->Connects;
+                    }
+                }
+            }
+        }
     }
     if (!NT_SUCCESS(status)) {
         if (cx->ConnectAbort || W->Stopping) status = STATUS_CANCELLED;
         ++cx->ConnectFailures;
+    }
+    if (!connectCount) {
+        RtlZeroMemory(connectRecord, sizeof(connectRecord));
+        connectRecord[0] = 0x31435743u; /* CWC1 (pre-connect diagnostic) */
+        connectRecord[1] = (ULONG)status;
+        connectRecord[2] = (ULONG)req.SsidLength | ((ULONG)req.RsnaPsk << 8) |
+                           ((ULONG)req.Ccmp << 16) | ((ULONG)req.MfpEnabled << 24);
+        connectRecord[3] = req.BssCount | ((W->Scan.Count & 0xffu) << 16) | ((W->KnownCount & 0xffu) << 24);
+        connectRecord[4] = (ULONG)cx->RadioOn | ((ULONG)W->Ready << 8) |
+                           ((ULONG)W->Bus.Faulted << 16) | ((ULONG)cx->ConnectAbort << 24);
+        connectCount = WIFI_CONNECT_RECORD;
     }
     cx->LastConnectStatus = status;
     cx->ConnectPending = FALSE;
@@ -788,6 +909,8 @@ static NTSTATUS CxAddCipherKeys(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header
     }
     for (i = 0; NT_SUCCESS(status) && i < described; ++i) {
         const CEN_WDI_KEY_DESC *k = &keys[i];
+        if (k->Cipher == WDI_CIPHER_ALGO_BIP || k->Cipher == WDI_CIPHER_ALGO_BIP_GMAC_256)
+            continue; /* IGTK (PMF broadcast management) accepted as no-op */
         if (!k->Ccmp)
             status = STATUS_NOT_SUPPORTED;
         else if (k->Length != 16)
@@ -800,8 +923,11 @@ static NTSTATUS CxAddCipherKeys(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header
         else
             status = STATUS_INVALID_PARAMETER;
     }
-    for (i = 0; NT_SUCCESS(status) && i < described; ++i)
+    for (i = 0; NT_SUCCESS(status) && i < described; ++i) {
+        if (keys[i].Cipher == WDI_CIPHER_ALGO_BIP || keys[i].Cipher == WDI_CIPHER_ALGO_BIP_GMAC_256)
+            continue;
         status = WifiKeyInstall(W, &keys[i]);
+    }
     /* Only a message that described at least one key, with this association's
      * pairwise key now in firmware, may open the port. A message that parsed to
      * zero keys, or one that installed only a group key, must not open the

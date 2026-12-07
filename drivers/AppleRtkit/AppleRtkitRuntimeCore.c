@@ -67,6 +67,8 @@ static int receive_once(struct ntasi_rtkit_runtime *runtime,
         runtime->last_rx_payload = message->payload;
         runtime->last_rx_endpoint = message->endpoint;
         runtime->messages_received++;
+    } else if (status == NTASI_ASC_NO_MESSAGE && runtime->ops.poll_idle != NULL) {
+        runtime->ops.poll_idle(runtime->opaque);
     }
     return status;
 }

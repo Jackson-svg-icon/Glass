@@ -50,6 +50,8 @@ static uint64_t NowUs(void *Context){UNREFERENCED_PARAMETER(Context);return KeQu
 #define N1_CAPS_ADDRESS 0x4e3143415053ULL /* "N1CAPS" */
 #define N1_RELINK_CALL  0x4e31524c4e4bULL /* "N1RLNK" */
 #define N1_RELINK_ACK   0x4e31524c414bULL /* "N1RLAK" */
+#define N1_TLBI_CALL    0x4e31544c4249ULL /* "N1TLBI" */
+#define N1_TLBI_ACK     0x4e31544c414bULL /* "N1TLAK" */
 static VOID Hvc(UINT64 X[4]) {
     register UINT64 x0 __asm__("x0")=X[0];register UINT64 x1 __asm__("x1")=X[1];
     register UINT64 x2 __asm__("x2")=X[2];register UINT64 x3 __asm__("x3")=X[3];
@@ -71,6 +73,19 @@ static int Relink(void *Context,uint32_t Info[4]) {
         Info[2]=(uint32_t)x[1];Info[3]=(uint32_t)x[2];
         result=x[0]==N1_RELINK_ACK && x[1]==0?0:-1;
     }
+    KeRevertToUserAffinityThreadEx(old);
+    return result;
+}
+/* T8152 Gen3 DART TLB invalidation via Aura EL2 (shared TLBI aperture stays
+ * outside guest Stage-2). Only SID 0 is permitted; boot CPU affinity matches
+ * the census/relink HVC contract. */
+static int Gen3Tlbi(BUS_CONTEXT *b,uint32_t Sid) {
+    UINT64 x[4];KAFFINITY old;int result;
+    UNREFERENCED_PARAMETER(b);
+    if(Sid!=0)return -1;
+    old=KeSetSystemAffinityThreadEx((KAFFINITY)1);
+    x[0]=N1_TLBI_CALL;x[1]=Sid;x[2]=1;x[3]=0;Hvc(x);
+    result=(x[0]==N1_TLBI_ACK && x[1]==0)?0:-1;
     KeRevertToUserAffinityThreadEx(old);
     return result;
 }
@@ -109,7 +124,11 @@ static int WriteCore(void *Context,enum cen_space Space,unsigned Function,uint32
     BUS_CONTEXT *b=Context;PUCHAR r;
     if(Space==CEN_PCI)return WritePcie(b,CEN_ECAM,Function,Offset,4,Value);
     if(Offset&3)return -1;
-    if(Space==CEN_DART) {if(Offset>Sizes[1]-4 || !b->Mapped[1])return -1;r=b->Mapped[1]+Offset;}
+    if(Space==CEN_DART) {
+        if(Offset==CEN_DART_GEN3_TLBI_REG)return Gen3Tlbi(b,Value);
+        if(Offset>Sizes[1]-4 || !b->Mapped[1])return -1;
+        r=b->Mapped[1]+Offset;
+    }
     else {if(Function>2 || !b->Bars[Function] || Offset>b->BarLengths[Function]-4)return -1;r=b->Bars[Function]+Offset;}
     WRITE_REGISTER_ULONG((PULONG)r,Value);KeMemoryBarrier();return 0;
 }
@@ -184,17 +203,24 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
 }
 static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     DECLARE_CONST_UNICODE_STRING(name,L"FirmwareSha256");
-    static const PCWSTR paths[2]={
+    static const PCWSTR j813Paths[2]={
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j813-ftab.bin",
         L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",
     };
+    static const PCWSTR j804Paths[3]={
+        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j804-ftab.bin",
+        L"\\SystemRoot\\System32\\drivers\\j804-ftab-ticket.bin",
+        L"\\SystemRoot\\System32\\drivers\\j804-ftab.bin",
+    };
+    const PCWSTR *paths=b->Pcie.t8152?j804Paths:j813Paths;
+    ULONG pathCount=b->Pcie.t8152?RTL_NUMBER_OF(j804Paths):RTL_NUMBER_OF(j813Paths);
     WDFKEY key;ULONG length=0,type=0,i;HANDLE file=NULL;
     IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;NTSTATUS status=STATUS_OBJECT_NAME_NOT_FOUND;
     status=WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ,WDF_NO_OBJECT_ATTRIBUTES,&key);
     if(!NT_SUCCESS(status))return status;
     status=WdfRegistryQueryValue(key,&name,sizeof(b->FirmwareHash),b->FirmwareHash,&length,&type);WdfRegistryClose(key);
     if(!NT_SUCCESS(status) || type!=REG_BINARY || length!=32)return STATUS_INVALID_IMAGE_HASH;
-    for(i=0;i<RTL_NUMBER_OF(paths);i++) {
+    for(i=0;i<pathCount;i++) {
         UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;
         RtlInitUnicodeString(&path,paths[i]);
         InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
@@ -409,10 +435,12 @@ NTSTATUS BusQueryStop(WDFDEVICE Device){BusMark(BusContext(Device),0x01,STATUS_S
 NTSTATUS BusQueryRemove(WDFDEVICE Device){BusMark(BusContext(Device),0x02,STATUS_SUCCESS);return STATUS_SUCCESS;}
 VOID BusSurpriseRemoval(WDFDEVICE Device){BusMark(BusContext(Device),0x03,STATUS_SUCCESS);}
 NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
-    BUS_CONTEXT *b=BusContext(Device);ULONG i,j,count,seen=0,phase;NTSTATUS status;
+    static const UINT64 j804Bases[6]={0x1cb0000000,0x388000000,0x388028000,0x38f010000,0x31a00000c,0xb80000000};
+    BUS_CONTEXT *b=BusContext(Device);ULONG i,j,count,seenJ813=0,seenJ804=0,memCount=0,phase;NTSTATUS status;
+    BOOLEAN isJ804;const UINT64 *bases;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
-    const struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000};
+    struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000};
     if(b->ResourcesHeld)return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
@@ -421,6 +449,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
     for(i=0;i<count;i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR raw=WdfCmResourceListGetDescriptor(Raw,i),r=WdfCmResourceListGetDescriptor(Translated,i);
+        BOOLEAN matched=FALSE;
         if(!raw || !r || raw->Type!=r->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
         /* ACPI private metadata is opaque, not another owned address range. */
         if(r->Type==CmResourceTypeDevicePrivate)continue;
@@ -429,12 +458,24 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
            raw->Flags!=CM_RESOURCE_MEMORY_READ_WRITE || r->Flags!=CM_RESOURCE_MEMORY_READ_WRITE ||
            raw->ShareDisposition!=CmResourceShareDeviceExclusive ||
            r->ShareDisposition!=CmResourceShareDeviceExclusive)return STATUS_DEVICE_CONFIGURATION_ERROR;
-        for(j=0;j<6;j++)if((UINT64)r->u.Memory.Start.QuadPart==Bases[j] && r->u.Memory.Length==Sizes[j])break;
-        if(j==6 || (seen&(1u<<j)))return STATUS_DEVICE_CONFIGURATION_ERROR;seen|=1u<<j;
+        memCount++;
+        for(j=0;j<6;j++)if((UINT64)r->u.Memory.Start.QuadPart==Bases[j] && r->u.Memory.Length==Sizes[j]) {
+            if(seenJ813&(1u<<j))return STATUS_DEVICE_CONFIGURATION_ERROR;
+            seenJ813|=1u<<j;matched=TRUE;break;
+        }
+        for(j=0;j<6;j++)if((UINT64)r->u.Memory.Start.QuadPart==j804Bases[j] && r->u.Memory.Length==Sizes[j]) {
+            if(seenJ804&(1u<<j))return STATUS_DEVICE_CONFIGURATION_ERROR;
+            seenJ804|=1u<<j;matched=TRUE;break;
+        }
+        if(!matched)return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    if(seen!=0x3f)return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if(memCount!=6 || (seenJ813!=0x3f && seenJ804!=0x3f))return STATUS_DEVICE_CONFIGURATION_ERROR;
+    isJ804=(seenJ804==0x3f);
+    bases=isJ804?j804Bases:Bases;
+    b->Pcie.t8152=isJ804?1u:0u;
+    if(isJ804){config.chip=0x8152;config.board=0x22;}
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
-    for(i=0;i<5;i++) {PHYSICAL_ADDRESS pa;pa.QuadPart=Bases[i];b->Mapped[i]=MmMapIoSpaceEx(pa,Sizes[i],PAGE_READWRITE|PAGE_NOCACHE);
+    for(i=0;i<5;i++) {PHYSICAL_ADDRESS pa;pa.QuadPart=bases[i];b->Mapped[i]=MmMapIoSpaceEx(pa,Sizes[i],PAGE_READWRITE|PAGE_NOCACHE);
         if(!b->Mapped[i]){Unmap(b);return STATUS_INSUFFICIENT_RESOURCES;}}
     b->ResourcesHeld=TRUE;
     /* Pin all transport resources before the first hardware mutation. */

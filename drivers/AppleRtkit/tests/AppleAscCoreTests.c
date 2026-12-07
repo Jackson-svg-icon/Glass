@@ -279,10 +279,158 @@ static void test_receive(void)
     check(fake.read_barriers == 1, "receive completes through DMA read barrier");
 }
 
+struct fake_v8_asc {
+    uint32_t status;
+    uint64_t rx_lo;
+    uint64_t rx_hi;
+    uint64_t tx_lo;
+    uint64_t tx_hi;
+    uint32_t last_read_pair_offset;
+    uint32_t last_write_pair_offset;
+    unsigned pair_reads;
+    unsigned pair_writes;
+    unsigned read_barriers;
+    unsigned write_barriers;
+};
+
+static uint32_t fake_v8_cpu_read32(void *opaque, uint32_t offset)
+{
+    (void)opaque;
+    (void)offset;
+    return 0;
+}
+
+static void fake_v8_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
+{
+    (void)opaque;
+    (void)offset;
+    (void)value;
+}
+
+static uint32_t fake_v8_mbox_read32(void *opaque, uint32_t offset)
+{
+    struct fake_v8_asc *f = opaque;
+
+    check(offset == 0x20u, "v8 status read uses +0x20");
+    return f->status;
+}
+
+static uint64_t fake_v8_mbox_read64(void *opaque, uint32_t offset)
+{
+    (void)opaque;
+    (void)offset;
+    check(false, "v8 postoffice must use paired reads");
+    return 0;
+}
+
+static void fake_v8_mbox_write64(void *opaque, uint32_t offset, uint64_t value)
+{
+    (void)opaque;
+    (void)offset;
+    (void)value;
+    check(false, "v8 postoffice must use paired writes");
+}
+
+static void fake_v8_mbox_read_pair(void *opaque, uint32_t offset,
+                                   uint64_t *lo, uint64_t *hi)
+{
+    struct fake_v8_asc *f = opaque;
+
+    f->last_read_pair_offset = offset;
+    f->pair_reads++;
+    *lo = f->rx_lo;
+    *hi = f->rx_hi;
+}
+
+static void fake_v8_mbox_write_pair(void *opaque, uint32_t offset,
+                                    uint64_t lo, uint64_t hi)
+{
+    struct fake_v8_asc *f = opaque;
+
+    f->last_write_pair_offset = offset;
+    f->pair_writes++;
+    f->tx_lo = lo;
+    f->tx_hi = hi;
+}
+
+static void fake_v8_read_barrier(void *opaque)
+{
+    ((struct fake_v8_asc *)opaque)->read_barriers++;
+}
+
+static void fake_v8_write_barrier(void *opaque)
+{
+    ((struct fake_v8_asc *)opaque)->write_barriers++;
+}
+
+static void test_v8_postoffice(void)
+{
+    struct ntasi_asc_transport transport;
+    struct ntasi_asc_message msg = {
+        .payload = UINT64_C(0x1122334455667788),
+        .endpoint = 0x20u,
+    };
+    struct ntasi_asc_message rx;
+    struct fake_v8_asc fake;
+    struct ntasi_asc_ops ops = {
+        .cpu_read32 = fake_v8_cpu_read32,
+        .cpu_write32 = fake_v8_cpu_write32,
+        .mailbox_read32 = fake_v8_mbox_read32,
+        .mailbox_read64 = fake_v8_mbox_read64,
+        .mailbox_write64 = fake_v8_mbox_write64,
+        .dma_read_barrier = fake_v8_read_barrier,
+        .dma_write_barrier = fake_v8_write_barrier,
+        .mailbox_read_pair = fake_v8_mbox_read_pair,
+        .mailbox_write_pair = fake_v8_mbox_write_pair,
+    };
+    struct ntasi_asc_ops missing_pair = ops;
+
+    missing_pair.mailbox_read_pair = NULL;
+    check(ntasi_asc_init_variant(&transport, &missing_pair, &ntasi_asc_hw_v8,
+                                 &fake, 4) == NTASI_ASC_ERR_ARGUMENT,
+          "v8 requires mailbox_read_pair");
+    missing_pair = ops;
+    missing_pair.mailbox_write_pair = NULL;
+    check(ntasi_asc_init_variant(&transport, &missing_pair, &ntasi_asc_hw_v8,
+                                 &fake, 4) == NTASI_ASC_ERR_ARGUMENT,
+          "v8 requires mailbox_write_pair");
+
+    memset(&fake, 0, sizeof(fake));
+    check(ntasi_asc_init_variant(&transport, &ops, &ntasi_asc_hw_v8,
+                                 &fake, 3) == NTASI_ASC_OK,
+          "v8 postoffice init");
+    check(!ntasi_asc_can_send(&transport), "v8 status 0 has no send credits");
+    check(!ntasi_asc_can_receive(&transport), "v8 status 0 has no rx count");
+    check(ntasi_asc_send(&transport, &msg) == NTASI_ASC_ERR_SEND_TIMEOUT,
+          "v8 send times out when credit nibble is zero");
+    check(ntasi_asc_receive(&transport, &rx) == NTASI_ASC_NO_MESSAGE,
+          "v8 receive returns NO_MESSAGE when rx nibble is zero");
+
+    fake.status = 0x100u; /* 1 send slot free */
+    check(ntasi_asc_can_send(&transport), "v8 status 0x100 allows send");
+    check(ntasi_asc_send(&transport, &msg) == NTASI_ASC_OK, "v8 paired send");
+    check(fake.pair_writes == 1 && fake.last_write_pair_offset == 0x10u &&
+              fake.tx_lo == msg.payload && fake.tx_hi == msg.endpoint &&
+              fake.write_barriers == 1,
+          "v8 send writes paired payload/endpoint at +0x10");
+
+    fake.status = 0x001u; /* 1 rx message queued */
+    fake.rx_lo = UINT64_C(0xfedcba9876543210);
+    fake.rx_hi = 0x20u;
+    check(ntasi_asc_can_receive(&transport), "v8 status 0x1 allows receive");
+    check(ntasi_asc_receive(&transport, &rx) == NTASI_ASC_OK,
+          "v8 paired receive");
+    check(fake.pair_reads == 1 && fake.last_read_pair_offset == 0u &&
+              rx.payload == fake.rx_lo && rx.endpoint == 0x20u &&
+              fake.read_barriers == 1,
+          "v8 receive reads paired payload/endpoint at +0x00");
+}
+
 int main(void)
 {
     test_register_contract();
     test_t8015_variant();
+    test_v8_postoffice();
     test_cpu_control();
     test_bounded_cpu_stop();
     test_send_and_timeout();

@@ -207,6 +207,9 @@ struct ntasi_rtkit_runtime_ops {
      * with four positional members, so the field stays NULL there.
      */
     void (*after_release)(void *opaque);
+    /* Optional delay on an empty receive poll. Iteration-only budgets can
+     * expire before firmware responds on a faster host CPU. */
+    void (*poll_idle)(void *opaque);
 };
 
 struct ntasi_rtkit_runtime {

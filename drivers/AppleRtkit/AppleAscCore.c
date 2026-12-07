@@ -18,6 +18,17 @@ const struct ntasi_asc_hw ntasi_asc_hw_v4 = {
     .i2a_recv1 = NTASI_ASC_MBOX_I2A_RECV1,
 };
 
+/* T8152 (M6) ASCWrap v8: status nibble counts, atomic paired mailbox accesses. */
+const struct ntasi_asc_hw ntasi_asc_hw_v8 = {
+    .a2i_control = 0x20u,
+    .i2a_control = 0x20u,
+    .a2i_send0 = 0x10u,
+    .a2i_send1 = 0x18u,
+    .i2a_recv0 = 0u,
+    .i2a_recv1 = 8u,
+    .postoffice = true,
+};
+
 const struct ntasi_asc_hw ntasi_asc_hw_t8015 = {
     .a2i_control = NTASI_T8015_MBOX_A2I_CONTROL,
     .i2a_control = NTASI_T8015_MBOX_I2A_CONTROL,
@@ -45,7 +56,9 @@ int ntasi_asc_init_variant(struct ntasi_asc_transport *transport,
     if (transport == NULL || ops == NULL || hw == NULL ||
         ops->cpu_read32 == NULL || ops->cpu_write32 == NULL ||
         ops->mailbox_read32 == NULL || ops->mailbox_read64 == NULL ||
-        ops->mailbox_write64 == NULL || poll_limit == 0)
+        ops->mailbox_write64 == NULL || poll_limit == 0 ||
+        (hw->postoffice &&
+         (ops->mailbox_read_pair == NULL || ops->mailbox_write_pair == NULL)))
         return NTASI_ASC_ERR_ARGUMENT;
 
     *transport = (struct ntasi_asc_transport){
@@ -119,6 +132,9 @@ int ntasi_asc_cpu_stop_bounded(struct ntasi_asc_transport *transport,
 
 bool ntasi_asc_can_send(struct ntasi_asc_transport *transport)
 {
+    if (transport->hw->postoffice)
+        return (transport->ops.mailbox_read32(transport->opaque, 0x20u) &
+                0xf00u) != 0;
     return (transport->ops.mailbox_read32(transport->opaque,
                                           transport->hw->a2i_control) &
             NTASI_ASC_MBOX_CONTROL_FULL) == 0;
@@ -126,6 +142,9 @@ bool ntasi_asc_can_send(struct ntasi_asc_transport *transport)
 
 bool ntasi_asc_can_receive(struct ntasi_asc_transport *transport)
 {
+    if (transport->hw->postoffice)
+        return (transport->ops.mailbox_read32(transport->opaque, 0x20u) &
+                0xfu) != 0;
     return (transport->ops.mailbox_read32(transport->opaque,
                                           transport->hw->i2a_control) &
             NTASI_ASC_MBOX_CONTROL_EMPTY) == 0;
@@ -143,6 +162,12 @@ int ntasi_asc_send(struct ntasi_asc_transport *transport,
         if (ntasi_asc_can_send(transport)) {
             if (transport->ops.dma_write_barrier != NULL)
                 transport->ops.dma_write_barrier(transport->opaque);
+            if (transport->hw->postoffice) {
+                transport->ops.mailbox_write_pair(transport->opaque, 0x10u,
+                                                  message->payload,
+                                                  message->endpoint);
+                return NTASI_ASC_OK;
+            }
             transport->ops.mailbox_write64(transport->opaque,
                                            transport->hw->a2i_send0,
                                            message->payload);
@@ -164,10 +189,17 @@ int ntasi_asc_receive(struct ntasi_asc_transport *transport,
     if (!ntasi_asc_can_receive(transport))
         return NTASI_ASC_NO_MESSAGE;
 
-    message->payload = transport->ops.mailbox_read64(
-        transport->opaque, transport->hw->i2a_recv0);
-    message->endpoint = (uint32_t)transport->ops.mailbox_read64(
-        transport->opaque, transport->hw->i2a_recv1);
+    if (transport->hw->postoffice) {
+        uint64_t hi = 0;
+        transport->ops.mailbox_read_pair(transport->opaque, 0u,
+                                         &message->payload, &hi);
+        message->endpoint = (uint32_t)hi;
+    } else {
+        message->payload = transport->ops.mailbox_read64(
+            transport->opaque, transport->hw->i2a_recv0);
+        message->endpoint = (uint32_t)transport->ops.mailbox_read64(
+            transport->opaque, transport->hw->i2a_recv1);
+    }
     if (transport->ops.dma_read_barrier != NULL)
         transport->ops.dma_read_barrier(transport->opaque);
     return NTASI_ASC_OK;

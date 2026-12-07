@@ -171,7 +171,11 @@ invalid:
  * RxHold keeps it from Windows until the association result is indicated. */
 static VOID WifiPortAssociated(WIFI_DEVICE *W) {
     UINT64 now = CenNow();
+    ULONG preRx = W->Gate.EapolRx, preLen = W->Gate.EapolRxLength;
+    UINT64 preTime = W->Gate.FirstEapolRxTime;
     RtlZeroMemory(&W->Gate, FIELD_OFFSET(WIFI_PORT_DIAG, Associations));
+    W->Gate.EapolRx = preRx; W->Gate.EapolRxLength = preLen;
+    W->Gate.FirstEapolRxTime = preTime;
     W->Gate.AssocTime = now; ++W->Gate.Associations;
     W->Join.AssocTime = now;
     W->Connected = TRUE;
@@ -415,7 +419,7 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
                 BOOLEAN eapol = WifiIsEapol(packet + padding, size), queued = FALSE;
                 /* Footer bit 24 frames are still dropped, now with a reason. */
                 if (footer & (1u << 24)) { if (eapol) ++W->Gate.EapolRxFooter; else ++W->Gate.OtherRxFooter; }
-                else if (port == CenPortClosed) { if (eapol) ++W->Gate.EapolRxClosed; }
+                else if (port == CenPortClosed && !(W->JoinPending && eapol)) { if (eapol) ++W->Gate.EapolRxClosed; }
                 else if (port == CenPortEapolOnly && !eapol) ++W->Gate.GateRxDropped;
                 else if (CenFifoPush(&W->Rx, packet + padding, size)) { /* Queued for NetAdapterCx. */
                     queued = TRUE;
@@ -549,7 +553,7 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
                  !(rxcStatus == STATUS_DEVICE_PROTOCOL_ERROR && W->ReplyStatus == 0x187u))
             s = rxcStatus;
     }
-    CenPut16(start + 5, 385); CenPut16(start + 7, 18);
+    CenPut16(start + 5, W->Bus.Platform.ChipId == 0x8152u ? 386u : 385u); CenPut16(start + 7, 18);
     for (slot = 0; slot < 3; ++slot) RtlCopyMemory(start + 9 + slot * 6, W->Address, 6);
     if (NT_SUCCESS(s)) { W->StartStep = 32; s = WifiCommand(W, 2, start, sizeof(start)); }
     /* Linux: `ip link set wlan0 up` makes cfg80211 send setPowerSaveMode (7)
@@ -604,13 +608,48 @@ static NTSTATUS WifiScanFinish(WIFI_DEVICE *W, NTSTATUS Status, BOOLEAN Ambiguou
     W->ScanState.Status = Status; W->ScanState.Phase = CenScanDone;
     return Status;
 }
+static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Value, USHORT Length) {
+    if (*Used > 1024 || Length > 1024u - *Used || 1024u - *Used - Length < 4) return FALSE;
+    CenPut16(Buffer + *Used, Tag); CenPut16(Buffer + *Used + 2, Length);
+    RtlCopyMemory(Buffer + *Used + 4, Value, Length); *Used = (USHORT)(*Used + 4 + Length);
+    return TRUE;
+}
 static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
-    UCHAR scan[14] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 110, 0, 110, 0, 0, 0};
+    static const UCHAR channels[38] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
+        116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165,
+    };
+    /* Keep passive dwell non-zero (T8152 N1 firmware rejects zero passive dwell
+     * in scan command 65551) while keeping a full 38-channel 3-chunk scan under
+     * ~2.2 s so Windows' 4000 ms WDI_TASK_SCAN MaximumScanTime does not abort
+     * before CONNECT. */
+    UCHAR scan[128] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 35, 0, 55, 0, 35, 0};
     CEN_SCAN_STATE *s = &W->ScanState; NTSTATUS status; ULONGLONG now = CenNow();
+    USHORT used = 14;
     scan[0] = (UCHAR)(s->Chunk + 1);
+    if (W->Bus.Platform.ChipId == 0x8152u) {
+        /* T8152 (0x8152) N1 firmware requires non-zero passive dwell plus
+         * TLV 0x104 (channel list, 13 entries/chunk) and TLV 0x165 (OCE flags). */
+        static const UCHAR oce[5] = {0, 0, 1, 0, 0};
+        UCHAR list[1 + 4 * 13] = {0};
+        ULONG first = s->Chunk * 13u;
+        ULONG n = first < RTL_NUMBER_OF(channels) ? RTL_NUMBER_OF(channels) - first : 0;
+        ULONG i;
+        if (n > 13) n = 13;
+        list[0] = (UCHAR)n;
+        for (i = 0; i < n; ++i) {
+            UCHAR ch = channels[first + i];
+            list[1 + 4 * i] = ch;
+            list[2 + 4 * i] = (UCHAR)(ch > 14 ? 1 : 0);
+        }
+        if (!WifiTlv(scan, &used, 0x104u, list, (USHORT)(1 + 4 * n)) ||
+            !WifiTlv(scan, &used, 0x165u, oce, sizeof(oce)))
+            return WifiScanFinish(W, STATUS_BUFFER_OVERFLOW, FALSE);
+    }
     s->ChannelsBase = W->ChannelsSeen; s->DoneBase = W->ScansDone;
     s->AckValid = FALSE; s->AckStatus = s->TerminalStatus = 0;
-    status = WifiCommandStart(W, 65551, scan, sizeof(scan), &s->Sequence);
+    status = WifiCommandStart(W, 65551, scan, used, &s->Sequence);
     if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, FALSE);
     s->CommandDeadline = now + 1500; s->ChunkDeadline = now + 8000;
     s->Phase = CenScanStartAck; return STATUS_PENDING;
@@ -653,6 +692,8 @@ NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
     }
     if (s->Phase == CenScanStartAck || s->Phase == CenScanStopAck) {
         if (s->AckValid) {
+            if (s->Phase == CenScanStopAck && s->AckStatus == 342u)
+                return WifiScanChunkDone(W);
             if (s->AckStatus) return WifiScanFinish(W, STATUS_DEVICE_PROTOCOL_ERROR, TRUE);
             s->Phase = s->Phase == CenScanStartAck ? CenScanRunning : CenScanStopping;
         } else {
@@ -669,7 +710,8 @@ NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
         if (now >= s->CommandDeadline) return WifiScanFinish(W, STATUS_IO_TIMEOUT, TRUE);
         return STATUS_PENDING;
     }
-    if (s->Cancelled || W->ChannelsSeen - s->ChannelsBase >= 8) {
+    if (s->Cancelled ||
+        W->ChannelsSeen - s->ChannelsBase >= (W->Bus.Platform.ChipId == 0x8152u ? 13u : 8u)) {
         s->AckValid = FALSE; s->AckStatus = 0;
         status = WifiCommandStart(W, 65537, NULL, 0, &s->Sequence);
         if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, TRUE);
@@ -694,12 +736,6 @@ NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request) {
     }
     return status;
 }
-static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Value, USHORT Length) {
-    if (*Used > 1024 || Length > 1024u - *Used || 1024u - *Used - Length < 4) return FALSE;
-    CenPut16(Buffer + *Used, Tag); CenPut16(Buffer + *Used + 2, Length);
-    RtlCopyMemory(Buffer + *Used + 4, Value, Length); *Used = (USHORT)(*Used + 4 + Length);
-    return TRUE;
-}
 C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->JoinRsn */
 /* Keyless join (spec 3.2). The request is the measured keyed layout with the
  * key fields left empty: u16 0x4a = 0, 0x4c..0x6b zero, and no TLV 313. The
@@ -712,8 +748,9 @@ C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->Join
  * abort also withdraws the join with WifiDisconnect; the 15 s deadline
  * withdraws it the same way and returns STATUS_IO_TIMEOUT. */
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
-    UCHAR payload[1024] = {0}, rsn[18] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2};
-    UCHAR ssid[35], timeouts[20], mld[12], zero = 0, pmf = 0;
+    UCHAR payload[1024] = {0}, rsn[22] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0,0,0};
+    USHORT rsnLen = 18;
+    UCHAR ssid[35], timeouts[20], mld[14], zero = 0, pmf = 0;
     static const ULONG durations[] = {260, 6000, 2000, 15000, 300};
     CEN_WIFI_BSS *bss = NULL;
     USHORT used = 130, slot; ULONG i; UINT64 deadline; NTSTATUS status;
@@ -745,25 +782,35 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     for (i = 0; i < RTL_NUMBER_OF(durations); ++i) CenPut32(timeouts + i * 4, durations[i]);
     ssid[0] = 1; ssid[1] = 4; ssid[2] = R->SsidLength;
     RtlCopyMemory(ssid + 3, R->Ssid, R->SsidLength);
-    /* Keyless join runs with MFP disabled (MFPCapable = 0; AciSetMasterKey
-     * op=5 installs PTK with isMfp = 0 so UMAC sends unprotected Category 3
-     * Block Ack Action frames). If TLV 48 includes the optional 2-byte RSN
-     * Capabilities field, N1 firmware unconditionally copies the AP beacon's
-     * MFPC bit into it before association, forcing PMF on and causing the AP
-     * to discard all unprotected ADDBA frames. Omitting the optional RSN
-     * Capabilities field (valid 18-byte RSNE per IEEE 802.11) keeps MFPC=0 on
-     * both sides and matches the RSN IE echoed by Windows in EAPOL M2. */
-    pmf = 0;
+    /* On T8152 (0x8152), firmware does not copy TLV 48 verbatim into the
+     * over-the-air Association Request; it rebuilds a 22-byte RSN IE body with
+     * capabilities = 0x000c | (beacon_caps & 0x0080) and a 2-byte PMKID Count
+     * (0x0000). Match those exact bytes in TLV 48 and W->JoinRsn so the RSNE
+     * Windows echoes in EAPOL-Key M2 matches the Association Request byte for
+     * byte. On 0x8142 and older silicon, keep the 18-byte RSNE. */
+    if (W->Bus.Platform.ChipId == 0x8152u) {
+        rsn[18] = (UCHAR)(0x0cu | (bss->RsnCapabilities & 0x80u));
+        rsn[19] = 0;
+        rsn[20] = 0;
+        rsn[21] = 0;
+        rsnLen = 22;
+        pmf = 0;
+    } else {
+        rsnLen = 18;
+        pmf = 0;
+    }
     RtlFillMemory(mld, sizeof(mld), 0xff); mld[0] = 1; mld[1] = 0; mld[2] = 1; mld[11] = 3;
+    mld[12] = 0; mld[13] = 0;
     if (!WifiTlv(payload, &used, 304, &zero, 1) ||
         !WifiTlv(payload, &used, 0xf913, timeouts, sizeof(timeouts)) ||
         !WifiTlv(payload, &used, 342, ssid, (USHORT)(3 + R->SsidLength)) ||
-        !WifiTlv(payload, &used, 48, rsn, sizeof(rsn)) ||
-        !WifiTlv(payload, &used, 316, &pmf, 1) || !WifiTlv(payload, &used, 376, mld, sizeof(mld)))
+        !WifiTlv(payload, &used, 48, rsn, rsnLen) ||
+        !WifiTlv(payload, &used, 316, &pmf, 1) ||
+        !WifiTlv(payload, &used, 376, mld, W->Bus.Platform.ChipId == 0x8152u ? 14u : 12u))
         return STATUS_BUFFER_OVERFLOW;
     /* The association request indicated to Windows carries these exact bytes
      * as its RSN element body (CentauriWifiCx.cpp). */
-    RtlCopyMemory(W->JoinRsn, rsn, sizeof(rsn)); W->JoinRsnLength = sizeof(rsn);
+    RtlCopyMemory(W->JoinRsn, rsn, rsnLen); W->JoinRsnLength = rsnLen;
     /* Every connect starts with the gate Closed and both queues empty, so no
      * frame from an earlier association leaks into this one. */
     WifiPortClose(W);
@@ -773,6 +820,10 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     W->Join.DisconnectBase = W->DisconnectEvents;
     W->UsedSession = TRUE;
     W->ConnectDone = FALSE; W->DisconnectDone = FALSE; slot = W->CommandHead;
+    /* Hold RX frames queued during JoinPending (e.g., an early EAPOL-Key M1
+     * arriving on CR207 before the Association control event) until WiFiCx
+     * indicates the association result. */
+    InterlockedExchange(&W->RxHold, 1);
     W->JoinPending = TRUE; W->Join.CommandTime = CenNow();
     status = WifiCommand(W, 131072, payload, used);
     if (W->ReplyValid && W->ReplyCommand == 131072) W->Join.ReplyStatus = W->ReplyStatus;
@@ -799,22 +850,11 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     }
     if (!W->Bus.Faulted && CenIndex(&W->Bus, 1, 1) == W->CommandHead)
         RtlSecureZeroMemory(W->Bus.Window.Va + ControlBuffers[1] + slot * 2048, 2048);
-    /* Linux wifi_regulatory sends setCountryCode (9) again after the connect
-     * result (logged only); it does not depend on TR25, which now opens only
-     * with the port (WifiPortOpen). Non-fatal unless the session faulted. */
+    /* Post-association setCountryCode (9) and setPowerSaveMode (7) are
+     * deferred to WifiPortOpen so no control commands contend with the
+     * EapolOnly 4-way handshake window on 0x8152. */
     if (NT_SUCCESS(status)) {
         W->ConnectEventTime = CenNow();
-        W->Join.CountrySent = TRUE;
-        W->Join.CountryStatus = W->CountryStatus2 = WifiCommand(W, 9, W->Country, sizeof(W->Country));
-        if (W->Bus.Faulted) status = W->CountryStatus2;
-        else if (W->Port == CenPortClosed) status = STATUS_NETWORK_UNREACHABLE; /* lost while it ran */
-        else {
-            /* Re-assert power-save off after association so firmware does not
-             * revert to beacon-interval (102.4 ms) doze on the active link. */
-            W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
-            if (W->Bus.Faulted) status = W->PowerStatus;
-            else if (W->Port == CenPortClosed) status = STATUS_NETWORK_UNREACHABLE;
-        }
     }
     if (!NT_SUCCESS(status)) {
         if (W->Connected) WifiLink(W, FALSE);
@@ -896,6 +936,15 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     InterlockedExchange(&W->Port, CenPortOpen);
     WifiDataLockRelease(W, irql);
     W->PortDirty = TRUE;
+    /* Re-apply regulatory country and power-save-off once the controlled port
+     * is open (post 4-way handshake), matching Linux wifi_regulatory without
+     * disturbing EAPOL-Key exchange. Non-fatal unless the bus faulted. */
+    if (CenHealthy(&W->Bus)) {
+        W->Join.CountrySent = TRUE;
+        W->Join.CountryStatus = W->CountryStatus2 = WifiCommand(W, 9, W->Country, sizeof(W->Country));
+        if (CenHealthy(&W->Bus))
+            W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+    }
     return STATUS_SUCCESS;
 }
 /* AciGetPrivacyConfig, read-only: no key, no state change, no firmware write.

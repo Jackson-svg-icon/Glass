@@ -63,9 +63,11 @@ struct ntasi_asc_hw {
     uint32_t a2i_send1;
     uint32_t i2a_recv0;
     uint32_t i2a_recv1;
+    bool postoffice;
 };
 
 extern const struct ntasi_asc_hw ntasi_asc_hw_v4;
+extern const struct ntasi_asc_hw ntasi_asc_hw_v8;
 extern const struct ntasi_asc_hw ntasi_asc_hw_t8015;
 
 struct ntasi_asc_ops {
@@ -77,6 +79,10 @@ struct ntasi_asc_ops {
     void (*dma_read_barrier)(void *opaque);
     void (*dma_write_barrier)(void *opaque);
     void (*service)(void *opaque);
+    void (*mailbox_read_pair)(void *opaque, uint32_t offset, uint64_t *lo,
+                              uint64_t *hi);
+    void (*mailbox_write_pair)(void *opaque, uint32_t offset, uint64_t lo,
+                               uint64_t hi);
 };
 
 struct ntasi_asc_transport {

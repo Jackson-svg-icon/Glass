@@ -10,6 +10,9 @@
 #define CEN_CORE_SLOTS 96u
 #define CEN_CORE_TABLE_BYTES (9u * CEN_CORE_PAGE)
 #define CEN_CORE_PROFILE 0x32354776u
+/* Sentinel offset in CEN_DART write32() for T8152 Gen3 DART TLB invalidation
+ * (data = SID). Outside the 0x20000 DART MMIO window; never used on T8142. */
+#define CEN_DART_GEN3_TLBI_REG 0x20000u
 
 enum cen_result {
     CEN_OK = 0, CEN_ARGUMENT = -1, CEN_STATE = -2, CEN_IDENTITY = -3,
@@ -22,7 +25,7 @@ enum cen_phase { CEN_NEW, CEN_DOMAIN, CEN_BOOTING, CEN_READY, CEN_FAILED, CEN_ST
 struct cen_memory { void *va; uint64_t pa; size_t size; void *token; };
 struct cen_dma { void *va; uint64_t iova; size_t size; uint64_t token; };
 struct cen_config {
-    uint32_t chip, board, profile; /* 0x8142, physical board 0x24, CEN_CORE_PROFILE */
+    uint32_t chip, board, profile; /* J813: 0x8142/0x24; J804: 0x8152/0x22 */
     uint16_t rid[3]; /* verified 0x100, 0x101, 0x102 */
     uint16_t sid;    /* verified shared SID 0 */
     uint64_t iova_base;

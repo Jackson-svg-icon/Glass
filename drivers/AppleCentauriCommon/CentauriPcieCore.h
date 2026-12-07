@@ -51,6 +51,9 @@ struct cen_pcie {
     /* relinked: 0 not tried, 1 not offered, 2 failed, 3 relinked by EL2. */
     uint32_t relink_info[4];
     unsigned relinked;
+    /* Nonzero on T8152 (J804): selects T8152 port+0x130 tunable (0x208) and
+     * T8152 Apple root port ID range. Zero preserves J813 (T8142) verbatim. */
+    unsigned t8152;
 };
 /* Function 3 means the root bridge. Caller exclusively owns the controller. */
 int cen_pcie_init(struct cen_pcie *, const struct cen_pcie_io *);
