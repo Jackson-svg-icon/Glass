@@ -26,6 +26,7 @@
 enum asi_dcp_board_id {
     ASI_DCP_BOARD_J813 = 0,
     ASI_DCP_BOARD_J516C = 1,
+    ASI_DCP_BOARD_J815 = 2,
 };
 
 enum asi_dcp_proto_kind {
@@ -195,11 +196,14 @@ struct asi_dcp_board_config {
 };
 
 extern const struct asi_dcp_board_config asi_dcp_board_j813;
+extern const struct asi_dcp_board_config asi_dcp_board_j815;
 extern const struct asi_dcp_board_config asi_dcp_board_j516c;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     const struct asi_direct_range *memory, size_t memory_count);
+const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
+    const struct asi_dcp_board_config *board, uint64_t fb_length);
 
 /* Exactly the seven windows (any order, no duplicates) and no interrupt.
  * On success out[] is normalized by role. */
