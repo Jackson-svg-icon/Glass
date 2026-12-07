@@ -123,6 +123,7 @@ struct agxw_g17_platform
     ULONG render_gpc_perf;
     ULONG render_pb_blocks;
     ULONG render_pipeline_depth;
+    ULONG render_doorbell_low;
     struct agxw_g17_prewarm prewarm;
     struct agxw_g17_boot boot;
 };
@@ -1868,6 +1869,12 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwPerfPolicyApplied");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &applied, sizeof(applied));
     }
+    if (P->job != NULL && P->job->c26.magic == AGXW_G17_JOB_C26_MAGIC)
+    {
+        RtlInitUnicodeString(&name, L"AgxwC26Locator");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->job->c26,
+                            sizeof(P->job->c26));
+    }
     if (P->stopped.magic == AGXW_G17_STOPPED_MAGIC)
     {
         ULONG fInfoLo = (ULONG)(P->stopped.gmmu_fault_info & 0xffffffffu);
@@ -2083,6 +2090,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             value = AGXW_G17_JOB_MAX_INFLIGHT;
         p->render_pipeline_depth = value;
     }
+    /* Work doorbell low byte (priority << 2 | pipe); the job core keeps the
+     * M5 form 0xa unless this names another pipe of priority 2 (0x8..0xb). */
+    p->render_doorbell_low = 0u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobDoorbellLow", &value))
+        p->render_doorbell_low = value;
     bound = ops;
     bound.context = p;
     bound.counter = AgxwG17CounterPhysical;
@@ -2247,7 +2259,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                               NULL /* the boot's triangle runs no compute */,
                                               0u,
                                               0u,
-                                              1u};
+                                              1u,
+                                              p->render_doorbell_low};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
@@ -2496,6 +2509,7 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
     Ops->pb_block_count = p->render_pb_blocks;
     Ops->split_promote_us = p->render_split_promote_us;
     Ops->max_inflight = p->render_pipeline_depth != 0u ? p->render_pipeline_depth : 1u;
+    Ops->doorbell_low = p->render_doorbell_low;
     return TRUE;
 }
 
