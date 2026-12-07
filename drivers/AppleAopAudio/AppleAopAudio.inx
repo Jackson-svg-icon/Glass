@@ -74,6 +74,12 @@ ServiceType = 1
 StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\AppleAopAudio.sys
+AddReg = AppleAopAudio_Service_AddReg
+
+[AppleAopAudio_Service_AddReg]
+; T8152 / J804 speaker audibility gate (1 = protected audible playback with I/V sense & BOP supervision).
+; Operating DVC stays permanently hard-clamped >= 40 (-20.0 dB) with 800 Hz tweeter HPF and thermal supervisor.
+HKR, Parameters, SpeakerAudible, %REG_DWORD%, 1
 
 ; BootPolicy selects how the driver treats the AOP coprocessor's state:
 ;   0 AUTO          read CPU_CONTROL and decide (default)

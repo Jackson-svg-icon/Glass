@@ -57,18 +57,26 @@ flags=(
     /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
     /DACX_VERSION_MAJOR=1 /DACX_VERSION_MINOR=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
+    /DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1
 )
 sources=(
     "$driver/AppleAopAudioCore.c"
     "$driver/AppleAopAfkCore.c"
     "$driver/AppleAopBootCore.c"
     "$driver/AppleAopCaptureCore.c"
+    "$driver/AppleAopT8152Core.c"
+    "$driver/AppleAopT8152Hw.c"
+    "$driver/AppleAopT8152Acx.c"
     "$driver/AppleAopHw.c"
     "$driver/AppleAopAcx.c"
     "$driver/AppleAopAudio.c"
+    "$driver/../AppleI2c/AppleI2cCore.c"
     "$driver/../AppleRtkit/AppleAscCore.c"
     "$driver/../AppleRtkit/AppleRtkitCore.c"
     "$driver/../AppleMcaAudio/AppleAdmacCore.c"
+    "$driver/../AppleMcaAudio/AppleTas2764Core.c"
+    "$driver/../AppleMcaAudio/AppleCs42l84Core.c"
+    "$driver/../AppleMcaAudio/AppleSpeakerSafetyCore.c"
 )
 objects=()
 for source in $sources; do

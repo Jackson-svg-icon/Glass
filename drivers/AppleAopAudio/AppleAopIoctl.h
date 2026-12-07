@@ -41,6 +41,14 @@
 #define IOCTL_NTASI_AOP_GET_PDM_PARAMS                                                   \
     CTL_CODE(NTASI_AOP_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/*
+ * Return the T8152 / J804 (M6) audio status & safety telemetry report
+ * (NTASI_AOP_T8152_STATUS_REPORT). Pure read; returns STATUS_NOT_SUPPORTED
+ * on J414s.
+ */
+#define IOCTL_NTASI_AOP_GET_T8152_STATUS                                                 \
+    CTL_CODE(NTASI_AOP_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS)
+
 #define NTASI_AOP_TELEMETRY_VERSION 3u
 
 /*
@@ -282,5 +290,76 @@ typedef struct _NTASI_AOP_PDM_PARAM_REPORT {
 
     UCHAR Coefficients[NTASI_AOP_IOCTL_COEFF_BYTES];
 } NTASI_AOP_PDM_PARAM_REPORT, *PNTASI_AOP_PDM_PARAM_REPORT;
+
+#define NTASI_AOP_T8152_STATUS_VERSION   1u
+#define NTASI_AOP_T8152_STATUS_SIGNATURE 0x38353154u /* "T158" */
+
+typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
+    ULONG Version;
+    ULONG Size;
+    ULONG Signature;
+    ULONG Stage;
+    LONG  LastError;
+    ULONG ResourceCount;
+
+    /* Handoff & AOP bring-up */
+    ULONG HandoffFlags;
+    ULONG HandoffSpeakerId;
+    ULONG RtkitVersion;
+    ULONG SystemEpMask;
+    ULONG AppEpMask;
+    ULONG AudioEp;
+    ULONG AudioChannel;
+    UCHAR HandoffValid;
+    UCHAR AopBooted;
+    UCHAR SetupDone;
+    UCHAR AudioServiceFound;
+    UCHAR EpicSubVersion;
+    UCHAR SvcAttachedMask; /* bit 0=hpai, 1=spkr, 2=cout, 3=cin */
+    UCHAR CircuitsMask;    /* bit 0=hpai, 1=cout, 2=cin, 3=spkr */
+    UCHAR Reserved0;
+
+    /* CS42L84 Jack */
+    ULONG JackChipId;
+    UCHAR JackCodecReady;
+    UCHAR JackTipState;
+    UCHAR JackRingState;
+    UCHAR JackHsType;
+    UCHAR JackHeadphonePresent;
+    UCHAR JackHeadsetMicPresent;
+    UCHAR Reserved1[2];
+
+    /* 6x SN012776 Speakers & AppleSpeakerSafetyCore */
+    ULONG SpeakerAudibleReg;
+    ULONG EffectiveDvcFloor;
+    ULONG SupervisorTripMask;
+    ULONG SupervisorTripSpeaker;
+    ULONG SupervisorVerdict;
+    ULONGLONG SenseBlocksSeen;
+    UCHAR AmpsReady;
+    UCHAR AmpsSdzHigh;
+    UCHAR AmpsSenseArmed;
+    UCHAR AmpsOutputActive;
+    UCHAR SupervisorArmed;
+    UCHAR SupervisorTripped;
+    UCHAR SupervisorSenseProven;
+    UCHAR Reserved2;
+    UCHAR AmpDvcCurrent[6];
+    UCHAR AmpDieTempRaw[6];
+    UCHAR AmpLastFault[6];
+    UCHAR Reserved3[2];
+
+    /* DMA period counters */
+    ULONGLONG HpaiPeriods;
+    ULONGLONG SpkrPeriods;
+    ULONGLONG SensePeriods;
+    ULONGLONG CoutPeriods;
+    ULONGLONG CinPeriods;
+    ULONGLONG DmaTimerTicks;
+    ULONG     WatchdogTicks;
+    ULONG     BaseNsTxOwner;
+    ULONG     BaseNsRxOwner;
+    ULONG     PmgrBaseNsWord;
+} NTASI_AOP_T8152_STATUS_REPORT, *PNTASI_AOP_T8152_STATUS_REPORT;
 
 #endif /* NTASI_APPLE_AOP_IOCTL_H */

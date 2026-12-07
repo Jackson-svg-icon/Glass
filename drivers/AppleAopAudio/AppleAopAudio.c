@@ -9,6 +9,7 @@
  */
 
 #include "AppleAopAudio.h"
+#include "AppleAopT8152.h"
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -280,6 +281,20 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
      */
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_ENTRY);
 
+    /* Detect T8152 / J804 (M6) by its locked ASC physical base 0x310600000ULL. */
+    if (AppleAopT8152DetectResources(ResourcesTranslated)) {
+        AppleAopSetStage(adapter, NTASI_AOP_STAGE_BRINGUP);
+        status = AppleAopT8152PrepareHardware(adapter, ResourcesTranslated);
+        adapter->Telemetry.LastError = (LONG)status;
+        adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+        if (NT_SUCCESS(status)) {
+            AppleAopSetStage(adapter, NTASI_AOP_STAGE_COMPLETE);
+        } else {
+            AppleAopPublishTelemetry(adapter, TRUE);
+        }
+        return status;
+    }
+
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_MAP_RESOURCES);
     status = AppleAopMapResources(adapter, ResourcesTranslated);
     if (!NT_SUCCESS(status)) {
@@ -365,6 +380,13 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (adapter->IsT8152) {
+        AppleAopT8152ReleaseHardware(adapter);
+        adapter->Telemetry.Stage = (UCHAR)NTASI_AOP_STAGE_RELEASED;
+        AppleAopPublishTelemetry(adapter, TRUE);
+        return STATUS_SUCCESS;
+    }
+
     if (adapter->HardwareReady) {
         AppleAopTearDown(adapter);
         adapter->HardwareReady = FALSE;
@@ -401,6 +423,11 @@ NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+
+    if (adapter->IsT8152) {
+        AppleAopT8152D0Exit(adapter);
+        return STATUS_SUCCESS;
+    }
 
     WdfWaitLockAcquire(adapter->TransportLock, NULL);
     AppleAopCaptureStop(adapter);
@@ -460,6 +487,28 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
             break;
 
         AppleAopFillPdmReport(adapter, report);
+        written = sizeof(*report);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_NTASI_AOP_GET_T8152_STATUS: {
+        PNTASI_AOP_T8152_STATUS_REPORT report = NULL;
+
+        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (OutputLength < sizeof(*report)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*report),
+                                                (PVOID *)&report, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        AppleAopT8152FillStatusReport(adapter->T8152, report);
         written = sizeof(*report);
         status = STATUS_SUCCESS;
         break;

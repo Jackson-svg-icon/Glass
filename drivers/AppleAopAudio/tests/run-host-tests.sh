@@ -19,7 +19,12 @@ compiler=${CC:-cc}
 # AppleMcaAudio itself compiles ../AppleI2c/AppleI2cCore.c the same way, and
 # build-macos.sh does exactly this for the .sys.
 admac="$root/../AppleMcaAudio/AppleAdmacCore.c"
-[ -r "$admac" ] || { echo "missing sibling core: $admac" >&2; exit 2; }
+tas2764="$root/../AppleMcaAudio/AppleTas2764Core.c"
+cs42l84="$root/../AppleMcaAudio/AppleCs42l84Core.c"
+spksafe="$root/../AppleMcaAudio/AppleSpeakerSafetyCore.c"
+for sibling in "$admac" "$tas2764" "$cs42l84" "$spksafe"; do
+    [ -r "$sibling" ] || { echo "missing sibling core: $sibling" >&2; exit 2; }
+done
 
 # suite name : extra translation units
 run_suite() {
@@ -47,6 +52,7 @@ run_suite aop-audio   AppleAopAudioCore.c
 run_suite aop-afk     AppleAopAfkCore.c   "$root/AppleAopAudioCore.c"
 run_suite aop-boot    AppleAopBootCore.c  "$root/AppleAopAudioCore.c"
 run_suite aop-capture AppleAopCaptureCore.c "$admac"
+run_suite aop-t8152   AppleAopT8152Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
 
 # --- live-ADT topology contract -------------------------------------------
 # Parses the pinned J414s ADT capture (sha256 93d96b4a...) with m1n1's ADT

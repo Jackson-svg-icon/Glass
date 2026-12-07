@@ -101,6 +101,8 @@ static const struct ntasi_asc_ops AppleAopAscOps = {
     AppleAopAscBarrier,
     AppleAopAscBarrier,
     AppleAopAscService,
+    NULL,
+    NULL,
 };
 
 /* ------------------------------------------------------ boot decision ---- */
