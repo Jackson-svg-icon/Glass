@@ -62,6 +62,10 @@ extern "C" {
 #define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
 #define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
 #define AGXW_G17_CRASH_LOG_OFFSET UINT64_C(0xa0000)
+/* GPU firmware 26B123 (common26, macOS 27.2 layout), measured by the loader
+ * and gated by the UEFI before it publishes these DATA sizes. */
+#define AGXW_G17_DATA_SIZE_GFX_26B123 UINT64_C(0xc0000)
+#define AGXW_G17_DATA_SIZE_GFX1_26B123 UINT64_C(0xb4000)
 #define AGXW_G17_CRASH_LOG_SIZE UINT64_C(0x8000)
 
 /* Minimum region sizes (mmu.rs). */
@@ -520,6 +524,9 @@ struct agxw_g17_boot {
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
      * agxw_g15_boot_run when config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* Firmware profile chosen by the admit from the DATA sizes:
+     * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
+    uint32_t profile;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items

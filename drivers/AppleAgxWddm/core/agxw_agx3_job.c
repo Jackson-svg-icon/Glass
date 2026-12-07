@@ -2320,7 +2320,7 @@ static int32_t copy_kernel_view(struct agxw_g17_job *j, uint64_t va, uint8_t *ou
         const uint8_t *cpu = NULL;
         if (agxw_kernel_uat_translate(&j->boot->mapper, page_va, &pa, &pte) != 0)
             return (int32_t)(done / PAGE) + 1;
-        for (uint32_t o = 0; o < AGXW_G17_OBJECT_COUNT && cpu == NULL; o++)
+        for (uint32_t o = 0; o < g->object_count && cpu == NULL; o++)
             for (uint32_t k = 0; g->buffers[o].cpu && g->buffers[o].pages && k < g->buffers[o].page_count; k++)
                 if (g->buffers[o].pages[k] == (pa & ~(uint64_t)(PAGE - 1u)))
                 {
