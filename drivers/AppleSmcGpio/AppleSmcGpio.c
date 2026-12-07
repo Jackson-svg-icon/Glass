@@ -2005,6 +2005,25 @@ AppleSmcGpioControllerSpecificFunction(
  * here.  Non-PASSIVE callers are forwarded rather than served because the
  * SMC transport and the telemetry write both require PASSIVE_LEVEL.
  */
+/*
+ * Hand a request this callback does not own back to KMDF (GpioClx's queues).
+ * WdfDeviceWdmDispatchPreprocessedIrp has IoCallDriver's contract: it moves
+ * the IRP to the next stack location itself, so the caller must skip (or copy)
+ * its own location first.  Without the skip, GpioClx read the lower driver's
+ * empty stack location instead of the connection IOCTL: every
+ * IOCTL_GPIO_WRITE_PINS from AppleMtpHid (the J815 AFE reset, SMC GPIO 28)
+ * failed with 0xC0000182 and never reached ConnectIoPins or the pin write.
+ */
+static NTSTATUS
+AppleSmcGpioForwardPreprocessed(
+    WDFDEVICE Device,
+    PIRP Irp
+    )
+{
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
 NTSTATUS
 AppleSmcGpioEvtWdmIoctlPreprocess(
     WDFDEVICE Device,
@@ -2022,7 +2041,7 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
             stack->FileObject != NULL ? stack->FileObject->FileName.Length
                                       : 0u) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+        return AppleSmcGpioForwardPreprocessed(Device, Irp);
 
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
     context = AppleSmcGpioDiagContext;
@@ -2030,7 +2049,7 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
         /* No controller yet, or teardown already unpublished it.  GpioClx's
          * refusal is the status-quo answer and must come from GpioClx. */
         WdfWaitLockRelease(AppleSmcGpioHwLock);
-        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+        return AppleSmcGpioForwardPreprocessed(Device, Irp);
     }
     if (context->DiagPreprocessServed != MAXULONG)
         context->DiagPreprocessServed++;
