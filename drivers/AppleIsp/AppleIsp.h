@@ -60,6 +60,7 @@
 #include "AppleIspIpcCore.h"
 #include "AppleIspStreamCore.h"
 #include "AppleIspDirect.h"
+#include "AppleIspT8152.h"
 #include "../AppleDart/AppleDartCore.h"
 
 #define NTASI_ISP_POOL_TAG 'psIA' /* "AIsp" */
@@ -393,6 +394,9 @@ typedef struct _NTASI_ISP_DEVICE {
 
     const NTASI_ISP_DIRECT_BACKEND *Backend;
     APPLE_ISP_DIRECT_STATE Direct;
+
+    BOOLEAN IsT8152;
+    APPLE_ISP_T8152_STATE T8152;
 
     /* SHAREDMALLOC surfaces, kept so the buffer-return list can be read out of
      * one of them and so all of them can be freed at teardown. */

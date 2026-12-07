@@ -82,6 +82,7 @@ sources=(
     "$driver/AppleIspDirect.c"
     "$driver/AppleIspT6031.c"
     "$driver/AppleIspT8142.c"
+    "$driver/AppleIspT8152.c"
     "$driver/AppleIsp.c"
 )
 objects=()

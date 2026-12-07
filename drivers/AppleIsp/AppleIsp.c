@@ -596,6 +596,9 @@ static BOOLEAN AppleIspIsr(_In_ PKINTERRUPT Interrupt, _In_opt_ PVOID Context)
     if (device == NULL)
         return FALSE;
 
+    if (device->IsT8152)
+        return FALSE;
+
     if (device->Backend != NULL)
         return device->Backend->IsrAck(device);
 
@@ -773,13 +776,18 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     if (device == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    device->Backend = AppleIspDirectDetectBackend(Translated);
-    if (device->Backend != NULL) {
-        status = device->Backend->MapResources(device, Translated);
+    if (AppleIspT8152Detect(Translated)) {
+        device->IsT8152 = TRUE;
+        status = AppleIspT8152MapResources(device, Translated);
     } else {
-        if (Translated == NULL)
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-        status = AppleIspMapResources(device, Translated);
+        device->Backend = AppleIspDirectDetectBackend(Translated);
+        if (device->Backend != NULL) {
+            status = device->Backend->MapResources(device, Translated);
+        } else {
+            if (Translated == NULL)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            status = AppleIspMapResources(device, Translated);
+        }
     }
     if (!NT_SUCCESS(status)) {
         AppleIspRecordFailure(device, status);
@@ -830,9 +838,11 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return STATUS_SUCCESS;
     }
 
-    status = (device->Backend != NULL)
-                 ? device->Backend->Bring(device)
-                 : AppleIspBring(device);
+    status = device->IsT8152
+                 ? AppleIspT8152Bring(device)
+                 : (device->Backend != NULL)
+                       ? device->Backend->Bring(device)
+                       : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         /*
          * Stay loaded.  A driver that unloads on failure takes its telemetry
@@ -869,7 +879,10 @@ static VOID AppleIspTeardownRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
      * unmapped, or a thread reading a ring whose surface is gone.
      */
     AppleIspServiceStop(Device);
-    if (Device->Backend != NULL) {
+    if (Device->IsT8152) {
+        AppleIspT8152StreamHalt(Device);
+        AppleIspT8152Teardown(Device);
+    } else if (Device->Backend != NULL) {
         AppleIspDirectStreamHalt(Device);
         Device->Backend->Teardown(Device);
     } else {
@@ -937,9 +950,11 @@ static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return;
     }
 
-    status = (device->Backend != NULL)
-                 ? device->Backend->Bring(device)
-                 : AppleIspBring(device);
+    status = device->IsT8152
+                 ? AppleIspT8152Bring(device)
+                 : (device->Backend != NULL)
+                       ? device->Backend->Bring(device)
+                       : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         NTASI_ISP_ERR("resume bring-up stopped at phase %lu with 0x%08lx",
                       device->Telemetry.Phase, status);
@@ -968,7 +983,9 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
     }
 
     KeFlushQueuedDpcs();
-    if (device->Backend != NULL)
+    if (device->IsT8152)
+        AppleIspT8152UnmapResources(device);
+    else if (device->Backend != NULL)
         device->Backend->UnmapResources(device);
     else
         AppleIspUnmapResources(device);
@@ -1047,11 +1064,19 @@ static NTSTATUS AppleIspGetFwLog(_In_ PIRP Irp, _In_ PKSPROPERTY Property,
 
     device = (PNTASI_ISP_DEVICE)ksDevice->Context;
     outLen = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
-    copyLen = (device->Backend != NULL) ? device->Direct.FwLogLen : 0u;
-    if (copyLen > outLen)
-        copyLen = outLen;
-    if (copyLen > 0u)
-        RtlCopyMemory(Data, (const VOID *)device->Direct.FwLog, copyLen);
+    if (device->IsT8152) {
+        copyLen = device->T8152.FwLogLen;
+        if (copyLen > outLen)
+            copyLen = outLen;
+        if (copyLen > 0u)
+            RtlCopyMemory(Data, device->T8152.FwLog, copyLen);
+    } else {
+        copyLen = (device->Backend != NULL) ? device->Direct.FwLogLen : 0u;
+        if (copyLen > outLen)
+            copyLen = outLen;
+        if (copyLen > 0u)
+            RtlCopyMemory(Data, (const VOID *)device->Direct.FwLog, copyLen);
+    }
     Irp->IoStatus.Information = copyLen;
     return STATUS_SUCCESS;
 }
@@ -1090,6 +1115,11 @@ DEFINE_KSAUTOMATION_TABLE(g_FilterAutomation) {
  */
 static VOID AppleIspStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
 {
+    if (Device->IsT8152) {
+        AppleIspT8152StreamHalt(Device);
+        return;
+    }
+
     if (Device->Backend != NULL) {
         AppleIspDirectStreamHalt(Device);
         return;
@@ -1166,6 +1196,26 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
 
     if (!ntasi_isp_mode_geometry(modeIndex, &geometry))
         return STATUS_INVALID_PARAMETER;
+
+    if (Device->IsT8152) {
+        status = AppleIspT8152ConfigureCapture(Device, modeIndex);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = AppleIspT8152StreamAllocate(Device, &geometry);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        /* Pre-start batch sends META pool only. */
+        status = AppleIspT8152StreamSubmit(Device, TRUE);
+        if (!NT_SUCCESS(status)) {
+            AppleIspT8152StreamRelease(Device);
+            return status;
+        }
+
+        AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+        return STATUS_SUCCESS;
+    }
 
     if (Device->Backend != NULL) {
         status = Device->Backend->ConfigureCapture(Device, modeIndex);
@@ -1297,7 +1347,13 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
 
         device->StreamStartTime = KeQueryInterruptTime();
 
-        if (device->Backend != NULL) {
+        if (device->IsT8152) {
+            status = AppleIspT8152StreamStart(device);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+        } else if (device->Backend != NULL) {
             const NTASI_ISP_DIRECT_BACKEND *b = device->Backend;
             if (b->WdtKick != NULL) {
                 b->WdtKick(device);
