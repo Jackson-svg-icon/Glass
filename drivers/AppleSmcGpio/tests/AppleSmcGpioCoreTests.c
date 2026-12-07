@@ -68,11 +68,14 @@ static void test_allow_list(void)
 
     for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; ++pin) {
         int expected = (pin == NTASI_SMCGPIO_PIN_AFE_RESET ||
-                        pin == NTASI_SMCGPIO_PIN_STM_RESET);
+                        pin == NTASI_SMCGPIO_PIN_STM_RESET ||
+                        pin == NTASI_SMCGPIO_PIN_T8142_AFE_RESET);
 
         check(ntasi_smcgpio_pin_allowed(pin) == (expected != 0),
-              "only the two published reset pins are allowed");
+              "only the published reset pins are allowed");
     }
+    check(!ntasi_smcgpio_pin_allowed(29),
+          "pin 29 has no published consumer and stays refused");
     /* Pin 22 is PCIe port power (t602x-j414-j416.dtsi:101): driving it
      * would cut power to live hardware. It must stay refused. */
     check(!ntasi_smcgpio_pin_allowed(22), "PCIe pwren pin 22 refused");
@@ -85,6 +88,8 @@ static void test_crosscheck(void)
           "matching ADT key accepted for pin 25");
     check(ntasi_smcgpio_key_crosscheck(26, 0x67503161u),
           "matching ADT key accepted for pin 26");
+    check(ntasi_smcgpio_key_crosscheck(28, 0x67503163u),
+          "matching ADT key accepted for pin 28 (gP1c)");
     /* Uppercase hex, the low-gpio "gp" base, or any other disagreement
      * refuses the pin instead of trusting either side. */
     check(!ntasi_smcgpio_key_crosscheck(26, key4("gP1A")),

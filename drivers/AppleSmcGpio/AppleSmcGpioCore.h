@@ -49,13 +49,16 @@
 /* gpio-macsmc.c:30. */
 #define NTASI_SMCGPIO_CMD_OUTPUT (UINT32_C(1) << 24)
 
-/* t602x-j414-j416.dtsi:125-126 (the only published consumers). */
+/* t602x-j414-j416.dtsi:125-126 (J414s) and t8142-j813-j815.dtsi:285
+ * (T8142 afe-reset; T8142 has no published stm-reset consumer). */
 #define NTASI_SMCGPIO_PIN_AFE_RESET 25u
 #define NTASI_SMCGPIO_PIN_STM_RESET 26u
+#define NTASI_SMCGPIO_PIN_T8142_AFE_RESET 28u
 
 #define NTASI_SMCGPIO_ALLOWED_MASK \
     ((UINT64_C(1) << NTASI_SMCGPIO_PIN_AFE_RESET) | \
-     (UINT64_C(1) << NTASI_SMCGPIO_PIN_STM_RESET))
+     (UINT64_C(1) << NTASI_SMCGPIO_PIN_STM_RESET) | \
+     (UINT64_C(1) << NTASI_SMCGPIO_PIN_T8142_AFE_RESET))
 
 enum ntasi_smcgpio_result {
     NTASI_SMCGPIO_OK = 0,
