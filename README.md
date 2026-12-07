@@ -112,7 +112,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **MacBook Air 13" (M5)** | `j813` | `T8142` / G17G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Primary target** — native D3D12/D3D11/Vulkan GPU desktop, Hyper-V/WSL2 (`FEAT_NV2`), NVMe, Force Touch haptic trackpad + palm rejection, N1 Wi-Fi/BT, Camera, NPU, Sensors |
 | **MacBook Pro 16" (M3 Max)** | `j516c` | `T6031` / G15C | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Primary target** — 120 Hz ProMotion HDR native D3D12/D3D11/Vulkan desktop, Hyper-V/WSL2 (`FEAT_NV2` + GICv2m PCIe MSI), NVMe, Force Touch haptic trackpad + palm rejection, Jura Wi-Fi/BT, Sensors/Fans |
-| **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) carrier + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — 120 Hz VRR/HDR10 GPU desktop, NVMe AHCI, CPPC v3 DVFS, N1 Wi-Fi/BT, Camera, Audio (mics/jack/speakers), SMC/Fan/Backlight |
+| **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) carrier + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — 120 Hz VRR/HDR10 GPU desktop, NVMe AHCI, CPPC v3 DVFS, N1 Wi-Fi/BT, Camera, Audio (mics/jack/speakers), Touch ID (SEP + WBDI), SMC/Fan/Backlight |
 | **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Aura / SPTM + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Bring-up profile** ([`targets/j714s/`](targets/j714s/windows/README.md)) |
 | **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Reference target** ([`targets/j414s/`](targets/j414s/)) |
 
@@ -143,6 +143,7 @@ flowchart TB
 | **SD Card Reader** | — (no slot) | 🟡 `AppleSdHost` (GL9755 SDPORT miniport — PCIe controller & MSI OK with and without Hyper-V; card I/O WIP) | ❌ Not yet |
 | **USB-C / USB4** | 🟡 `AppleTypeC` / `AppleUsb4` bring-up (host CDC serial active) | 🟡 `AppleTypeC` (T8122 ATCPHY + dual SPMI) + `AppleUsb4` (ACIO v1) running | 🟡 Carrier USB-C host (`drd1`) |
 | **Audio (Speakers / Mic / Jack)** | ❌ Not yet (`AppleMcaAudio` / `AppleAopAudio` T6020 WIP) | ❌ Not yet | ✅ `AppleAopAudio` (T8152 internal mics, CS42L84 3.5mm jack, protected 6× SN012776 speakers) |
+| **Touch ID (Biometrics)** | ❌ Not yet (`AppleMesaBio` WBDI stub only) | ❌ Not yet (`AppleMesaBio` WBDI stub only) | ✅ `AppleMesaBio` + `AppleMesaBioAdapter` (T8152 SEP + Mesa V3, WBDI Advanced mode, `WbioSrvc` unit)[^fw] |
 | **Sleep / Hibernate** | ❌ Not yet | ❌ Not yet | ❌ Not yet |
 | **Secure Boot (Non-Test-Signed)** | ❌ Test Signing required | ❌ Test Signing required | ❌ Test Signing required |
 
@@ -190,6 +191,7 @@ powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
 | J516c FaceTime HD Camera | `AppleIsp` | `apple\isp_1921_01XX.dat` (raw macOS IMX558 setfile) |
 | J813 & J516c Ambient Light Sensor | `AppleAopSensors` | `apple\aop-als-cal.bin` (per-machine VD6286 `CalibrationData`) |
 | J813 & J804 N1 Wi-Fi / Bluetooth | `AppleCentauriBus` | `apple\centauri\<board>-ftab.bin` (pass `-ProvisionCentauriHash` to bind `FirmwareSha256`) |
+| J804 Touch ID (Mesa V3) | `AppleMesaBio` | `apple\mesacal-j804.bin` & `apple\msrk-j804.bin` (per-machine sensor calibration & root key) |
 | Neural Engine Harness | `ane-test.exe` | Pass `--fixture-dir <dir>` with your own compiled `.hwx` + aux sections |
 
 ### Drivers Using Separate User-Staged Firmware Paths
