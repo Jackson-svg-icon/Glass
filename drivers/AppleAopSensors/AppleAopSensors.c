@@ -825,14 +825,16 @@ static NTSTATUS AopPatchSramBootargs(PAOP_DEVICE_CONTEXT Dev, uint64_t Ec0p, uin
 
 static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
 {
-    static const PCWSTR paths[3] = {
+    static const PCWSTR paths[5] = {
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\aop-als-cal.bin",
+        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\j804-aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aop-als-cal.bin",
-        L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin"
+        L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin",
+        L"\\SystemRoot\\System32\\drivers\\apple\\j804-aop-als-cal.bin"
     };
     uint32_t i;
 
-    for (i = 0; i < 3u; i++) {
+    for (i = 0; i < 5u; i++) {
         UNICODE_STRING uPath;
         OBJECT_ATTRIBUTES oa;
         IO_STATUS_BLOCK iosb;
