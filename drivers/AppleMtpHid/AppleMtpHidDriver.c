@@ -602,7 +602,7 @@ AppleMtpWriteGpio(
 /*
  * Drive the multitouch reset line through the SMC owner's own interface
  * (AppleSmcGpio APPLE_SMCGPIO_DIAG_SET_MTP_RESET): 0 asserts, 1 releases.
- * The SMC driver decides which pin that is (its ReleaseResetPinsAtStart mask);
+ * The SMC driver decides which pin that is (the board's SMCG _DSD afe-reset pin);
  * nothing here names one.  Used when GpioClx refuses the AFE reset GpioIo
  * connection (J815: open STATUS_GPIO_INCOMPATIBLE_CONNECT_MODE or write
  * STATUS_ACCESS_DENIED, the controller's ConnectIoPins never called), because

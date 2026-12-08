@@ -64,7 +64,10 @@ Provider = %ProviderName%
 ; 0.7.5.0: diagnostic function SET_MTP_RESET drives the reset lines of the
 ;   ReleaseResetPinsAtStart mask (and only those) for AppleMtpHid, whose
 ;   GpioIo connection GpioClx refuses on J815.
-DriverVer = 12/07/2026,0.7.5.0
+; 0.7.6.0: SET_MTP_RESET drives the pin the board publishes in the SMCG _DSD
+;   ("ntasp,smc-gpio-pin-afe-reset", allow-listed pins only) instead of the
+;   ReleaseResetPinsAtStart mask, so it works on a default install.
+DriverVer = 12/08/2026,0.7.6.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

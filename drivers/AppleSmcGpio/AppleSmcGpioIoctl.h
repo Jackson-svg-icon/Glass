@@ -81,11 +81,11 @@
  */
 #define APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT 7u
 /*
- * Added at version 3 (driver 0.7.5.0): drive the multitouch reset lines.
- * Key[0] = 0 asserts, 1 releases (the lines are active-low).  The lines are
- * the pins in the driver's own Parameters\ReleaseResetPinsAtStart mask; the
- * caller cannot name a pin, and with no mask the function fails with
- * STATUS_NOT_SUPPORTED.  AppleMtpHid uses it when GpioClx refuses its GpioIo
+ * Added at version 3 (driver 0.7.5.0): drive the multitouch reset line.
+ * Key[0] = 0 asserts, 1 releases (the line is active-low).  The line is the
+ * pin the board publishes in the SMCG _DSD as "ntasp,smc-gpio-pin-afe-reset"
+ * (since 0.7.6.0; allow-listed pins only); the caller cannot name a pin, and
+ * without that property the function fails with STATUS_NOT_SUPPORTED.  AppleMtpHid uses it when GpioClx refuses its GpioIo
  * connection, to hold the AFE in reset through the trackpad firmware upload.
  */
 #define APPLE_SMCGPIO_DIAG_SET_MTP_RESET 8u
