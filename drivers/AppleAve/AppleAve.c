@@ -257,6 +257,7 @@ static const AVE_ENGINE_PROFILE g_AveProfT6031[2] = {
 #define AVE_DART_TCR_BASE              0x1000u
 #define AVE_DART_TCR_TRANSLATE         (1u << 0)
 #define AVE_DART_TCR_FOUR_LEVEL        (1u << 3)
+#define AVE_DART_TCR_REMAP_EN          (1u << 7)
 #define AVE_DART_TTBR_BASE             0x1400u
 #define AVE_DART_TTBR_VALID            (1u << 0)
 #define AVE_DART_V2_EXCEPTION0         0x4000u
@@ -910,8 +911,8 @@ AvePmgrPowerOn(_Inout_ AVE_DEVICE_STATE *Dev)
         NTSTATUS st = AvePmgr2PsdSetState(Dev, 2u);
         if (!NT_SUCCESS(st))
             return st;
-        /* T8152 VENC sub-domains under VENC_SYS (PSD #51):
-         * VENC_HME (0x300700a20) and VENC_FE/ME/MD_INTRA/MD_INTER (0x300708000+0x00/20/40/60). */
+        /* T8152 VENC domains under PSD #51: VENC_SYS (0x300700760), VENC_HME (0x300700a20),
+         * and VENC_FE/ME/MD_INTRA/MD_INTER (0x300708000+0x00/20/40/60). */
         if (Dev->Pmgr0) {
             st = AvePmgrSetModeAt(Dev->Pmgr0, 0x0A20u, APPLE_PMGR_PS_ACTIVE);
             if (!NT_SUCCESS(st))
@@ -948,8 +949,6 @@ static void
 AvePmgrPowerOff(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     if (Dev->Prof->UsePmgr2Psd) {
-        /* Power-cycle only VENC sub-domains during runtime cold resets; keep PSD #51 active
-         * so VENC_SYS / dart-ave / coproc stay clocked and never latch an off request. */
         if (Dev->PmgrSub) {
             static const uint32_t kSubOffs[4] = { 0x60u, 0x40u, 0x20u, 0x00u };
             for (uint32_t i = 0; i < 4u; ++i)
@@ -957,6 +956,13 @@ AvePmgrPowerOff(_Inout_ AVE_DEVICE_STATE *Dev)
         }
         if (Dev->Pmgr0)
             (void)AvePmgrSetModeAt(Dev->Pmgr0, 0x0A20u, APPLE_PMGR_PS_PWRGATE);
+        /* Cycle PSD #51 off for a clean ASC cold reset, rolling back to 2u on timeout
+         * so an off request is never left latched. */
+        if (!NT_SUCCESS(AvePmgr2PsdSetState(Dev, 6u))) {
+            (void)AvePmgr2PsdSetState(Dev, 2u);
+        } else {
+            Dev->Powered = FALSE;
+        }
         KeStallExecutionProcessor(2000);
         return;
     }
@@ -1102,19 +1108,45 @@ AveDartCaptureOne(_In_ PUCHAR Dart, _In_ uint32_t Version, _In_ uint32_t DartIdx
         if (pending != 0u) {
             uint32_t maxSid = (Version >= 0x0300u) ? 16u : 32u;
             for (uint32_t sid = 0; sid < maxSid; ++sid) {
-                if (Version < 0x0300u && (pending & (1u << sid)) == 0u)
+                if ((pending & (1u << sid)) == 0u)
                     continue;
-                uint32_t stOff = (Version >= 0x0300u) ? AVE_DART_GEN3_ERR_SID_STATUS(sid)
-                                                      : AVE_DART_V2_ERR_SID_STATUS(sid);
-                uint32_t loOff = (Version >= 0x0300u) ? AVE_DART_GEN3_ERR_ADDR_LO(sid)
-                                                      : AVE_DART_V2_ERR_ADDR_LO(sid);
-                uint32_t hiOff = (Version >= 0x0300u) ? AVE_DART_GEN3_ERR_ADDR_HI(sid)
-                                                      : AVE_DART_V2_ERR_ADDR_HI(sid);
-                uint32_t st = AveRead32(Dart, stOff);
-                if (Version >= 0x0300u && st == 0u)
-                    continue;
-                uint64_t lo = AveRead32(Dart, loOff);
-                uint64_t hi = AveRead32(Dart, hiOff);
+                uint32_t st = 0u;
+                uint64_t lo = 0ULL;
+                uint64_t hi = 0ULL;
+                uint32_t stOff = 0u;
+                if (Version >= 0x0300u) {
+                    /* Probe Gen3 per-SID exception banks in order of known strides. */
+                    static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
+                    uint32_t v2Off = AVE_DART_V2_ERR_SID_STATUS(sid);
+                    uint32_t v2St = AveRead32(Dart, v2Off);
+                    if (v2St != 0u) {
+                        st = v2St;
+                        stOff = v2Off;
+                        lo = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_LO(sid));
+                        hi = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_HI(sid));
+                    } else {
+                        for (uint32_t k = 0; k < 3u; ++k) {
+                            uint32_t base = 0x8000u + kStrides[k] * sid;
+                            if (base + 0x10u > 0xC000u)
+                                continue;
+                            uint32_t g3St = AveRead32(Dart, base);
+                            if (g3St != 0u) {
+                                st = g3St;
+                                stOff = base;
+                                lo = AveRead32(Dart, base + 0x08u);
+                                hi = AveRead32(Dart, base + 0x0cu);
+                                break;
+                            }
+                        }
+                    }
+                    if (st == 0u)
+                        continue;
+                } else {
+                    stOff = AVE_DART_V2_ERR_SID_STATUS(sid);
+                    st = AveRead32(Dart, stOff);
+                    lo = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_LO(sid));
+                    hi = AveRead32(Dart, AVE_DART_V2_ERR_ADDR_HI(sid));
+                }
                 *OutErr = (st & 0x00ffffffu) | (sid << 24) | (DartIdx << 30) | 0x80000000u;
                 *OutAddr = lo | (hi << 32);
                 AveWrite32(Dart, stOff, st);
@@ -1122,11 +1154,12 @@ AveDartCaptureOne(_In_ PUCHAR Dart, _In_ uint32_t Version, _In_ uint32_t DartIdx
                 Dev->LastDartFaultAddr = *OutAddr;
                 return;
             }
-            /* Fallback: report raw +0x4000 pending mask if no per-SID status was set */
+            /* Fallback: report raw +0x4000 pending mask and clear it */
             *OutErr = (pending & 0x00ffffffu) | (DartIdx << 30) | 0x80000000u;
-            *OutAddr = 0ULL;
+            *OutAddr = AveRead32(Dart, 0x4060u);
+            AveWrite32(Dart, AVE_DART_V2_EXCEPTION0, pending);
             Dev->LastDartError = *OutErr;
-            Dev->LastDartFaultAddr = 0ULL;
+            Dev->LastDartFaultAddr = *OutAddr;
             return;
         }
     }
@@ -1324,11 +1357,15 @@ AveDartProgramOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
         KeMemoryBarrier();
     }
     if (AllSids) {
+        /* Gen3 dart-ave (remap = 1 in ADT): SID 0 holds TTBR + TCR=TRANSLATE|FOUR_LEVEL,
+         * and SIDs 1..15 remap to SID 0 via TCR_REMAP_EN (BIT 7), TTBR = 0. */
         uint32_t count = (NumSids <= 16u) ? NumSids : 16u;
         uint32_t mask = (count == 32u) ? 0xffffffffu : ((1u << count) - 1u);
-        for (uint32_t sid = 0; sid < count; ++sid) {
-            AveWrite32(Dart, AVE_DART_TTBR_BASE + sid * 4u, ttbr);
-            AveWrite32(Dart, AVE_DART_TCR_BASE + sid * 4u, tcr);
+        AveWrite32(Dart, AVE_DART_TTBR_BASE + 0u, ttbr);
+        AveWrite32(Dart, AVE_DART_TCR_BASE + 0u, tcr);
+        for (uint32_t sid = 1u; sid < count; ++sid) {
+            AveWrite32(Dart, AVE_DART_TTBR_BASE + sid * 4u, 0u);
+            AveWrite32(Dart, AVE_DART_TCR_BASE + sid * 4u, AVE_DART_TCR_REMAP_EN);
         }
         KeMemoryBarrier();
         AveWrite32(Dart, AVE_DART_STREAM_ENABLE, mask);
@@ -1356,8 +1393,13 @@ AveDartAuditOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
         uint32_t ttbr = AveRead32(Dart, AVE_DART_TTBR_BASE + sid * 4u);
         BOOLEAN isOurs = AllSids ? (sid < 16u) : (sid == AVE_DART_SID0 || sid == AVE_DART_SID12);
         if (isOurs) {
-            if (tcr != expectTcr || ttbr != expectTtbr)
-                return STATUS_ACCESS_DENIED;
+            if (AllSids && sid > 0u) {
+                if (tcr != AVE_DART_TCR_REMAP_EN || ttbr != 0u)
+                    return STATUS_ACCESS_DENIED;
+            } else {
+                if (tcr != expectTcr || ttbr != expectTtbr)
+                    return STATUS_ACCESS_DENIED;
+            }
         } else {
             /* Any bypass or foreign translation on another stream is strictly forbidden. */
             if (tcr != 0u)
@@ -2464,10 +2506,22 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
         AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, 0u);
         KeMemoryBarrier();
     }
-    /* Park DART0/1 to empty fault-only root while draining, then power-cycle VENC PMGR */
+    /* Park DART0/1 (or disable all streams on Gen3/PSD #51) while draining, then power-cycle VENC */
     ExAcquireFastMutex(&Dev->DartLock);
-    if (Dev->Powered && Dev->DartEmptyRootPhys)
-        AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
+    if (Dev->Powered) {
+        if (Dev->Prof->UsePmgr2Psd && Dev->Dart0) {
+            AveWrite32(Dev->Dart0, AVE_DART_STREAM_DISABLE, 0xffffffffu);
+            KeMemoryBarrier();
+            for (uint32_t sid = 0; sid < Dev->DartNumSids; ++sid) {
+                AveWrite32(Dev->Dart0, AVE_DART_TCR_BASE + sid * 4u, 0u);
+                AveWrite32(Dev->Dart0, AVE_DART_TTBR_BASE + sid * 4u, 0u);
+            }
+            KeMemoryBarrier();
+            AveDartFlushAllLocked(Dev);
+        } else if (Dev->DartEmptyRootPhys) {
+            AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
+        }
+    }
     ExReleaseFastMutex(&Dev->DartLock);
     AveDelayMs(5u);
 
