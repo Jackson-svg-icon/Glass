@@ -22,6 +22,7 @@
 #include <setupapi.h>
 #include <shellapi.h>
 #include <winioctl.h>
+#include <hidsdi.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -88,6 +89,18 @@ static const GUID kMtpGuid = {
     { 0x91u, 0xa6u, 0x5eu, 0x2cu, 0x84u, 0xd0u, 0xb7u, 0x13u }
 };
 
+static const GUID kHidGuid = {
+    0x4d1e55b2u, 0xf16fu, 0x11cfu,
+    { 0x88u, 0xcbu, 0x00u, 0x11u, 0x11u, 0x00u, 0x00u, 0x30u }
+};
+
+#define M6IN_HID_VID                0x1209u
+#define M6IN_HID_PID                0x0001u
+#define M6IN_HID_VENDOR_USAGE_PAGE  0xFF00u
+#define M6IN_HID_VENDOR_USAGE       0x00A1u
+#define M6IN_HID_RID_SETTINGS       0x50u
+#define M6IN_HID_RID_TEST_HAPTIC    0x51u
+
 /* ---- Control IDs & UI styling -------------------------------------------- */
 
 #define ID_SLIDER_KBL    1001
@@ -152,6 +165,8 @@ static HANDLE gKblHandle = INVALID_HANDLE_VALUE;
 static HANDLE gSmcHandle = INVALID_HANDLE_VALUE;
 static HANDLE gCpuHandle = INVALID_HANDLE_VALUE;
 static HANDLE gMtpHandle = INVALID_HANDLE_VALUE;
+static BOOL   gMtpIsHid = FALSE;
+static ULONG  gMtpHidFeatureLen = 0u;
 
 typedef struct _TELEMETRY_SNAPSHOT {
     BOOL  KblOk;
@@ -422,15 +437,116 @@ SmcSetChargeLimit(UINT32 Percent)
         &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL);
 }
 
+static void
+MtpClose(void)
+{
+    if (gMtpHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(gMtpHandle);
+        gMtpHandle = INVALID_HANDLE_VALUE;
+    }
+    gMtpIsHid = FALSE;
+    gMtpHidFeatureLen = 0u;
+}
+
+static HANDLE
+OpenMtpHidCollection(ULONG *OutFeatureLen)
+{
+    HDEVINFO info = SetupDiGetClassDevsW(
+        &kHidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    SP_DEVICE_INTERFACE_DATA ifData;
+    DWORD idx;
+    HANDLE found = INVALID_HANDLE_VALUE;
+
+    if (info == INVALID_HANDLE_VALUE)
+        return INVALID_HANDLE_VALUE;
+
+    for (idx = 0; ; idx++) {
+        DWORD reqSize = 0;
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail = NULL;
+        HANDLE h = INVALID_HANDLE_VALUE;
+
+        ZeroMemory(&ifData, sizeof(ifData));
+        ifData.cbSize = sizeof(ifData);
+        if (!SetupDiEnumDeviceInterfaces(info, NULL, &kHidGuid, idx, &ifData))
+            break;
+
+        SetupDiGetDeviceInterfaceDetailW(info, &ifData, NULL, 0, &reqSize, NULL);
+        if (reqSize <= sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W))
+            continue;
+
+        detail = (PSP_DEVICE_INTERFACE_DETAIL_DATA_W)HeapAlloc(
+            GetProcessHeap(), HEAP_ZERO_MEMORY, reqSize);
+        if (detail == NULL)
+            continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+
+        if (SetupDiGetDeviceInterfaceDetailW(
+                info, &ifData, detail, reqSize, NULL, NULL)) {
+            h = CreateFileW(
+                detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(
+                    detail->DevicePath, 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, detail);
+
+        if (h == INVALID_HANDLE_VALUE)
+            continue;
+
+        HIDD_ATTRIBUTES attrs;
+        ZeroMemory(&attrs, sizeof(attrs));
+        attrs.Size = sizeof(attrs);
+        if (HidD_GetAttributes(h, &attrs) &&
+            attrs.VendorID == M6IN_HID_VID &&
+            attrs.ProductID == M6IN_HID_PID) {
+            PHIDP_PREPARSED_DATA ppd = NULL;
+            if (HidD_GetPreparsedData(h, &ppd) && ppd != NULL) {
+                HIDP_CAPS caps;
+                ZeroMemory(&caps, sizeof(caps));
+                if (HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS &&
+                    caps.UsagePage == M6IN_HID_VENDOR_USAGE_PAGE &&
+                    caps.Usage == M6IN_HID_VENDOR_USAGE &&
+                    caps.FeatureReportByteLength >= (USHORT)(1u + sizeof(APPLE_MTP_SETTINGS)) &&
+                    caps.FeatureReportByteLength <= 256u) {
+                    *OutFeatureLen = caps.FeatureReportByteLength;
+                    found = h;
+                }
+                HidD_FreePreparsedData(ppd);
+            }
+        }
+
+        if (found != INVALID_HANDLE_VALUE)
+            break;
+        CloseHandle(h);
+    }
+
+    SetupDiDestroyDeviceInfoList(info);
+    return found;
+}
+
 static BOOL
 MtpEnsureOpen(void)
 {
     if (gMtpHandle != INVALID_HANDLE_VALUE)
         return TRUE;
+    gMtpIsHid = FALSE;
+    gMtpHidFeatureLen = 0u;
     gMtpHandle = OpenFirstDeviceInterface(&kMtpGuid, GENERIC_READ | GENERIC_WRITE);
     if (gMtpHandle == INVALID_HANDLE_VALUE)
         gMtpHandle = OpenFirstDeviceInterface(&kMtpGuid, GENERIC_READ);
-    return gMtpHandle != INVALID_HANDLE_VALUE;
+    if (gMtpHandle != INVALID_HANDLE_VALUE)
+        return TRUE;
+    gMtpHandle = OpenMtpHidCollection(&gMtpHidFeatureLen);
+    if (gMtpHandle != INVALID_HANDLE_VALUE) {
+        gMtpIsHid = TRUE;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static BOOL
@@ -441,12 +557,26 @@ MtpGetSettings(APPLE_MTP_SETTINGS *OutSettings)
 
     if (!MtpEnsureOpen())
         return FALSE;
+    if (gMtpIsHid) {
+        UCHAR buf[256];
+        if (gMtpHidFeatureLen < 1u + sizeof(s) || gMtpHidFeatureLen > sizeof(buf)) {
+            MtpClose();
+            return FALSE;
+        }
+        ZeroMemory(buf, gMtpHidFeatureLen);
+        buf[0] = M6IN_HID_RID_SETTINGS;
+        if (!HidD_GetFeature(gMtpHandle, buf, gMtpHidFeatureLen)) {
+            MtpClose();
+            return FALSE;
+        }
+        memcpy(OutSettings, buf + 1, sizeof(*OutSettings));
+        return TRUE;
+    }
     ZeroMemory(&s, sizeof(s));
     if (!DeviceIoControl(
             gMtpHandle, IOCTL_APPLE_MTP_GET_SETTINGS,
             NULL, 0, &s, sizeof(s), &ret, NULL) || ret < sizeof(s)) {
-        CloseHandle(gMtpHandle);
-        gMtpHandle = INVALID_HANDLE_VALUE;
+        MtpClose();
         return FALSE;
     }
     *OutSettings = s;
@@ -463,12 +593,30 @@ MtpSetSettings(const APPLE_MTP_SETTINGS *InSettings)
     if (!MtpEnsureOpen())
         return FALSE;
     req.Version = APPLE_MTP_SETTINGS_VERSION;
+    if (gMtpIsHid) {
+        UCHAR buf[256];
+        if (gMtpHidFeatureLen < 1u + sizeof(req) || gMtpHidFeatureLen > sizeof(buf)) {
+            MtpClose();
+            return FALSE;
+        }
+        ZeroMemory(buf, gMtpHidFeatureLen);
+        buf[0] = M6IN_HID_RID_SETTINGS;
+        memcpy(buf + 1, &req, sizeof(req));
+        if (!HidD_SetFeature(gMtpHandle, buf, gMtpHidFeatureLen)) {
+            MtpClose();
+            return FALSE;
+        }
+        if (MtpGetSettings(&resp)) {
+            gSnap.MtpOk = TRUE;
+            gSnap.Mtp = resp;
+        }
+        return TRUE;
+    }
     ZeroMemory(&resp, sizeof(resp));
     if (!DeviceIoControl(
             gMtpHandle, IOCTL_APPLE_MTP_SET_SETTINGS,
             &req, sizeof(req), &resp, sizeof(resp), &ret, NULL)) {
-        CloseHandle(gMtpHandle);
-        gMtpHandle = INVALID_HANDLE_VALUE;
+        MtpClose();
         return FALSE;
     }
     if (ret >= sizeof(resp)) {
@@ -489,11 +637,25 @@ MtpTestHaptic(UINT32 Kind, UINT32 Intensity)
     req.Version = APPLE_MTP_SETTINGS_VERSION;
     req.Kind = Kind;
     req.Intensity = Intensity;
+    if (gMtpIsHid) {
+        UCHAR buf[256];
+        if (gMtpHidFeatureLen < 1u + sizeof(req) || gMtpHidFeatureLen > sizeof(buf)) {
+            MtpClose();
+            return FALSE;
+        }
+        ZeroMemory(buf, gMtpHidFeatureLen);
+        buf[0] = M6IN_HID_RID_TEST_HAPTIC;
+        memcpy(buf + 1, &req, sizeof(req));
+        if (!HidD_SetFeature(gMtpHandle, buf, gMtpHidFeatureLen)) {
+            MtpClose();
+            return FALSE;
+        }
+        return TRUE;
+    }
     if (!DeviceIoControl(
             gMtpHandle, IOCTL_APPLE_MTP_TEST_HAPTIC,
             &req, sizeof(req), NULL, 0, &ret, NULL)) {
-        CloseHandle(gMtpHandle);
-        gMtpHandle = INVALID_HANDLE_VALUE;
+        MtpClose();
         return FALSE;
     }
     return TRUE;
@@ -1318,7 +1480,7 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (gKblHandle != INVALID_HANDLE_VALUE) CloseHandle(gKblHandle);
         if (gSmcHandle != INVALID_HANDLE_VALUE) CloseHandle(gSmcHandle);
         if (gCpuHandle != INVALID_HANDLE_VALUE) CloseHandle(gCpuHandle);
-        if (gMtpHandle != INVALID_HANDLE_VALUE) CloseHandle(gMtpHandle);
+        MtpClose();
         PostQuitMessage(0);
         return 0;
     }
