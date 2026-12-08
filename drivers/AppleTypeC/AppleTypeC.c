@@ -198,6 +198,9 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define USB2PHY_CTL_APB_RESET_N     (1u << 2)
 #define USB2PHY_CTL_SIDDQ           (1u << 3)
 #define USB2PHY_SIG                 0x08u
+/* Bits 0-3: VBUSDET_FORCE_VAL, VBUSDET_FORCE_EN, VBUSVLDEXT_FORCE_VAL, VBUSVLDEXT_FORCE_EN
+ * (Linux drivers/phy/apple/atc.c). Host mode forces all four unless the SoC profile says
+ * otherwise (Usb2HostVbusForce). */
 #define USB2PHY_SIG_VBUS            0x0Fu
 #define USB2PHY_SIG_HOST            (7u << 12)
 #define USB2PHY_MISCTUNE            0x1Cu
@@ -224,6 +227,7 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8142 = {
     .ParkPipeUnlocked    = FALSE,
     .WakeAndRcalAllModes = TRUE,
     .HasLioaAperture     = TRUE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
     .HpmBus              = { 0u,    0u,    0u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
 };
@@ -247,6 +251,33 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
     .ParkPipeUnlocked    = TRUE,
     .WakeAndRcalAllModes = FALSE,
     .HasLioaAperture     = FALSE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .HpmBus              = { 0u,    0u,    1u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
+};
+
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
+    .ChipId              = 0x6030u,
+    .Name                = "T6030 (Apple M3 Pro)",
+    .SpmiStatusOff       = SPMI_GEN3_STATUS,
+    .SpmiCmdOff          = SPMI_GEN3_CMD,
+    .SpmiReplyOff        = SPMI_GEN3_REPLY,
+    .SpmiRxEmptyMask     = SPMI_GEN3_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_GEN3_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 2u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8122,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8122,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8122,
+    .PipeMuxReadbackMask = 0x3Fu,
+    .PipeMuxUsb3Expected = 0x08u,
+    .PipeMuxUsb4Expected = 0x11u,
+    .ClearBootHold       = FALSE,
+    .ParkPipeUnlocked    = TRUE,
+    .WakeAndRcalAllModes = FALSE,
+    .HasLioaAperture     = FALSE,
+    /* J514s bring-up: host mode forces VBUS detect only and leaves the VBUSVLDEXT
+     * forces (bits 2-3) clear. Only this chip; every other profile forces all four. */
+    .Usb2HostVbusForce   = 0x03u,
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
@@ -257,6 +288,8 @@ AppleTypeCSelectProfile(uint32_t ChipId)
     switch (ChipId) {
     case 0x8142u:
         return &kTypecProfileT8142;
+    case 0x6030u:
+        return &kTypecProfileT6030;
     case 0x6031u:
     case 0x6034u:
         return &kTypecProfileT6031;
@@ -863,7 +896,11 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
     }
     uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
     uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
-    if (usbctl == USB2PHY_USBCTL_RUN && (sig & USB2PHY_SIG_HOST) == USB2PHY_SIG_HOST) {
+    uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
+    /* A profile that forces all four VBUS bits accepts any host-mode port as before; one that
+     * leaves some clear also needs those bits clear, or the port is reprogrammed. */
+    BOOLEAN vbusOk = (vbusForce == USB2PHY_SIG_VBUS) || ((sig & USB2PHY_SIG_VBUS) == vbusForce);
+    if (usbctl == USB2PHY_USBCTL_RUN && (sig & USB2PHY_SIG_HOST) == USB2PHY_SIG_HOST && vbusOk) {
         return;
     }
 
@@ -871,7 +908,9 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
                         Port->Usb2Phy, Port->Usb2PhyLen);
     ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_USB2_HOST, (uint16_t)Port->PortIndex,
                         Port->Usb2Phy, Port->Usb2PhyLen);
-    RegSet32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS);
+    RegMask32(Port->Usb2Phy, USB2PHY_SIG,
+              USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS,
+              USB2PHY_SIG_HOST | vbusForce);
     DelayUs(10);
     RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
     DelayUs(10);
@@ -1199,7 +1238,105 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
 
     Port->LastAceStatus     = status;
     Port->LastAceDataStatus = dataStatus;
+    if (plugPresent) {
+        Port->LastPlugStatus     = status;
+        Port->LastPlugDataStatus = dataStatus;
+    }
     UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
+}
+
+static void TypecWriteRegUlong(WDFKEY Key, PCWSTR Name, ULONG Value) {
+    UNICODE_STRING valueName;
+    RtlInitUnicodeString(&valueName, Name);
+    (void)WdfRegistryAssignULong(Key, &valueName, Value);
+}
+
+static void TypecPublishDiagLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    WDFKEY paramsKey = NULL;
+    WDFKEY diagKey = NULL;
+    UNICODE_STRING subName;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Ctx->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey))) {
+        return;
+    }
+    RtlInitUnicodeString(&subName, L"Diag");
+    if (NT_SUCCESS(WdfRegistryCreateKey(
+            paramsKey, &subName, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+            NULL, WDF_NO_OBJECT_ATTRIBUTES, &diagKey))) {
+        TypecWriteRegUlong(diagKey, L"ChipId", Ctx->ChipId);
+        TypecWriteRegUlong(diagKey, L"GuestPortMask", Ctx->GuestPortMask);
+        TypecWriteRegUlong(diagKey, L"HandoffValid", Ctx->HandoffValid ? 1u : 0u);
+        TypecWriteRegUlong(diagKey, L"PollTicks", Ctx->PollTicks);
+        TypecWriteRegUlong(diagKey, L"InterruptCount", (ULONG)Ctx->InterruptCount);
+        if (Ctx->Ports[1].Present) {
+            const APPLE_TYPEC_PORT_STATUS *s = &Ctx->Ports[1].Snapshot;
+            TypecWriteRegUlong(diagKey, L"P1Status", s->AceStatus);
+            TypecWriteRegUlong(diagKey, L"P1DataStatus", s->AceDataStatus);
+            TypecWriteRegUlong(diagKey, L"P1Mode", s->ActivePhyMode);
+            TypecWriteRegUlong(diagKey, L"P1PipeMux", s->RegPipeMux);
+            TypecWriteRegUlong(diagKey, L"P1Usb2Ctl", s->RegUsb2Ctl);
+            TypecWriteRegUlong(diagKey, L"P1Usb2Sig", s->RegUsb2Sig);
+            TypecWriteRegUlong(diagKey, L"P1Usb2UsbCtl", s->RegUsb2UsbCtl);
+            TypecWriteRegUlong(diagKey, L"P1LastError", s->LastError);
+            TypecWriteRegUlong(diagKey, L"P1Reconfigs", Ctx->Ports[1].ReconfigCount);
+            TypecWriteRegUlong(diagKey, L"P1LastPlugStatus", Ctx->Ports[1].LastPlugStatus);
+            TypecWriteRegUlong(diagKey, L"P1LastPlugDataStatus", Ctx->Ports[1].LastPlugDataStatus);
+            if (Ctx->Ports[1].Usb2Evt != NULL) {
+                TypecWriteRegUlong(diagKey, L"P1Usb2EvtCtl", RegRead32(Ctx->Ports[1].Usb2Evt, 0x00u));
+                TypecWriteRegUlong(diagKey, L"P1Usb2EvtCnt", RegRead32(Ctx->Ports[1].Usb2Evt, 0x20u));
+            }
+            if (Ctx->Ports[1].Usb2Phy != NULL) {
+                TypecWriteRegUlong(diagKey, L"P1Usb2Reg0C", RegRead32(Ctx->Ports[1].Usb2Phy, 0x0Cu));
+                TypecWriteRegUlong(diagKey, L"P1Usb2Reg10", RegRead32(Ctx->Ports[1].Usb2Phy, 0x10u));
+                TypecWriteRegUlong(diagKey, L"P1Usb2Reg14", RegRead32(Ctx->Ports[1].Usb2Phy, 0x14u));
+                TypecWriteRegUlong(diagKey, L"P1Usb2Reg18", RegRead32(Ctx->Ports[1].Usb2Phy, 0x18u));
+                TypecWriteRegUlong(diagKey, L"P1Usb2MiscTune", RegRead32(Ctx->Ports[1].Usb2Phy, USB2PHY_MISCTUNE));
+            }
+            if (Ctx->Ports[1].DrdCfg != NULL) {
+                TypecWriteRegUlong(diagKey, L"P1DrdCfg20", RegRead32(Ctx->Ports[1].DrdCfg, 0x20u));
+            }
+            if (Ctx->Ports[1].Pipe != NULL) {
+                TypecWriteRegUlong(diagKey, L"P1PipeAon", RegRead32(Ctx->Ports[1].Pipe, PIPE_AON_GEN));
+                TypecWriteRegUlong(diagKey, L"P1PipeNso", RegRead32(Ctx->Ports[1].Pipe, PIPE_NONSELECTED_OVERRIDE));
+            }
+        }
+        if (Ctx->Ports[2].Present) {
+            const APPLE_TYPEC_PORT_STATUS *s = &Ctx->Ports[2].Snapshot;
+            TypecWriteRegUlong(diagKey, L"P2Status", s->AceStatus);
+            TypecWriteRegUlong(diagKey, L"P2DataStatus", s->AceDataStatus);
+            TypecWriteRegUlong(diagKey, L"P2Mode", s->ActivePhyMode);
+            TypecWriteRegUlong(diagKey, L"P2PipeMux", s->RegPipeMux);
+            TypecWriteRegUlong(diagKey, L"P2Usb2Ctl", s->RegUsb2Ctl);
+            TypecWriteRegUlong(diagKey, L"P2Usb2Sig", s->RegUsb2Sig);
+            TypecWriteRegUlong(diagKey, L"P2Usb2UsbCtl", s->RegUsb2UsbCtl);
+            TypecWriteRegUlong(diagKey, L"P2LastError", s->LastError);
+            TypecWriteRegUlong(diagKey, L"P2Reconfigs", Ctx->Ports[2].ReconfigCount);
+            TypecWriteRegUlong(diagKey, L"P2LastPlugStatus", Ctx->Ports[2].LastPlugStatus);
+            TypecWriteRegUlong(diagKey, L"P2LastPlugDataStatus", Ctx->Ports[2].LastPlugDataStatus);
+            if (Ctx->Ports[2].Usb2Evt != NULL) {
+                TypecWriteRegUlong(diagKey, L"P2Usb2EvtCtl", RegRead32(Ctx->Ports[2].Usb2Evt, 0x00u));
+                TypecWriteRegUlong(diagKey, L"P2Usb2EvtCnt", RegRead32(Ctx->Ports[2].Usb2Evt, 0x20u));
+            }
+            if (Ctx->Ports[2].Usb2Phy != NULL) {
+                TypecWriteRegUlong(diagKey, L"P2Usb2Reg0C", RegRead32(Ctx->Ports[2].Usb2Phy, 0x0Cu));
+                TypecWriteRegUlong(diagKey, L"P2Usb2Reg10", RegRead32(Ctx->Ports[2].Usb2Phy, 0x10u));
+                TypecWriteRegUlong(diagKey, L"P2Usb2Reg14", RegRead32(Ctx->Ports[2].Usb2Phy, 0x14u));
+                TypecWriteRegUlong(diagKey, L"P2Usb2Reg18", RegRead32(Ctx->Ports[2].Usb2Phy, 0x18u));
+                TypecWriteRegUlong(diagKey, L"P2Usb2MiscTune", RegRead32(Ctx->Ports[2].Usb2Phy, USB2PHY_MISCTUNE));
+            }
+            if (Ctx->Ports[2].DrdCfg != NULL) {
+                TypecWriteRegUlong(diagKey, L"P2DrdCfg20", RegRead32(Ctx->Ports[2].DrdCfg, 0x20u));
+            }
+            if (Ctx->Ports[2].Pipe != NULL) {
+                TypecWriteRegUlong(diagKey, L"P2PipeAon", RegRead32(Ctx->Ports[2].Pipe, PIPE_AON_GEN));
+                TypecWriteRegUlong(diagKey, L"P2PipeNso", RegRead32(Ctx->Ports[2].Pipe, PIPE_NONSELECTED_OVERRIDE));
+            }
+        }
+        WdfRegistryClose(diagKey);
+    }
+    WdfRegistryClose(paramsKey);
 }
 
 VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
@@ -1211,6 +1348,9 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
         ctx->PollTicks++;
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
             PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
+        }
+        if (ctx->PollTicks == 1u || (ctx->PollTicks % 10u) == 0u) {
+            TypecPublishDiagLocked(ctx);
         }
     }
     WdfWaitLockRelease(ctx->Lock);
@@ -1537,6 +1677,7 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
         }
         PollOnePortLocked(ctx, port, TRUE);
     }
+    TypecPublishDiagLocked(ctx);
 
     WdfWaitLockRelease(ctx->Lock);
 

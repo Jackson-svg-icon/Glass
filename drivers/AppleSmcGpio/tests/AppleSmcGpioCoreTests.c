@@ -175,7 +175,7 @@ static void test_diag_preprocess_ownership(void)
      * AppleSmcGpio.c C_ASSERTs this against <gpio.h>. */
     check(NTASI_SMCGPIO_DIAG_IOCTL == 0x480008u, "diag IOCTL literal");
     /* The v2 wire ABI the battery marshals (AppleSmcBatteryLink.c). */
-    check(NTASI_SMCGPIO_DIAG_IN_SIZE == 24u, "diag IN wire size (v3 fan fields)");
+    check(NTASI_SMCGPIO_DIAG_IN_SIZE == 32u, "diag IN wire size (v3 fan and pin fields)");
     check(NTASI_SMCGPIO_DIAG_OUT_SIZE == 80u, "diag OUT wire size");
 
     check(ntasi_smcgpio_diag_preprocess_owns(0x480008u, true, 0),

@@ -41,6 +41,8 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        PipeState;
     uint32_t        LastAceStatus;
     uint32_t        LastAceDataStatus;
+    uint32_t        LastPlugStatus;
+    uint32_t        LastPlugDataStatus;
     uint32_t        ReconfigCount;
     uint32_t        LastError;
 
@@ -68,6 +70,7 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     ParkPipeUnlocked;
     BOOLEAN     WakeAndRcalAllModes;
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
+    uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];

@@ -37,6 +37,20 @@ int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key)
     return NTASI_SMCGPIO_OK;
 }
 
+int ntasi_smcgpio_key_for_pin_low(uint32_t pin, uint32_t *key)
+{
+    if (key == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    *key = 0;
+    if (!ntasi_smcgpio_pin_valid(pin))
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+
+    *key = ((uint32_t)'g' << 24) | ((uint32_t)'p' << 16) |
+           ((uint32_t)(uint8_t)hex_digits[(pin >> 4) & 0xFu] << 8) |
+           (uint32_t)(uint8_t)hex_digits[pin & 0xFu];
+    return NTASI_SMCGPIO_OK;
+}
+
 uint32_t ntasi_smcgpio_output_command(bool level)
 {
     return NTASI_SMCGPIO_CMD_OUTPUT | (level ? UINT32_C(1) : UINT32_C(0));

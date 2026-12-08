@@ -68,4 +68,17 @@ static inline int ntasi_aic3_is_t6031_msi_profile(
            nr_irq == NTASI_AIC3_T6031_NR_IRQ;
 }
 
+/*
+ * T6030 / J514s (MacBook Pro 14" M3 Pro, 12-core die / 11-core bin).
+ * Provenance from live Aura boot on Mac15,6 / Board-ID 0x04
+ * ("AIC3 with 1/8 dies, 1920/4096 IRQs, reg_size:40004, config:10000,
+ *  extintrcfg_stride:00000, intmaskset_stride:00000, intmaskclear_stride:00000")
+ * and live macOS 27.3 J514s ADT.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6030_fixture(void);
+
+#define NTASI_AIC3_T6030_ALIAS_COUNT 6u
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6030_aliases(size_t *count);
+
 #endif

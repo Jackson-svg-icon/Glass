@@ -21,7 +21,7 @@
 #define APPLE_MTP_HID_ENDPOINT_COUNT        4U
 #define APPLE_MTP_HID_MAX_REPORT_SIZE       4096U
 #define APPLE_MTP_HID_GPIO_CONNECTION_COUNT 2U
-#define APPLE_MTP_HID_GPIO_EVENT_SIZE       5U
+#define APPLE_MTP_HID_GPIO_EVENT_SIZE       APPLE_MTP_MAX_GPIO_EVENT_SIZE
 #define APPLE_MTP_HID_GPIO_FAILURE          UINT32_C(0xe000f00d)
 #define APPLE_MTP_HID_GPIO_PULSE_100NS      INT64_C(-100000)
 #define APPLE_MTP_HID_DIMENSIONS_TIMEOUT_MS 1000U
@@ -83,6 +83,7 @@ typedef struct _APPLE_MTP_GPIO_INTERFACE {
     APPLE_MTP_INTERFACE_KIND InterfaceKind;
     APPLE_MTP_GPIO_REQUIREMENT Requirement;
     WDFIOTARGET Target;
+    USHORT PendingWireLength;
     UCHAR PendingWire[APPLE_MTP_HID_GPIO_EVENT_SIZE];
 } APPLE_MTP_GPIO_INTERFACE, *PAPPLE_MTP_GPIO_INTERFACE;
 
@@ -131,6 +132,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFWORKITEM EndpointWorkItem;
     WDFWORKITEM KblWorkItem;
     WDFIOTARGET KblTarget;
+    HANDLE SmcHandle;
     volatile LONG KblPendingDelta;
     LONG KblRepeatDir;
     ULONGLONG KblRepeatStart100ns;
@@ -158,6 +160,15 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG ReportsDropped;
     ULONG VhfChildrenSeeded;
     ULONG KeyboardDwtTriggers;
+    ULONG GpioEventCount;
+    ULONG GpioHostWrites;
+    ULONG GpioLastWire;
+    ULONG GpioLastStatus;
+    ULONG FailCmdInfo;
+    ULONG UnhandledCommCount;
+    ULONG UnhandledCommStatus;
+    ULONG UnhandledCommWord0;
+    ULONG UnhandledCommWord1;
     ULONG LastTelemetrySeq;
     ULONGLONG LastTelemetryPublish100ns;
     BOOLEAN TelemetryForcePublish;
@@ -186,6 +197,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     UCHAR PalmEdgeZonePercent;
     ULONG OperationTimeoutMs;
     ULONG FnMode;
+    ULONG PowerMethod;
     WCHAR FirmwarePath[APPLE_MTP_HID_FIRMWARE_PATH_CHARS];
 } APPLE_MTP_DEVICE_CONTEXT, *PAPPLE_MTP_DEVICE_CONTEXT;
 

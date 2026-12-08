@@ -170,6 +170,25 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
         {"APCIE_ST", "ANS2", "APCIE_ST_SYS", "APCIE_ST1_SYS"},
     },
     {
+        "T6030", NTASI_ANS_T6030_ASC_BASE, NTASI_ANS_PMGR_T6030_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] =
+                NTASI_ANS_PMGR_T6030_OFFSET_ANS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = 0,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
+        },
+        {"APCIE_ST", "ANS", "APCIE_SYS_ST", "(absent)"},
+    },
+    {
         "T6031/T6034", NTASI_ANS_T6031_ASC_BASE, NTASI_ANS_PMGR_T6031_BASE,
         {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =

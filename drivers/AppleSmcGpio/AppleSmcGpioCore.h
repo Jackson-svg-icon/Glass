@@ -76,6 +76,12 @@ bool ntasi_smcgpio_pin_allowed(uint32_t pin);
  */
 int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key);
 
+/*
+ * Lowercase "gp%02x" key for M3/T603x apple,smc-low-gpio controllers
+ * (e.g. J514s/J516c afe-reset gp19, stm-reset gp1a).
+ */
+int ntasi_smcgpio_key_for_pin_low(uint32_t pin, uint32_t *key);
+
 /* CMD_OUTPUT | value (macsmc_gpio_set, gpio-macsmc.c:187-198). */
 uint32_t ntasi_smcgpio_output_command(bool level);
 
@@ -102,12 +108,14 @@ bool ntasi_smcgpio_key_crosscheck(uint32_t pin, uint32_t independent_key);
  * to these, so a struct edit that changes the wire size breaks the build on
  * both sides of the seam.
  *
- * v3 (fan control) grew the input struct by the two fan fields; the v2
+ * v3 (fan control) grew the input struct by the two fan fields, then by the
+ * two WRITE_RESET_PIN fields (32 bytes); 24-byte v3 fan callers stay
+ * accepted, zero-filled like v2.  The v2
  * 16-byte input remains accepted for the v2 functions (the deployed battery
  * miniport sends it), which AppleSmcGpioDiagIo handles by zero-filling.
  * The output struct is unchanged.
  */
-#define NTASI_SMCGPIO_DIAG_IN_SIZE 24u
+#define NTASI_SMCGPIO_DIAG_IN_SIZE 32u
 #define NTASI_SMCGPIO_DIAG_OUT_SIZE 80u
 
 /*

@@ -127,6 +127,9 @@ C_ASSERT(sizeof(APPLE_SMCGPIO_DIAG_IN) == NTASI_SMCGPIO_DIAG_IN_SIZE);
 /* The version-2 input struct ends exactly at the v3 fan fields. */
 C_ASSERT(FIELD_OFFSET(APPLE_SMCGPIO_DIAG_IN, FanIndex) ==
          APPLE_SMCGPIO_DIAG_IN_V2_SIZE);
+/* The fan-only v3 struct ends exactly at the pin fields. */
+C_ASSERT(FIELD_OFFSET(APPLE_SMCGPIO_DIAG_IN, Pin) ==
+         APPLE_SMCGPIO_DIAG_IN_V3_FAN_SIZE);
 C_ASSERT(sizeof(APPLE_SMCGPIO_DIAG_OUT) == NTASI_SMCGPIO_DIAG_OUT_SIZE);
 
 /* Stage is monotonic: it records the furthest point ever reached, so a session
@@ -825,6 +828,77 @@ AppleSmcGpioReadGpioPinsUsingMask(
     return STATUS_NOT_SUPPORTED;
 }
 
+static NTSTATUS
+AppleSmcGpioWriteSinglePinLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    uint32_t Pin,
+    bool Level
+    )
+{
+    uint32_t key;
+    uint32_t lowKey;
+    struct ntasi_smc_key_info keyInfo;
+    uint32_t command;
+    NTSTATUS status;
+
+    if (!ntasi_smcgpio_pin_allowed(Pin)) {
+        Context->StartTelemetry.flags |=
+            APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_REFUSED;
+        Context->StartTelemetry.last_write_status =
+            (int32_t)STATUS_ACCESS_DENIED;
+        Context->StartTelemetry.terminal_status =
+            (int32_t)STATUS_ACCESS_DENIED;
+        AppleSmcGpioPublishTelemetry(Context, TRUE);
+        return STATUS_ACCESS_DENIED;
+    }
+
+    status = AppleSmcGpioEnsureSession(Context);
+    if (!NT_SUCCESS(status)) {
+        Context->StartTelemetry.last_write_status = (int32_t)status;
+        Context->StartTelemetry.terminal_status =
+            (int32_t)STATUS_DEVICE_NOT_READY;
+        AppleSmcGpioPublishTelemetry(Context, TRUE);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (ntasi_smcgpio_key_for_pin(Pin, &key) != NTASI_SMCGPIO_OK) {
+        Context->StartTelemetry.last_write_status =
+            (int32_t)STATUS_INVALID_PARAMETER;
+        AppleSmcGpioPublishTelemetry(Context, TRUE);
+        return STATUS_INVALID_PARAMETER;
+    }
+    /*
+     * M3-family Macs (J514s/J516c) wire afe-reset/stm-reset through
+     * apple,smc-low-gpio ("gp%02x": gp19/gp1a) rather than "gP%02x".
+     * Prefer the lowercase key when the SMC exposes a 4-byte gp%02x key.
+     */
+    if (ntasi_smcgpio_key_for_pin_low(Pin, &lowKey) == NTASI_SMCGPIO_OK &&
+        NT_SUCCESS(AppleSmcHwGetKeyInfo(&Context->Hw, lowKey, &keyInfo)) &&
+        keyInfo.size == sizeof(uint32_t)) {
+        key = lowKey;
+    }
+    command = ntasi_smcgpio_output_command(Level);
+    status = AppleSmcHwWriteU32(&Context->Hw, key, command);
+    if (!NT_SUCCESS(status)) {
+        SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
+                    "SMC write pin %u key %08lX cmd %08lX failed (%08lX)\n",
+                    (unsigned)Pin, key, command, (ULONG)status);
+        Context->StartTelemetry.last_write_status = (int32_t)status;
+        Context->StartTelemetry.terminal_status = (int32_t)status;
+        AppleSmcGpioPublishTelemetry(Context, TRUE);
+        return status;
+    }
+    if (Context->PinWrites != MAXULONG)
+        Context->PinWrites++;
+    Context->StartTelemetry.flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_WRITTEN;
+    Context->StartTelemetry.last_write_status = (int32_t)STATUS_SUCCESS;
+    Context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
+    AppleSmcGpioStageReached(Context, APPLE_SMC_GPIO_STAGE_PIN_WRITTEN);
+    SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "pin %u -> key %08lX cmd %08lX\n",
+                (unsigned)Pin, key, command);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleSmcGpioWriteGpioPinsUsingMask(
     PVOID Context,
@@ -872,53 +946,14 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         return STATUS_INVALID_PARAMETER;
     }
 
-    status = AppleSmcGpioEnsureSession(context);
-    if (!NT_SUCCESS(status)) {
-        context->StartTelemetry.last_write_status = (int32_t)status;
-        context->StartTelemetry.terminal_status =
-            (int32_t)STATUS_DEVICE_NOT_READY;
-        AppleSmcGpioPublishTelemetry(context, TRUE);
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
-        return STATUS_DEVICE_NOT_READY;
-    }
-
     for (index = 0; index < count; index++) {
-        uint32_t key;
-        uint32_t command;
-
-        if (ntasi_smcgpio_key_for_pin(ops[index].pin, &key) !=
-            NTASI_SMCGPIO_OK) {
-            context->StartTelemetry.last_write_status =
-                (int32_t)STATUS_INVALID_PARAMETER;
-            AppleSmcGpioPublishTelemetry(context, TRUE);
-            WdfWaitLockRelease(AppleSmcGpioHwLock);
-            return STATUS_INVALID_PARAMETER;
-        }
-        command = ntasi_smcgpio_output_command(ops[index].level);
-        status = AppleSmcHwWriteU32(&context->Hw, key, command);
+        status = AppleSmcGpioWriteSinglePinLocked(
+            context, ops[index].pin, ops[index].level);
         if (!NT_SUCCESS(status)) {
-            SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
-                        "SMC write pin %u key %08lX cmd %08lX failed "
-                        "(%08lX)\n",
-                        (unsigned)ops[index].pin, key, command,
-                        (ULONG)status);
-            context->StartTelemetry.last_write_status = (int32_t)status;
-            context->StartTelemetry.terminal_status = (int32_t)status;
-            AppleSmcGpioPublishTelemetry(context, TRUE);
             WdfWaitLockRelease(AppleSmcGpioHwLock);
             return status;
         }
-        if (context->PinWrites != MAXULONG)
-            context->PinWrites++;
-        context->StartTelemetry.flags |=
-            APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_WRITTEN;
-        SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
-                    "pin %u -> key %08lX cmd %08lX\n",
-                    (unsigned)ops[index].pin, key, command);
     }
-    context->StartTelemetry.last_write_status = (int32_t)STATUS_SUCCESS;
-    context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
-    AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_PIN_WRITTEN);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
@@ -1574,6 +1609,7 @@ AppleSmcGpioDiagIo(
     SIZE_T InputBufferLength,
     PVOID OutputBuffer,
     SIZE_T OutputBufferLength,
+    BOOLEAN KernelInterfaceCaller,
     ULONG *BytesWritten
     )
 {
@@ -1684,7 +1720,7 @@ AppleSmcGpioDiagIo(
 
         /* Fan functions are version-3 shapes; a v2-sized request cannot
          * carry FanIndex/TargetRpmBits. */
-        if (in.Version < 3u || InputBufferLength < sizeof(in))
+        if (in.Version < 3u || InputBufferLength < APPLE_SMCGPIO_DIAG_IN_V3_FAN_SIZE)
             return AppleSmcGpioDiagResult(Context, STATUS_REVISION_MISMATCH,
                                           FALSE);
         status = AppleSmcGpioEnsureSession(Context);
@@ -1816,10 +1852,33 @@ AppleSmcGpioDiagIo(
         break;
     }
 
+    case APPLE_SMCGPIO_DIAG_WRITE_RESET_PIN:
+        /* The only pin write on this surface: kernel-mode callers on the
+         * device-interface handle only (see AppleSmcGpioIoctl.h), and only
+         * the allow-listed MTP reset pins (AppleSmcGpioWriteSinglePinLocked). */
+        if (!KernelInterfaceCaller)
+            return AppleSmcGpioDiagResult(Context, STATUS_ACCESS_DENIED, TRUE);
+        if (in.Version < 3u ||
+            InputBufferLength < RTL_SIZEOF_THROUGH_FIELD(APPLE_SMCGPIO_DIAG_IN,
+                                                         PinLevel))
+            return AppleSmcGpioDiagResult(Context, STATUS_REVISION_MISMATCH,
+                                          FALSE);
+        if (in.PinLevel > 1u)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        status = AppleSmcGpioWriteSinglePinLocked(
+            Context, in.Pin, in.PinLevel != 0u);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        out.Size = 0u;
+        break;
+
     default:
-        /* No other function exists, and no function will ever be added that
-         * can drive a pin from this path; the only writable objects are the
-         * firmware-enumerated fan target/mode keys above. */
+        /* No other function exists.  The writable objects on this path are
+         * the firmware-enumerated fan target/mode keys, the charge-control
+         * keys, and -- WRITE_RESET_PIN only -- the two allow-listed MTP reset
+         * pins, for kernel-mode interface callers.  Any further pin write
+         * belongs in GpioIo connection I/O, not here. */
         return AppleSmcGpioDiagResult(Context, STATUS_INVALID_DEVICE_REQUEST,
                                       TRUE);
     }
@@ -1840,11 +1899,13 @@ AppleSmcGpioControllerSpecificFunction(
     NTSTATUS status;
 
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    /* Connection handles never drive a pin through the diagnostic surface:
+     * pin writes there are GpioIo connection I/O. */
     status = AppleSmcGpioDiagIo(context, Parameters->InputBuffer,
                                 Parameters->InputBufferLength,
                                 Parameters->OutputBuffer,
                                 Parameters->OutputBufferLength,
-                                &bytesWritten);
+                                FALSE, &bytesWritten);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
     Parameters->BytesWritten = bytesWritten;
     return status;
@@ -1898,7 +1959,8 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
         context, Irp->AssociatedIrp.SystemBuffer,
         stack->Parameters.DeviceIoControl.InputBufferLength,
         Irp->AssociatedIrp.SystemBuffer,
-        stack->Parameters.DeviceIoControl.OutputBufferLength, &bytesWritten);
+        stack->Parameters.DeviceIoControl.OutputBufferLength,
+        Irp->RequestorMode == KernelMode ? TRUE : FALSE, &bytesWritten);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
 
     Irp->IoStatus.Status = status;

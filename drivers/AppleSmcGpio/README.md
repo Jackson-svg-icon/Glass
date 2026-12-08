@@ -26,9 +26,12 @@ path disables only the affected MTP function rather than the keyboard.
 ## Interfaces and diagnostics
 
 The GpioClx surface supports the output operations required by MTP. The
-controller-specific diagnostic surface supports status and key reads only; it
-contains no write verb. `GUID_DEVINTERFACE_APPLE_SMC` lets other devnodes read
-keys without claiming the SMC resources a second time.
+controller-specific diagnostic surface supports status and key reads, fan and
+charge-limit control, and one pin write: `WRITE_RESET_PIN` drives the two MTP
+reset pins (25, 26) for kernel-mode callers on the interface handle
+(AppleMtpHid's reset fallback); user-mode and connection-handle requests for it
+are refused. `GUID_DEVINTERFACE_APPLE_SMC` lets other devnodes read keys
+without claiming the SMC resources a second time.
 
 On interface handles the diagnostic surface is served by a WDM
 `IRP_MJ_DEVICE_CONTROL` preprocess on the miniport's own FDO, not by
