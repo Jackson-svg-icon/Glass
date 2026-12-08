@@ -144,6 +144,8 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];
     WDFIOTARGET Pm2AfeResetTarget;
+    /* TransportLock: a bootstrap send has dropped the lock to drive the reset line or settle. */
+    BOOLEAN BootstrapSendBusy;
     ULONG MtDiagLastState;
     NTSTATUS MtDiagGpioStatus;
     NTSTATUS MtDiagFwStatus;
