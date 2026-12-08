@@ -192,6 +192,7 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 /* USB2PHY registers (0x402A90000 + p*0x8000000) */
 #define USB2PHY_USBCTL              0x00u
 #define USB2PHY_USBCTL_RUN          2u
+#define USB2PHY_USBCTL_ISOLATION    4u
 #define USB2PHY_CTL                 0x04u
 #define USB2PHY_CTL_RESET           (1u << 0)
 #define USB2PHY_CTL_PORT_RESET      (1u << 1)
@@ -278,6 +279,7 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
     /* J514s bring-up: host mode forces VBUS detect only and leaves the VBUSVLDEXT
      * forces (bits 2-3) clear. Only this chip; every other profile forces all four. */
     .Usb2HostVbusForce   = 0x03u,
+    .PowerOffUsb2WhenIdle = TRUE,
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
@@ -890,6 +892,26 @@ static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_T
     return STATUS_SUCCESS;
 }
 
+static void AtcPhyUsb2PowerOff(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Usb2Phy == NULL) {
+        return;
+    }
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    DelayUs(10);
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_RESET);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+    DelayUs(10);
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+    DelayUs(10);
+    RegSet32(Port->Usb2Phy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_CLK_GATES);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS);
+    DelayUs(10);
+    RegMask32(Port->Usb2Phy, USB2PHY_USBCTL, 0x7u, USB2PHY_USBCTL_ISOLATION);
+    DelayUs(10);
+}
+
 static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
     if (Port->Usb2Phy == NULL) {
         return;
@@ -926,7 +948,7 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
     DelayUs(10);
     RegClear32(Port->Usb2Phy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_CLK_GATES);
     DelayUs(5000);
-    RegWrite32(Port->Usb2Phy, USB2PHY_USBCTL, USB2PHY_USBCTL_RUN);
+    RegMask32(Port->Usb2Phy, USB2PHY_USBCTL, 0x7u, USB2PHY_USBCTL_RUN);
 }
 
 static NTSTATUS AtcPhyPowerOff(PAPPLE_TYPEC_PORT_STATE Port) {
@@ -1006,7 +1028,19 @@ static NTSTATUS AtcPhyConfigureMode(
         (void)PipeSwitchToDummy(Ctx, Port, TRUE);
     }
 
-    AtcPhyEnsureUsb2HostOn(Ctx, Port);
+    if (Ctx->Profile->PowerOffUsb2WhenIdle) {
+        if (Mode == APPLE_TYPEC_MODE_OFF) {
+            AtcPhyUsb2PowerOff(Port);
+        } else {
+            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {
+                AtcPhyUsb2PowerOff(Port);
+                DelayUs(1000);
+            }
+            AtcPhyEnsureUsb2HostOn(Ctx, Port);
+        }
+    } else {
+        AtcPhyEnsureUsb2HostOn(Ctx, Port);
+    }
 
     if (Mode == APPLE_TYPEC_MODE_OFF || Mode == APPLE_TYPEC_MODE_USB2) {
         (void)AtcPhyPowerOff(Port);

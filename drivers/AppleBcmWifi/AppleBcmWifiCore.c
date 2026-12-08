@@ -2690,7 +2690,9 @@ ValidateWifiNvramSourceName(const char *SourceName,
     const char *expected_prefix =
         strcmp(Manifest->machine_board_type, "apple,jura") == 0
             ? "P-jura"
-            : "P-tokara";
+            : (strcmp(Manifest->machine_board_type, "apple,texa") == 0
+                   ? "P-texa"
+                   : "P-tokara");
     size_t expected_prefix_len = strlen(expected_prefix);
     const char *module_start;
     const char *vendor_start;
@@ -2843,7 +2845,9 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
         const char *board_token =
             strcmp(Manifest->machine_board_type, "apple,jura") == 0
                 ? "_JURA_"
-                : "_TOKARA_";
+                : (strcmp(Manifest->machine_board_type, "apple,texa") == 0
+                       ? "_TEXA_"
+                       : "_TOKARA_");
         if (!UpperSubstringContains(SourceName, board_token)) {
             ManifestSetError(Error, ErrorSize,
                              "bluetooth source_name is not a board-matched "
@@ -3061,7 +3065,10 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
            strcmp(Out->machine_board_type, "apple,tokara") == 0) ||
           (strcmp(Out->machine_target, "J516c") == 0 &&
            strcmp(Out->machine_compatible, "apple,j516c") == 0 &&
-           strcmp(Out->machine_board_type, "apple,jura") == 0))) {
+           strcmp(Out->machine_board_type, "apple,jura") == 0) ||
+          (strcmp(Out->machine_target, "J514s") == 0 &&
+           strcmp(Out->machine_compatible, "apple,j514s") == 0 &&
+           strcmp(Out->machine_board_type, "apple,texa") == 0))) {
         ManifestSetError(Error, ErrorSize, "machine identity mismatch");
         return 0;
     }
@@ -3126,18 +3133,19 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
     /* Fixed source_name roles. */
     {
         int is_jura = strcmp(Out->machine_board_type, "apple,jura") == 0;
+        int is_texa = strcmp(Out->machine_board_type, "apple,texa") == 0;
         const struct {
             enum apple_bcm_wifi_manifest_role role;
             const char *expected;
         } kFixed[] = {
             {APPLE_BCM_WIFI_ROLE_WIFI_FIRMWARE,
-             is_jura ? "jura.trx" : "tokara.trx"},
+             is_jura ? "jura.trx" : (is_texa ? "texa.trx" : "tokara.trx")},
             {APPLE_BCM_WIFI_ROLE_WIFI_CLM,
-             is_jura ? "jura.clmb" : "tokara.clmb"},
+             is_jura ? "jura.clmb" : (is_texa ? "texa.clmb" : "tokara.clmb")},
             {APPLE_BCM_WIFI_ROLE_WIFI_TXCAP,
-             is_jura ? "jura.txcb" : "tokara.txcb"},
+             is_jura ? "jura.txcb" : (is_texa ? "texa.txcb" : "tokara.txcb")},
             {APPLE_BCM_WIFI_ROLE_WIFI_SIGNATURE,
-             is_jura ? "jura.sig" : "tokara.sig"},
+             is_jura ? "jura.sig" : (is_texa ? "texa.sig" : "tokara.sig")},
             {APPLE_BCM_WIFI_ROLE_WIFI_CALIBRATION_MSF,
              "wifi-calibration-msf.bin"},
             {APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_BF_CALIBRATION,
