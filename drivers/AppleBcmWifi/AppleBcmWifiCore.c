@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmWifiCore.h"
+#include "AppleBcmWifiTelemetry.h"
 
 #include <string.h>
 
@@ -1588,6 +1589,107 @@ AppleBcmWifiLivenessPermitsBarAccess(uint32_t Liveness)
 {
     return Liveness == (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK ||
            Liveness == (uint32_t)APPLE_BCM_WIFI_LIVENESS_ERROR_LATCHED;
+}
+
+/*
+ * See the contract in AppleBcmWifiCore.h. D1/D2/D3 and PrepareForHibernation
+ * come back to D0 within this start (if they come back at all); D3Final does
+ * not; anything else is not a value WDF hands out and is treated as final.
+ */
+int
+AppleBcmWifiD0ExitTargetIsFinal(uint32_t TargetState)
+{
+    switch (TargetState) {
+    case APPLE_BCM_WIFI_WDF_POWER_DEVICE_D1:
+    case APPLE_BCM_WIFI_WDF_POWER_DEVICE_D2:
+    case APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3:
+    case APPLE_BCM_WIFI_WDF_POWER_DEVICE_PREPARE_FOR_HIBERNATION:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+uint32_t
+AppleBcmWifiPlanD0Exit(uint32_t TargetState, int Synthetic, int GateClosed)
+{
+    /* Stopping the timer and draining are always safe (neither touches the
+     * device) and always needed: the gate must not close under a holder. */
+    uint32_t plan = APPLE_BCM_WIFI_D0_EXIT_STOP_POLL |
+                    APPLE_BCM_WIFI_D0_EXIT_DRAIN |
+                    APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;
+    int final = AppleBcmWifiD0ExitTargetIsFinal(TargetState);
+
+    if (final)
+        plan |= APPLE_BCM_WIFI_D0_EXIT_FINAL;
+    if (Synthetic)
+        plan |= APPLE_BCM_WIFI_D0_EXIT_SYNTHETIC;
+    if (GateClosed)
+        plan |= APPLE_BCM_WIFI_D0_EXIT_ALREADY_CLOSED;
+
+    /* The device steps need real hardware, a gate that is still open (the
+     * proof that nothing has already declared the function out of D0), and
+     * a target that actually powers the function down -- every one except
+     * the hibernation-path target, which keeps the device usable. */
+    if (!Synthetic && !GateClosed &&
+        TargetState !=
+            APPLE_BCM_WIFI_WDF_POWER_DEVICE_PREPARE_FOR_HIBERNATION) {
+        plan |= APPLE_BCM_WIFI_D0_EXIT_HW_STOP | APPLE_BCM_WIFI_D0_EXIT_QUIESCE;
+        /* Sleep / hibernate / Fast Startup: D0 may come back in this start,
+         * and the firmware will not be there when it does. */
+        if (!final)
+            plan |= APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY;
+    }
+    return plan;
+}
+
+uint32_t
+AppleBcmWifiReleaseQuiescePreconditions(int ChipIdentified, int Bar0Mapped,
+                                        int BusAcquired, int GateClosed)
+{
+    uint32_t state = APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED;
+
+    if (!ChipIdentified)
+        state |= APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP;
+    if (!Bar0Mapped)
+        state |= APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0;
+    if (!BusAcquired)
+        state |= APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS;
+    if (GateClosed)
+        state |= APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NOT_D0;
+    return state;
+}
+
+/*
+ * See the contract in AppleBcmWifiCore.h. As in the liveness classifier, an
+ * all-ones answer is decided before any bit is read out of it, or a function
+ * that has left the bus looks like one in D3hot with decode enabled.
+ */
+uint32_t
+AppleBcmWifiClassifyFunctionDecode(uint32_t VendorDevice,
+                                   uint32_t CommandStatus, int PmcsrValid,
+                                   uint32_t Pmcsr)
+{
+    if (VendorDevice == 0xffffffffu || (VendorDevice & 0xffffu) == 0xffffu ||
+        (VendorDevice & 0xffffu) == 0u || CommandStatus == 0xffffffffu)
+        return (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE;
+    if (!PmcsrValid)
+        return (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_PM_UNREADABLE;
+    if (Pmcsr == 0xffffffffu)
+        return (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_FUNCTION_GONE;
+    /* Power state before decode: in D3hot the BARs decode nothing whatever
+     * the Command register says, so NOT_D0 is the more exact verdict. */
+    if ((Pmcsr & APPLE_BCM_WIFI_PCI_PMCSR_STATE_MASK) != 0u)
+        return (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_NOT_D0;
+    if ((CommandStatus & APPLE_BCM_WIFI_PCI_COMMAND_MEMORY_SPACE) == 0u)
+        return (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_MEMORY_DISABLED;
+    return (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_D0;
+}
+
+int
+AppleBcmWifiFunctionDecodePermitsBarAccess(uint32_t Verdict)
+{
+    return Verdict == (uint32_t)APPLE_BCM_WIFI_FUNCTION_DECODE_D0;
 }
 
 int
