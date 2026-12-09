@@ -513,7 +513,7 @@ AppleSmcGpioReadMtpResetPin(
     WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
         &options, WDF_REL_TIMEOUT_IN_SEC(APPLE_SMCGPIO_DSD_TIMEOUT_SECONDS));
-    status = WdfIoTargetSendInternalIoctlSynchronously(
+    status = WdfIoTargetSendIoctlSynchronously(
         WdfDeviceGetIoTarget(Context->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
         &inputDescriptor, &outputDescriptor, &options, &returned);
 
