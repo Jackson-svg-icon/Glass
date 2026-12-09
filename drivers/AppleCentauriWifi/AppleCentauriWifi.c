@@ -889,7 +889,7 @@ static NTSTATUS WifiFilterResources(WDFDEVICE Device, WDFIORESREQLIST Requiremen
 }
 /* Start diagnostics, written to the device key on every attempt:
  * AppleCentauriWifiPrepareV1 = {CWP1, CenPrepare step (0 ok, see Centauri.c), status,
- *   identity (vendor | device << 16), NetAdapterStart status};
+ *   identity (vendor | device << 16), NetAdapterStart status, firmware "Rev" (a << 16 | b << 8 | c)};
  * AppleCentauriWifiD0V1 = {CWD1, stage (1 CenStart, 2 WifiRadioStart, 0 ok), status, LastError,
  *   radio step (11-14 control pair, 30-32 command 0-2, 40-44 data rings, 49 power save off,
  *   50 country, 51 host awake, 52 TX lifetimes, 53 TX profile, 0 ok),
@@ -946,17 +946,18 @@ BOOLEAN WifiCxGuard(WIFI_DEVICE *W, ULONG Step) {
 }
 NTSTATUS WifiPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
     DECLARE_CONST_UNICODE_STRING(name, L"AppleCentauriWifiPrepareV1");
-    WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[5];
+    WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[6];
     UNREFERENCED_PARAMETER(Raw);
     status = w->BarFromBus ? CenPrepareWindow(&w->Bus, Device, w->BarStart, w->BarLength, CEN_ALPHA)
                            : CenPrepare(&w->Bus, Device, Translated, CEN_ALPHA);
     record[0] = 0x31505743u; record[1] = w->Bus.Step; record[2] = (ULONG)status; record[3] = w->Bus.Identity; record[4] = 0;
+    record[5] = NT_SUCCESS(status) ? CEN_PLATFORM_FIRMWARE_REVISION(&w->Bus.Platform) : 0;
     if (NT_SUCCESS(status)) {
         /* The station capabilities must be published before WifiCx calls
          * EvtWifiDeviceCreateAdapter, which happens after this callback returns. */
         status = WifiCxSetCapabilities(w); record[4] = (ULONG)status;
     }
-    WifiRecord(Device, &name, record, 5);
+    WifiRecord(Device, &name, record, 6);
     return status;
 }
 NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {

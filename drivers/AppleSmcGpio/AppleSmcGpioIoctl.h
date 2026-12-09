@@ -9,9 +9,10 @@
  * This exists because only one ACPI device (\_SB.SMCG, ACPI\NTAS0052) is
  * published for the SMC hardware, so Stage-1 "prove reads before any
  * write" validation must be reachable through the miniport that owns it.
- * The surface is strictly read-only: READ_KEY, GET_KEY_INFO and GET_STATUS.
- * Pin writes remain exclusively CLIENT_WriteGpioPinsUsingMask driven by
- * GpioIo connection I/O; no diagnostic function can drive a pin.
+ * It started read-only (READ_KEY, GET_KEY_INFO, GET_STATUS); the writable
+ * functions added since are listed below.  The only pins it can drive are the
+ * board's multitouch reset lines (SET_MTP_RESET); every other pin write stays
+ * CLIENT_WriteGpioPinsUsingMask, driven by GpioIo connection I/O.
  *
  * IT IS ALSO THE BATTERY DRIVER'S TRANSPORT.  AppleSmcBattery.sys lives on
  * its own devnode (\_SB.BAT0, ACPI\NTAS0053) and therefore cannot reach this
@@ -40,9 +41,9 @@
  * Added at version 3: fan control.  The ONLY writable objects on this
  * surface are the fan target/mode keys of fans the firmware itself
  * enumerates (F<n>Tg flt, F<n>Md ui8, n < FNum); the target is clamped into
- * the firmware's own [F<n>Mn, F<n>Mx] envelope, read live per call.  No
- * general WRITE_KEY exists here -- a caller cannot name an arbitrary key to
- * write.  The one pin this surface can drive is WRITE_RESET_PIN, below.
+ * the firmware's own [F<n>Mn, F<n>Mx] envelope, read live per call.  Pin
+ * writes remain exclusively GpioIo connection I/O, and no general WRITE_KEY
+ * exists here -- a caller cannot name an arbitrary key to write.
  *
  * SET_FAN_TARGET forces the fan (F<n>Md = 1) to TargetRpmBits (an IEEE-754
  * float32 bit pattern, RPM).  SET_FAN_AUTO returns the fan to the SMC's
@@ -80,20 +81,14 @@
  */
 #define APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT 7u
 /*
- * Added at version 3 for the M3-family MTP reset fallback: drive one of the
- * two MTP reset pins (25 = afe-reset, 26 = stm-reset; anything else fails
- * ntasi_smcgpio_pin_allowed with STATUS_ACCESS_DENIED) to PinLevel (0 or 1).
- *
- * Who can call it: only a KERNEL-mode requestor on a
- * GUID_DEVINTERFACE_APPLE_SMC handle -- in practice AppleMtpHid, which opens
- * the interface with ZwCreateFile.  The interface itself is openable from
- * user mode (AuroraControl reads keys and sets fans through it), so a
- * user-mode request, and any request arriving through a GpioClx connection
- * handle, is refused with STATUS_ACCESS_DENIED.  The request must carry the
- * Pin/PinLevel fields (the full struct); a shorter one is a revision
- * mismatch, never a fan field reinterpreted as a pin.
+ * Added at version 3 (driver 0.7.5.0): drive the multitouch reset line.
+ * Key[0] = 0 asserts, 1 releases (the line is active-low).  The line is the
+ * pin the board publishes in the SMCG _DSD as "ntasp,smc-gpio-pin-afe-reset"
+ * (since 0.7.6.0; allow-listed pins only); the caller cannot name a pin, and
+ * without that property the function fails with STATUS_NOT_SUPPORTED.  AppleMtpHid uses it when GpioClx refuses its GpioIo
+ * connection, to hold the AFE in reset through the trackpad firmware upload.
  */
-#define APPLE_SMCGPIO_DIAG_WRITE_RESET_PIN 8u
+#define APPLE_SMCGPIO_DIAG_SET_MTP_RESET 8u
 
 typedef struct _APPLE_SMCGPIO_DIAG_IN {
     UINT32 Version;  /* APPLE_SMCGPIO_DIAG_VERSION (2 accepted for v2 fns) */
@@ -103,14 +98,7 @@ typedef struct _APPLE_SMCGPIO_DIAG_IN {
     /* Version 3 fields; v2 callers send the struct without them. */
     UINT32 FanIndex;      /* SET_FAN_* only, < firmware FNum */
     UINT32 TargetRpmBits; /* SET_FAN_TARGET only, float32 RPM bit pattern */
-    /* Version 3, WRITE_RESET_PIN only; earlier v3 callers send the struct
-     * without them, which the driver zero-fills. */
-    UINT32 Pin;           /* SMC GPIO pin number */
-    UINT32 PinLevel;      /* 0 or 1 */
 } APPLE_SMCGPIO_DIAG_IN, *PAPPLE_SMCGPIO_DIAG_IN;
-
-/* Size of the v3 input struct before the pin fields (fan callers). */
-#define APPLE_SMCGPIO_DIAG_IN_V3_FAN_SIZE 24u
 
 /* Size of the version-2 input struct (through Size), for compatibility. */
 #define APPLE_SMCGPIO_DIAG_IN_V2_SIZE 16u

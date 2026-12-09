@@ -37,17 +37,14 @@ int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key)
     return NTASI_SMCGPIO_OK;
 }
 
-int ntasi_smcgpio_key_for_pin_low(uint32_t pin, uint32_t *key)
+int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask)
 {
-    if (key == NULL)
+    if (mask == NULL)
         return NTASI_SMCGPIO_ERR_ARGUMENT;
-    *key = 0;
-    if (!ntasi_smcgpio_pin_valid(pin))
-        return NTASI_SMCGPIO_ERR_ARGUMENT;
-
-    *key = ((uint32_t)'g' << 24) | ((uint32_t)'p' << 16) |
-           ((uint32_t)(uint8_t)hex_digits[(pin >> 4) & 0xFu] << 8) |
-           (uint32_t)(uint8_t)hex_digits[pin & 0xFu];
+    *mask = 0;
+    if (pin >= 32u || !ntasi_smcgpio_pin_allowed(pin))
+        return NTASI_SMCGPIO_ERR_REFUSED;
+    *mask = UINT32_C(1) << pin;
     return NTASI_SMCGPIO_OK;
 }
 
