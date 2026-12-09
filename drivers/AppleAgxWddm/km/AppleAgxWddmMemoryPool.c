@@ -3684,14 +3684,16 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
         }
         /* A replay of the same valid UPDATE is an idempotent metadata hit.
          * Submit-time range synchronization refreshes CPU-owned contents. */
-        if ((DriverProtection & AGXW_VAPROT_USC) != 0u &&
+        if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+             Source[0].read_only != 0u) &&
             page->cpu_authoritative == 0u &&
             ntasi_agx_bo_shadow_mark_cpu_authoritative(page) !=
                 NTASI_AGX_BO_BACKING_OK) {
             (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 181);
             return STATUS_INVALID_DEVICE_STATE;
         }
-        if ((DriverProtection & AGXW_VAPROT_USC) == 0u) {
+        if ((DriverProtection & AGXW_VAPROT_USC) == 0u &&
+            Source[0].read_only == 0u) {
             page->cpu_authoritative = 0u;
         }
         *EncodedPte = encoded;
@@ -3805,7 +3807,8 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 175);
         return STATUS_DATATYPE_MISALIGNMENT;
     }
-    if ((DriverProtection & AGXW_VAPROT_USC) != 0u &&
+    if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+         Source[0].read_only != 0u) &&
         next_page.cpu_authoritative == 0u &&
         ntasi_agx_bo_shadow_mark_cpu_authoritative(&next_page) !=
             NTASI_AGX_BO_BACKING_OK) {

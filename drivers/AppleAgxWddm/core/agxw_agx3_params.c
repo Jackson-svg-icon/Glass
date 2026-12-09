@@ -126,7 +126,15 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
         out->memory_limit = 0u;
         out->client_memory_limit = 0u;
-        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+        /* Do NOT advertise AGXW_G17_FEATURE_SOFT_FAULTS on G15C: Linux g15/mod.rs:682
+         * & g15/params.rs:8 confirm G15 GLOBALS +0x1235=3 only drops unmapped shader
+         * writes, not unmapped reads (advertising SOFT_FAULTS makes Mesa speculate
+         * unguarded loads from NULL+offset -> UL1C level-0 unmapped read faults). */
+        out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+                        AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_RENDER_RAY_QUERY |
+                        AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
+                        AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
         return 0;
     }
 

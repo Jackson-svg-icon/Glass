@@ -880,6 +880,8 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *job, const void *comman
 /* Depth-8 same-VM on-chip compute pipelining: 1 iff Queue 12 is installed,
  * currently running compute work on this VM, and has a free pipeline slot. */
 int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *job);
+int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
+                                          size_t bytes);
 /* 1 when the oldest in-flight paired draw has visible per-slot fragment
  * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
  * JOB_LIST / outer / inner are still settling. */

@@ -1682,6 +1682,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint64_t base_va = 0u;
     BOOLEAN base_known = FALSE;
     ULONG changed_valid = 0u;
+    ULONG new_valid = 0u;
     uint64_t effective_driver_protection = 0u;
     BOOLEAN has_plan = FALSE;
     BOOLEAN allow_allocationless_dma = FALSE;
@@ -2425,6 +2426,9 @@ static NTSTATUS AgxwUpdatePageTable(
         if (((uint64_t)hardware_destination[index] & NTASI_AGX_UAT_PTE_VALID) != 0u &&
             (uint64_t)hardware_destination[index] != staged[index])
             changed_valid++;
+        else if (((uint64_t)hardware_destination[index] & NTASI_AGX_UAT_PTE_VALID) == 0u &&
+                 (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            new_valid++;
         hardware_destination[index] = (LONG64)staged[index];
         /* Part 6 (C71): VidMm's page and the twin agree here again. */
         AgxwCopyMarkClearLocked(Adapter, table_shadow, destination_index + index);
@@ -2511,6 +2515,23 @@ static NTSTATUS AgxwUpdatePageTable(
             changed_valid != 0u ? changed_valid : 1u,
             (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel,
             (uint64_t)Update->FirstPteVirtualAddress);
+    else if (new_valid != 0u && AgxwUsesAgx3Backend(Adapter)) {
+        /* Apple UAT caches negative (unmapped) translations and intermediate
+         * table walks (Asahi Linux mmu.rs sm_step_map invalidates on every
+         * map). Flush the active ASID when installing new valid entries for a
+         * published process without counting a walked-change replace/revoke. */
+        uint32_t active_context = 0u;
+        BOOLEAN needs_flush =
+            (Update->hProcess == NULL) ||
+            AgxwG17RenderProcessPublishedLocked(Adapter, Update->hProcess, &active_context);
+        if (needs_flush && !AgxwPagingGpuDeadLocked(Adapter)) {
+            KeMemoryBarrier();
+            if (Update->hProcess != NULL && active_context != 0u)
+                AgxwG17RenderFlushAsidLocked(Adapter, active_context);
+            else
+                AgxwG17RenderNoteFlushTlb(Adapter);
+        }
+    }
     if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
@@ -3845,6 +3866,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
         uint32_t skip_first = 0u;
         uint32_t skip_count = 0u;
         ULONG changed_valid = 0u;
+        ULONG new_valid = 0u;
         ULONG skip_valid = 0u;
         HANDLE owner;
         ULONG invalidated;
@@ -3963,6 +3985,9 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             if (((uint64_t)to[index] & NTASI_AGX_UAT_PTE_VALID) != 0u &&
                 (uint64_t)to[index] != staged[index])
                 changed_valid++;
+            else if (((uint64_t)to[index] & NTASI_AGX_UAT_PTE_VALID) == 0u &&
+                     (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+                new_valid++;
             to[index] = (LONG64)staged[index];
             AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
             /* Rule A, and boot 2's M4: what the twin's entries now name, at
@@ -3985,6 +4010,19 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             Adapter, destination->OwnerProcess, AGXW_WALKED_CHANGE_COPY, changed_valid,
             (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel,
             (uint64_t)r->DstPageTableAddress);
+        if (changed_valid == 0u && new_valid != 0u && AgxwUsesAgx3Backend(Adapter)) {
+            uint32_t active_context = 0u;
+            BOOLEAN needs_flush =
+                (destination->OwnerProcess == NULL) ||
+                AgxwG17RenderProcessPublishedLocked(Adapter, destination->OwnerProcess, &active_context);
+            if (needs_flush && !AgxwPagingGpuDeadLocked(Adapter)) {
+                KeMemoryBarrier();
+                if (destination->OwnerProcess != NULL && active_context != 0u)
+                    AgxwG17RenderFlushAsidLocked(Adapter, active_context);
+                else
+                    AgxwG17RenderNoteFlushTlb(Adapter);
+            }
+        }
         if (skip_count != 0u)
             AgxwG17RenderNoteLeafSkip(Adapter, owner, skip_count, skip_valid, first_va);
         if (owner != NULL) {
@@ -4835,7 +4873,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                                &adapter->PagingFailureDetail, 0, 0) ==
                                AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE &&
                            KeQueryInterruptTime() - writer_since <
-                               (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u) {
+                               AgxwPagingOwnerWait100nsLocked(adapter)) {
                         LARGE_INTEGER interval;
 
                         interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;

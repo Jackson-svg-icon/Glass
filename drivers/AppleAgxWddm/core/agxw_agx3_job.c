@@ -3046,6 +3046,16 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
     return target_cache_find(j, parsed.width, parsed.height, parsed.layers, utile_config) >= 0;
 }
 
+int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *j, const void *payload,
+                                          size_t bytes)
+{
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_can_pipeline_compute_cmd(j, payload, bytes);
+    (void)payload;
+    (void)bytes;
+    return agxw_g17_job_can_pipeline_compute(j);
+}
+
 int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *j)
 {
     if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)

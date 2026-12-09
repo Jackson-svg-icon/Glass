@@ -4292,6 +4292,10 @@ typedef struct _AGXW_ADAPTER {
     LONG PagingSinglePageFallbackFirstCount;
     LONG PagingSinglePageFallbackReserved;
     LONG64 PagingSinglePageFallbackFirstVa;
+    /* Non-primary CPU-authoritative (AGXW_VAPROT_USC) bound shadow list (DeviceLock). */
+    PAGXW_ALLOCATION CpuAuthShadowHead;
+    ULONG CpuAuthShadowAllocCount;
+    ULONG CpuAuthShadowPageCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4708,8 +4712,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8;
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
- *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c028u,
+ * -> 0x5c028 (+0x130) for T6000/G13S unified-windows fields (PR #76);
+ * -> 0x5c040 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
+ * -> 0x5c050 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c050u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
@@ -5197,6 +5203,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
+PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical);
 VOID AgxwG17SessionTlbiAll(VOID);
@@ -5221,6 +5228,7 @@ struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter);
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
@@ -5747,6 +5755,19 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
     _In_ uint32_t VmId,
     _In_ uint64_t GpuVa,
     _In_ uint64_t Length);
+NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ uint64_t BaseVa,
+    _In_ uint64_t EndVa,
+    _Out_opt_ PULONG LinksSyncedOut);
+VOID AgxwCaptureFaultShadowMetaLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalPage,
+    _In_ uint32_t PageOffset,
+    _Out_writes_bytes_(1024) uint8_t *OutBuf);
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 /* Diagnostic-only comparison of the exact VidMm source bytes and the native
  * fallback backing bytes for one live fragmented leaf. DeviceLock is held. */
 NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(

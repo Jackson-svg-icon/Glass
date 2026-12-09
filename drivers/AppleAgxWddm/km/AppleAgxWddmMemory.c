@@ -575,6 +575,7 @@ typedef struct _AGXW_LEAF_TRANSACTION_PAGE {
     BOOLEAN WasBound;
     BOOLEAN OldDirty;
     BOOLEAN SharedAliasExisting;
+    BOOLEAN ReadOnly;
     PAGXW_ALLOCATION_FALLBACK_RECORD OldRecord;
     PAGXW_ALLOCATION_FALLBACK_RECORD PreparedRecord;
 } AGXW_LEAF_TRANSACTION_PAGE, *PAGXW_LEAF_TRANSACTION_PAGE;
@@ -1531,6 +1532,7 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
         plan->PageIndex =
             (SIZE_T)(AllocationOffset / NTASI_AGX_BO_UAT_PAGE_SIZE) + index;
         plan->DriverProtection = DriverProtection;
+        plan->ReadOnly = (source[0].read_only != 0u) ? TRUE : FALSE;
         status = AgxwValidateOneAllocationShadowPageLocked(
             Adapter, allocation, plan->PageIndex, source,
             DriverProtection, &plan->Valid, &direct,
@@ -1663,7 +1665,8 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             status = STATUS_DATATYPE_MISALIGNMENT;
             goto fail;
         }
-        if ((DriverProtection & AGXW_VAPROT_USC) != 0u &&
+        if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+             source[0].read_only != 0u) &&
             ntasi_agx_bo_shadow_mark_cpu_authoritative(
                 &plan->PreparedRecord->Page) !=
                 NTASI_AGX_BO_BACKING_OK) {
@@ -1840,6 +1843,63 @@ VOID AgxwAllocationLeafTransactionRangeDisposition(
     *MixedNativePages = mixed;
 }
 
+static BOOLEAN AgxwCpuAuthShadowEligible(const AGXW_ALLOCATION *Allocation)
+{
+    return Allocation != NULL && !Allocation->Plan.primary &&
+           !Allocation->DirectScanout && Allocation->Plan.cpu_visible != 0u;
+}
+
+static VOID AgxwCpuAuthShadowAddLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, SIZE_T PageIndex)
+{
+    if (Adapter == NULL || !AgxwCpuAuthShadowEligible(Allocation))
+        return;
+    if (Allocation->CpuAuthShadowCount == 0u) {
+        Allocation->CpuAuthShadowPrev = NULL;
+        Allocation->CpuAuthShadowNext = Adapter->CpuAuthShadowHead;
+        if (Adapter->CpuAuthShadowHead != NULL)
+            Adapter->CpuAuthShadowHead->CpuAuthShadowPrev = Allocation;
+        Adapter->CpuAuthShadowHead = Allocation;
+        Adapter->CpuAuthShadowAllocCount++;
+        Allocation->CpuAuthShadowMinPage = PageIndex;
+        Allocation->CpuAuthShadowMaxPage = PageIndex;
+    } else {
+        if (PageIndex < Allocation->CpuAuthShadowMinPage)
+            Allocation->CpuAuthShadowMinPage = PageIndex;
+        if (PageIndex > Allocation->CpuAuthShadowMaxPage)
+            Allocation->CpuAuthShadowMaxPage = PageIndex;
+    }
+    Allocation->CpuAuthShadowCount++;
+    Adapter->CpuAuthShadowPageCount++;
+}
+
+static VOID AgxwCpuAuthShadowRemoveLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation)
+{
+    if (Adapter == NULL || !AgxwCpuAuthShadowEligible(Allocation) ||
+        Allocation->CpuAuthShadowCount == 0u)
+        return;
+    Allocation->CpuAuthShadowCount--;
+    if (Adapter->CpuAuthShadowPageCount > 0u)
+        Adapter->CpuAuthShadowPageCount--;
+    if (Allocation->CpuAuthShadowCount == 0u) {
+        if (Allocation->CpuAuthShadowPrev != NULL)
+            Allocation->CpuAuthShadowPrev->CpuAuthShadowNext =
+                Allocation->CpuAuthShadowNext;
+        else if (Adapter->CpuAuthShadowHead == Allocation)
+            Adapter->CpuAuthShadowHead = Allocation->CpuAuthShadowNext;
+        if (Allocation->CpuAuthShadowNext != NULL)
+            Allocation->CpuAuthShadowNext->CpuAuthShadowPrev =
+                Allocation->CpuAuthShadowPrev;
+        Allocation->CpuAuthShadowPrev = NULL;
+        Allocation->CpuAuthShadowNext = NULL;
+        Allocation->CpuAuthShadowMinPage = 0u;
+        Allocation->CpuAuthShadowMaxPage = 0u;
+        if (Adapter->CpuAuthShadowAllocCount > 0u)
+            Adapter->CpuAuthShadowAllocCount--;
+    }
+}
+
 static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record)
 {
@@ -1858,6 +1918,8 @@ static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     }
     *link = Record->Lookup.Next;
     Adapter->AllocationShadowLookupCount--;
+    if (Record->Page.cpu_authoritative != 0u)
+        AgxwCpuAuthShadowRemoveLocked(Adapter, Record->Allocation);
     RtlZeroMemory(&Record->Lookup, sizeof(Record->Lookup));
 }
 
@@ -1880,6 +1942,8 @@ static VOID AgxwMemoryShadowLookupPublishCommittedLocked(
     entry->Next = Adapter->AllocationShadowLookupBuckets[bucket];
     Adapter->AllocationShadowLookupBuckets[bucket] = entry;
     Adapter->AllocationShadowLookupCount++;
+    if (Record->Page.cpu_authoritative != 0u)
+        AgxwCpuAuthShadowAddLocked(Adapter, Record->Allocation, Record->PageIndex);
 }
 
 static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
@@ -1950,8 +2014,16 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
             old_record != NULL ? &old_record->Page : NULL;
 
         if (plan->Action == AGXW_LEAF_TRANSACTION_REPLAY) {
-            page->cpu_authoritative =
-                (plan->DriverProtection & AGXW_VAPROT_USC) != 0u ? 1u : 0u;
+            uint8_t old_auth = page->cpu_authoritative;
+            uint8_t new_auth =
+                ((plan->DriverProtection & AGXW_VAPROT_USC) != 0u ||
+                 plan->ReadOnly) ? 1u : 0u;
+            page->cpu_authoritative = new_auth;
+            if (old_auth == 0u && new_auth != 0u)
+                AgxwCpuAuthShadowAddLocked(
+                    adapter, old_record->Allocation, old_record->PageIndex);
+            else if (old_auth != 0u && new_auth == 0u)
+                AgxwCpuAuthShadowRemoveLocked(adapter, old_record->Allocation);
             continue;
         }
         if (plan->WasBound) {
@@ -2477,6 +2549,56 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
                 (LONG64)run);
         }
         index += run;
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_ALLOCATION alloc;
+
+    if (Adapter == NULL || Adapter->CpuAuthShadowPageCount == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    for (alloc = Adapter->CpuAuthShadowHead; alloc != NULL;
+         alloc = alloc->CpuAuthShadowNext) {
+        SIZE_T limit;
+        SIZE_T idx;
+
+        if (!AgxwAllocationValid(alloc, Adapter) ||
+            alloc->CpuAuthShadowCount == 0u ||
+            alloc->FallbackRecords == NULL ||
+            alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
+            alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
+            continue;
+        limit = alloc->CpuAuthShadowMaxPage + 1u;
+        idx = alloc->CpuAuthShadowMinPage;
+        while (idx < limit) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD r = &alloc->FallbackRecords[idx];
+            SIZE_T run_end;
+            NTSTATUS status;
+
+            if (r->State != 2u || r->Page.bound == 0u ||
+                r->Page.cpu_authoritative == 0u) {
+                idx++;
+                continue;
+            }
+            run_end = idx + 1u;
+            while (run_end < limit) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD rn =
+                    &alloc->FallbackRecords[run_end];
+                if (rn->State != 2u || rn->Page.bound == 0u ||
+                    rn->Page.cpu_authoritative == 0u)
+                    break;
+                run_end++;
+            }
+            status = AgxwSyncAllocationShadowRunForGpuLocked(
+                Adapter, alloc, idx, run_end - idx);
+            if (!NT_SUCCESS(status))
+                return status;
+            idx = run_end;
+        }
     }
     return STATUS_SUCCESS;
 }
