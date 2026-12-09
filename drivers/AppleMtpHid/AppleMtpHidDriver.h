@@ -36,7 +36,7 @@
 #define APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX 35U
 #define APPLE_MTP_HID_PALM_AREA_MAX 32767U
 #define APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS (500ULL * 10000ULL)
-#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020900UL
+#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020B00UL
 #define APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS (1500ULL * 10000ULL)
 
 typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
@@ -143,6 +143,18 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     APPLE_MTP_GPIO_CONNECTION
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];
+    WDFIOTARGET Pm2AfeResetTarget;
+    ULONG MtDiagLastState;
+    NTSTATUS MtDiagGpioStatus;
+    NTSTATUS MtDiagFwStatus;
+    ULONG MtDiagLastCmd;
+    NTSTATUS MtDiagLastCmdStatus;
+    NTSTATUS MtDiagVhfStatus;
+    ULONG MtDiagGpioWrites;
+    /* AFE reset writes that went through AppleSmcGpio's SET_MTP_RESET (the
+     * GpioClx connection missing or refused), and that path's last status. */
+    ULONG MtDiagGpioSmcWrites;
+    NTSTATUS MtDiagGpioSmcStatus;
     KSPIN_LOCK TransportLock;
     APPLE_MTP_STREAM Stream;
     APPLE_MTP_ENDPOINT Endpoints[APPLE_MTP_HID_ENDPOINT_COUNT];
