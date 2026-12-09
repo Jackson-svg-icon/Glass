@@ -67,7 +67,11 @@ Provider = %ProviderName%
 ; 0.7.6.0: SET_MTP_RESET drives the pin the board publishes in the SMCG _DSD
 ;   ("ntasp,smc-gpio-pin-afe-reset", allow-listed pins only) instead of the
 ;   ReleaseResetPinsAtStart mask, so it works on a default install.
-DriverVer = 12/08/2026,0.7.6.0
+; 0.7.7.0: every pin write (GpioClx, SET_MTP_RESET, release at start) uses
+;   the key family the board publishes in the SMCG _DSD
+;   ("ntasp,smc-gpio-key-format": "gP%02x" apple,smc-gpio, or "gp%02x"
+;   apple,smc-low-gpio, J514s); absent or anything else keeps "gP%02x".
+DriverVer = 12/09/2026,0.7.7.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 
