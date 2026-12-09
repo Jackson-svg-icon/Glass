@@ -662,6 +662,21 @@ AppleMtpSmcSetMtpReset(
     return status;
 }
 
+static BOOLEAN
+AppleMtpAnyBootstrapPendingLocked(
+    const APPLE_MTP_DEVICE_CONTEXT *Context
+    )
+{
+    ULONG index;
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (Context->Endpoints[index].BootstrapPendingCommand !=
+            AppleMtpBootstrapCommandNone)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static NTSTATUS
 AppleMtpSendBootstrapCommand(
     PAPPLE_MTP_ENDPOINT Endpoint,
@@ -675,31 +690,26 @@ AppleMtpSendBootstrapCommand(
     NTSTATUS status;
     size_t length = 0;
     UCHAR sequence;
-    ULONG index;
+    int sent = 0;
+    int shouldRequeue = 0;
 
     KeAcquireSpinLock(&context->TransportLock, &oldIrql);
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0) {
         KeReleaseSpinLock(&context->TransportLock, oldIrql);
         return STATUS_DEVICE_NOT_READY;
     }
-    if (Endpoint->BootstrapPendingCommand !=
-        AppleMtpBootstrapCommandNone) {
+    /*
+     * The endpoint work item can run on two threads at once, and MTP's COMM
+     * interface permits only one device-control transaction at a time.  Gate
+     * entry under TransportLock BEFORE driving any AFE reset GPIO or sleeping
+     * so a stale or concurrent pass cannot touch hardware side effects or
+     * silently drop out without re-queueing.
+     */
+    if (!AppleMtpBootstrapSendGateTryBegin(
+            &context->BootstrapSendGate, &Endpoint->Bootstrap, Command,
+            AppleMtpAnyBootstrapPendingLocked(context) ? 1 : 0)) {
         KeReleaseSpinLock(&context->TransportLock, oldIrql);
         return STATUS_DEVICE_BUSY;
-    }
-    /*
-     * MTP's COMM interface permits one device-control transaction at a
-     * time (the upstream dchid_comm_cmd path serializes on one mutex and
-     * waits for each ACK).  Do not issue another endpoint bootstrap command
-     * until the currently pending COMM ACK has been consumed.
-     */
-    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        if (&context->Endpoints[index] != Endpoint &&
-            context->Endpoints[index].BootstrapPendingCommand !=
-                AppleMtpBootstrapCommandNone) {
-            KeReleaseSpinLock(&context->TransportLock, oldIrql);
-            return STATUS_DEVICE_BUSY;
-        }
     }
 
     /*
@@ -772,10 +782,24 @@ AppleMtpSendBootstrapCommand(
             }
             KeAcquireSpinLock(&context->TransportLock, &oldIrql);
             if (InterlockedCompareExchange(&context->Active, 1, 1) == 0) {
+                AppleMtpBootstrapSendGateFinish(
+                    &context->BootstrapSendGate, 0, &shouldRequeue);
                 KeReleaseSpinLock(&context->TransportLock, oldIrql);
                 return STATUS_DEVICE_NOT_READY;
             }
         }
+    }
+    /* Re-verify after any unlocked window that the state has not moved on. */
+    if (!AppleMtpBootstrapSendGateCanCommit(
+            &Endpoint->Bootstrap, Command,
+            AppleMtpAnyBootstrapPendingLocked(context) ? 1 : 0)) {
+        AppleMtpBootstrapSendGateFinish(
+            &context->BootstrapSendGate, 0, &shouldRequeue);
+        KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        if (shouldRequeue &&
+            InterlockedCompareExchange(&context->Active, 1, 1) != 0)
+            WdfWorkItemEnqueue(context->EndpointWorkItem);
+        return STATUS_DEVICE_BUSY;
     }
 
     sequence = context->TxSequence[APPLE_MTP_INTERFACE_COMM]++;
@@ -831,9 +855,15 @@ AppleMtpSendBootstrapCommand(
                 AppleMtpBootstrapReportId(Command);
             Endpoint->BootstrapDeadline100ns =
                 AppleMtpOperationDeadline(context);
+            sent = 1;
         }
     }
+    AppleMtpBootstrapSendGateFinish(
+        &context->BootstrapSendGate, sent, &shouldRequeue);
     KeReleaseSpinLock(&context->TransportLock, oldIrql);
+    if (shouldRequeue &&
+        InterlockedCompareExchange(&context->Active, 1, 1) != 0)
+        WdfWorkItemEnqueue(context->EndpointWorkItem);
     return status;
 }
 

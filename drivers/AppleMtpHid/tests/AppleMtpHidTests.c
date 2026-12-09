@@ -1395,6 +1395,79 @@ TestForceTouchHapticsAndWaveforms(void)
     assert(st.ButtonDown == 0U);
 }
 
+static void
+TestBootstrapSendGateRaces(void)
+{
+    APPLE_MTP_BOOTSTRAP_CONTEXT mt;
+    APPLE_MTP_BOOTSTRAP_SEND_GATE gate;
+    int requeue = 0;
+
+    assert(AppleMtpBootstrapInitialize(
+               &mt, AppleMtpInterfaceMultiTouch, 3U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapResourcesReady(&mt, 1, 1) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &mt, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &mt, AppleMtpBootstrapCommandEnable, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapNextCommand(&mt) ==
+           AppleMtpBootstrapCommandFirmware);
+    AppleMtpBootstrapSendGateInit(&gate);
+
+    /* Stale command chosen outside the lock must be rejected BEFORE entering
+     * the unlocked GPIO / settle window. */
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandResetAssertHas, 0) == 0);
+    assert(gate.InFlight == 0 && gate.RetryNeeded == 0);
+
+    /* Any pending COMM command blocks entry without arming RetryNeeded. */
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 1) == 0);
+    assert(gate.InFlight == 0 && gate.RetryNeeded == 0);
+
+    /* Pass A enters the unlocked window; Pass B is bounced and sets RetryNeeded.
+     * When Pass A commits the send, ACK/timeout will drive progress so no
+     * immediate requeue is needed. */
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 0) == 1);
+    assert(gate.InFlight == 1 && gate.RetryNeeded == 0);
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 0) == 0);
+    assert(gate.InFlight == 1 && gate.RetryNeeded == 1);
+    assert(AppleMtpBootstrapSendGateCanCommit(
+               &mt, AppleMtpBootstrapCommandFirmware, 0) == 1);
+    AppleMtpBootstrapSendGateFinish(&gate, 1, &requeue);
+    assert(gate.InFlight == 0 && gate.RetryNeeded == 0 && requeue == 0);
+
+    /* Pass A enters the unlocked window; Pass B is bounced (RetryNeeded = 1).
+     * If Pass A then fails to send (stale state or full TX FIFO), Finish must
+     * signal ShouldRequeue = 1 so the bootstrap never stalls permanently. */
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 0) == 1);
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 0) == 0);
+    assert(gate.RetryNeeded == 1);
+    AppleMtpBootstrapSendGateFinish(&gate, 0, &requeue);
+    assert(gate.InFlight == 0 && gate.RetryNeeded == 0 && requeue == 1);
+
+    /* If state advanced during the unlocked window, CanCommit rejects commit
+     * and Finish signals requeue for any bounced pass. */
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 0) == 1);
+    assert(AppleMtpBootstrapSendGateTryBegin(
+               &gate, &mt, AppleMtpBootstrapCommandFirmware, 0) == 0);
+    assert(AppleMtpBootstrapCommandSent(
+               &mt, AppleMtpBootstrapCommandFirmware) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapSendGateCanCommit(
+               &mt, AppleMtpBootstrapCommandFirmware, 0) == 0);
+    AppleMtpBootstrapSendGateFinish(&gate, 0, &requeue);
+    assert(gate.InFlight == 0 && gate.RetryNeeded == 0 && requeue == 1);
+}
+
 int
 main(void)
 {
@@ -1405,6 +1478,7 @@ main(void)
     TestControlEventsAndInitBlocks();
     TestFirmwareCommand();
     TestBootstrapStateAndGpio();
+    TestBootstrapSendGateRaces();
     TestFirmwareContainer();
     TestHidExtraction();
     TestActuatorBootstrapAndExtraction();
