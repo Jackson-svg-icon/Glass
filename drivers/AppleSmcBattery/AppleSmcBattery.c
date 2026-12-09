@@ -919,20 +919,37 @@ AppleSmcBatteryPollOnce(
      * B0RM's byte order from the firmware generation (macsmc-power.c:
      * b0rm_native = BCF0 is 1 byte).  Learned once per driver start; until
      * GET_KEY_INFO answers for BCF0, plausibility decides as before.
+     *
+     * Only probe and consume retry budget once the SMC session is actually
+     * answering key reads (stats.decoded > 0), and preserve the main key
+     * loop's LastKeyInfoStatus and ConsecutiveFailures so Macs without BCF0
+     * do not log a spurious key-info error or churn the link.
      */
-    if (!Context->B0rmOrderKnown && Context->B0rmOrderAttempts < 5) {
+    if (!Context->B0rmOrderKnown && Context->B0rmOrderAttempts < 5 &&
+        stats.decoded > 0) {
+        NTSTATUS savedKeyInfoStatus = Context->Link.LastKeyInfoStatus;
+        ULONG savedConsecutiveFailures = Context->Link.ConsecutiveFailures;
         UCHAR bcf0Size = 0;
-
-        Context->B0rmOrderAttempts++;
 
         status = AppleSmcBatteryLinkGetKeyInfo(
             &Context->Link, (const UCHAR *)"BCF0", &bcf0Size);
-        if (NT_SUCCESS(status) && (bcf0Size == 1 || bcf0Size == 4)) {
-            Context->B0rmOrderKnown = TRUE;
-            Context->B0rmNative = (bcf0Size == 1);
-            BATT_LOG(DPFLTR_INFO_LEVEL, "BCF0 width %u: B0RM %s order\n",
-                     (unsigned)bcf0Size,
-                     Context->B0rmNative ? "native" : "big-endian");
+        Context->Link.LastKeyInfoStatus = savedKeyInfoStatus;
+        Context->Link.ConsecutiveFailures = savedConsecutiveFailures;
+        if (NT_SUCCESS(status)) {
+            if (bcf0Size == 1 || bcf0Size == 4) {
+                Context->B0rmOrderKnown = TRUE;
+                Context->B0rmNative = (bcf0Size == 1);
+                BATT_LOG(DPFLTR_INFO_LEVEL, "BCF0 width %u: B0RM %s order\n",
+                         (unsigned)bcf0Size,
+                         Context->B0rmNative ? "native" : "big-endian");
+            } else {
+                Context->B0rmOrderAttempts++;
+            }
+        } else if (status != STATUS_DEVICE_NOT_READY &&
+                   status != STATUS_IO_TIMEOUT &&
+                   status != STATUS_INVALID_DEVICE_REQUEST &&
+                   status != STATUS_REVISION_MISMATCH) {
+            Context->B0rmOrderAttempts++;
         }
     }
     if (Context->B0rmOrderKnown) {
@@ -984,6 +1001,7 @@ AppleSmcBatteryPollThread(
             AppleSmcBatteryLinkClose(&context->Link);
             status = AppleSmcBatteryLinkOpen(&context->Link);
             if (NT_SUCCESS(status)) {
+                context->B0rmOrderAttempts = 0;
                 AppleSmcBatteryStageReached(context,
                                             APPLE_SMC_BATTERY_STAGE_LINK_OPEN);
                 (VOID)AppleSmcBatteryLinkQueryStatus(&context->Link);
