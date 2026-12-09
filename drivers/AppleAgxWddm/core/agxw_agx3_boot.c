@@ -163,8 +163,19 @@ static const uint64_t lower_links_26b123[] = {
 #define IDLE_RECORD_SIZE CONTROL_RECORD_SIZE
 #define IDLE_OPCODE 0x0au
 #define TVB_GROW_REPLY_OPCODE 0x08u
-/* 25G76 unshifted Region C power_assert_tally (common26 0xe75 - 4). */
-#define REGION_C_POWER_ASSERT_TALLY 0xe71u
+/* Region C per-layout offsets: common26 (26B123) shifts every field from 0x38
+ * upward by +4 bytes relative to 25G76 (Linux g17/fw/m5/power.rs EFFORT /
+ * EFFORT_OVERRIDE and common26 power_assert_tally at 0xe75). */
+struct region_c_layout
+{
+    uint32_t effort;
+    uint32_t effort_override;
+    uint32_t power_assert_tally;
+};
+static const struct region_c_layout region_c_layouts[2] = {
+    {0xe4u, 0xe8u, 0xe71u}, /* 25G76 */
+    {0xe8u, 0xecu, 0xe75u}, /* common26 (26B123) */
+};
 #define STATUS_A_GFX 0xee40u
 #define REPORT_RECORD 0x48u
 #define REPORT_LIMIT 128u
@@ -1348,7 +1359,7 @@ static int publish_tvb_grow_reply(struct agxw_g17_boot *b, uint32_t vm_slot, uin
     st32(shared, off + 0x18u, (uint32_t)halt_count);
     st32(shared, off + 0x1cu, (uint32_t)(halt_count >> 32));
     if (rc != NULL)
-        add32_unaligned(rc, REGION_C_POWER_ASSERT_TALLY, 1u);
+        add32_unaligned(rc, region_c_layouts[COMMON26(b)].power_assert_tally, 1u);
     barrier(b);
     st32(p, GFX_PRODUCER, next);
     barrier(b);
@@ -1552,7 +1563,7 @@ static int retire_idle_policy(struct agxw_g17_boot *b)
     st32(shared, IDLE_RECORD, IDLE_OPCODE);
     if (b->graph.buffers[AGXW_G17_REGION_C].cpu != NULL)
         add32_unaligned((uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu,
-                        REGION_C_POWER_ASSERT_TALLY, 1u);
+                        region_c_layouts[COMMON26(b)].power_assert_tally, 1u);
     barrier(b);
     st32(p, GFX_PRODUCER, 2u);
     barrier(b);
@@ -2533,16 +2544,16 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
     if (rc == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
-    /* 25G76 M5 Region C layout is unshifted (common26 shifts >=0x38 by +4 to
-     * 0xe8/0xec, see Linux m5/initdata.rs encode_common26_region_c). On 25G76
-     * effort_override is 0xe8 and effort is 0xe4. Write override=0 first, then
-     * effort, publishing via full system barrier. */
-    st32(rc, 0xe8u, 0u);
-    if (b->ops.barrier)
-        b->ops.barrier(b->ops.context);
-    st32(rc, 0xe4u, effort);
-    if (b->ops.barrier)
-        b->ops.barrier(b->ops.context);
+    /* Write override=0 first, then effort, publishing via full system barrier. */
+    {
+        const struct region_c_layout *rcl = &region_c_layouts[COMMON26(b)];
+        st32(rc, rcl->effort_override, 0u);
+        if (b->ops.barrier)
+            b->ops.barrier(b->ops.context);
+        st32(rc, rcl->effort, effort);
+        if (b->ops.barrier)
+            b->ops.barrier(b->ops.context);
+    }
     b->current_effort = effort;
     return AGXW_G17_BOOT_OK;
 }
