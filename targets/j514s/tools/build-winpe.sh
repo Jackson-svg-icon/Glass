@@ -1,7 +1,10 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
 # Build the automated J514s WinPE RAMdisk (both QEMU-bootable GPT FAT32 image
-# and Mu-appended NTASIRDK v2 image) from scratch using sandbox-friendly tools.
+# and Mu-appended NTASIRDK v2 image).  This script prepares the J514s content
+# -- boot.wim with the AIC HAL extension, AppleNvme and the installer, and a
+# test-signing BCD -- and leaves the FAT image itself to the generic
+# tools/build-winpe-fat-ramdisk.sh.
 set -euo pipefail
 
 usage() {
@@ -54,8 +57,7 @@ nvme_cat="$drivers_dir/AppleNvme/AppleNvme.cat"
 test_cer="$drivers_dir/cert/aurora-j514s-test.cer"
 winpeshl_src="$target_dir/winpe/winpeshl.ini"
 installer_src="$target_dir/winpe/aurora-j514s-install.cmd"
-wrap_tool="$glass_dir/tools/wrap-fat-ramdisk-gpt.py"
-header_tool="$glass_dir/tools/prepare-appended-fat-ramdisk.py"
+fat_builder="$glass_dir/tools/build-winpe-fat-ramdisk.sh"
 
 for f in \
     "$base_boot_wim" \
@@ -67,20 +69,19 @@ for f in \
     "$nvme_sys" \
     "$winpeshl_src" \
     "$installer_src" \
-    "$wrap_tool" \
-    "$header_tool"; do
+    "$fat_builder"; do
     [[ -f $f ]] || { print -u2 "ERROR: missing required input: $f"; exit 2; }
 done
 
-export PATH="/opt/homebrew/opt/dosfstools/sbin:/opt/homebrew/sbin:/opt/homebrew/bin:$PATH"
-for cmd in wimlib-imagex hivexsh mkfs.fat mcopy mmd python3 shasum; do
+export PATH="/opt/homebrew/sbin:/opt/homebrew/bin:$PATH"
+for cmd in wimlib-imagex hivexsh python3 shasum; do
     command -v "$cmd" >/dev/null || { print -u2 "ERROR: required tool not found: $cmd"; exit 2; }
 done
 
 mkdir -p "$output_dir"
 work="$output_dir/work"
 rm -rf "$work"
-mkdir -p "$work/runtime" "$work/fat-root/sources" "$work/nvme"
+mkdir -p "$work/runtime" "$work/bcd" "$work/nvme"
 
 # 1. Prepare canonical CRLF WinPE scripts.
 python3 - "$winpeshl_src" "$work/runtime/winpeshl.ini" \
@@ -98,7 +99,7 @@ rm -f "$boot_wim"
 cp "$base_boot_wim" "$boot_wim"
 chmod u+w "$boot_wim"
 
-print "[1/5] Patching WinPE SYSTEM hive with Apple AIC HAL Extension (VEN_APPL&DEV_0008)..."
+print "[1/4] Patching WinPE SYSTEM hive with Apple AIC HAL Extension (VEN_APPL&DEV_0008)..."
 wimlib-imagex extract "$boot_wim" 2 Windows/System32/config/SYSTEM \
     --preserve-dir-structure --dest-dir="$work/runtime" >/dev/null
 system_hive="$work/runtime/Windows/System32/config/SYSTEM"
@@ -123,7 +124,7 @@ readback_hal=$(printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APP
 }
 
 # 3. Update boot.wim index 2 with AicHal, patched SYSTEM, AppleNvme (+cat), certs, winpeshl.ini, and installer.
-print "[2/5] Updating boot.wim index 2 with AicHal, AppleNvme, and automated installer..."
+print "[2/4] Updating boot.wim index 2 with AicHal, AppleNvme, and automated installer..."
 cp "$nvme_inf" "$nvme_sys" "$work/nvme/"
 [[ -f $nvme_cat ]] && cp "$nvme_cat" "$work/nvme/"
 mkdir -p "$work/certs"
@@ -161,14 +162,12 @@ cmp -s "$nvme_sys" "$work/readback/aurora/drivers/AppleNvme/AppleNvme.sys"
 cmp -s "$work/runtime/winpeshl.ini" "$work/readback/Windows/System32/winpeshl.ini"
 cmp -s "$work/runtime/aurora-j514s-install.cmd" "$work/readback/Windows/System32/aurora-j514s-install.cmd"
 
-# 4. Patch WinPE BCD for testsigning=Yes (16000049) & nointegritychecks=Yes (16000048).
-print "[3/5] Patching WinPE BCD with testsigning=Yes and nointegritychecks=Yes..."
-cp -R "$iso_boot_tree/efi" "$work/fat-root/efi"
-cp -R "$iso_boot_tree/boot" "$work/fat-root/boot"
-chmod -R u+w "$work/fat-root"
-cp "$work/fat-root/efi/boot/bootaa64.efi" "$work/fat-root/efi/microsoft/boot/bootmgfw.efi"
-
-bcd_file="$work/fat-root/efi/microsoft/boot/bcd"
+# 4. Patch a copy of the WinPE BCD for testsigning=Yes (16000049) and
+#    nointegritychecks=Yes (16000048).
+print "[3/4] Patching WinPE BCD with testsigning=Yes and nointegritychecks=Yes..."
+bcd_file="$work/bcd/bcd"
+cp "$iso_boot_tree/efi/microsoft/boot/bcd" "$bcd_file"
+chmod u+w "$bcd_file"
 {
     for obj in '{7619dcc9-fafe-11d9-b411-000476eba25f}' '{9dea862c-5cdd-4e70-acc1-f32b344d4795}'; do
         print -r -- "cd \\Objects\\$obj\\Elements"
@@ -195,40 +194,18 @@ print -r -- "$bcd_ts" | grep -Fq '"Element"=hex(3):01' || {
     exit 3
 }
 
-cp "$boot_wim" "$work/fat-root/sources/boot.wim"
-
-# 5. Build flat FAT32 image with mkfs.fat + mcopy, wrap in GPT, prepend NTASIRDK v2 header.
-print "[4/5] Creating FAT32 image and wrapping in Mu-compatible GPT..."
-content_bytes=$(python3 - "$work/fat-root" <<'PY'
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-print(sum(p.stat().st_size for p in root.rglob("*") if p.is_file()))
-PY
-)
-image_bytes=$((content_bytes + slack_mib * 1024 * 1024))
-# Round up to 16 MiB boundary.
-image_bytes=$((((image_bytes + 0xFFFFFF) / 0x1000000) * 0x1000000))
-((image_bytes <= 0x3F000000)) || {
-    print -u2 "ERROR: FAT image exceeds Mu 1 GiB limit: $image_bytes bytes"
-    exit 3
-}
-
-flat_img="$work/winpe-flat.img"
-rm -f "$flat_img"
-mkfs.fat -F 32 -S 512 -a -g 64/32 --mbr=n -n AURORA_PE -C "$flat_img" "$((image_bytes / 1024))" >/dev/null
-MTOOLS_SKIP_CHECK=1 mcopy -s -i "$flat_img" "$work/fat-root/efi" "$work/fat-root/boot" "$work/fat-root/sources" ::/
-
+# 5. The FAT32 image, its GPT wrapper and the NTASIRDK v2 appended form come
+#    from the generic builder.
+print "[4/4] Building the FAT RAMdisk (tools/build-winpe-fat-ramdisk.sh)..."
 gpt_img="$output_dir/winpe-gpt.img"
-header_bin="$output_dir/winpe-header.bin"
 appended_img="$output_dir/winpe-appended.img"
-rm -f "$gpt_img" "$header_bin" "$appended_img"
-
-python3 "$wrap_tool" --input "$flat_img" --output "$gpt_img" --label AURORAPE >/dev/null
-
-print "[5/5] Validating GPT+FAT image and generating NTASIRDK v2 appended RAMdisk..."
-python3 "$header_tool" --input "$gpt_img" --header-output "$header_bin" > "$output_dir/winpe-header.json"
-cat "$header_bin" "$gpt_img" > "$appended_img"
+rm -f "$gpt_img" "$appended_img"
+WINDOWS_SETUP_TREE="$iso_boot_tree" \
+WINPE_BOOT_BCD="$bcd_file" \
+WINPE_FAT_SLACK_MIB="$slack_mib" \
+WINPE_APPENDED_OUTPUT="$appended_img" \
+WINPE_FAT_TOOL="${WINPE_FAT_TOOL:-mtools}" \
+    "$fat_builder" "$boot_wim" "$gpt_img"
 
 # Clean bulky intermediate work directory.
 rm -rf "$work"
