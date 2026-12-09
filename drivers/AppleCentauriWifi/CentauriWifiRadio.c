@@ -747,6 +747,16 @@ C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->Join
  * is failure without fault; stop or a WiFiCx abort is cancellation, and an
  * abort also withdraws the join with WifiDisconnect; the 15 s deadline
  * withdraws it the same way and returns STATUS_IO_TIMEOUT. */
+/* The join's RSN element and MLD TLV follow the firmware build, not the chip:
+ * Rev 92 and later (the macOS 27 N1 images, e.g. J815's Rev 92.4.10) rebuild the
+ * RSN element on air with a capabilities field and a PMKID count and take the
+ * 14-byte TLV 376; the earlier images (25G76, J813 bring-up) take the 18-byte
+ * RSN element and the 12-byte TLV 376. T8152 only ever ran the later ones. */
+#define WIFI_JOIN_V2_MIN_REVISION (92u << 16)
+static BOOLEAN WifiJoinV2(const WIFI_DEVICE *W) {
+    return W->Bus.Platform.ChipId == 0x8152u ||
+           CEN_PLATFORM_FIRMWARE_REVISION(&W->Bus.Platform) >= WIFI_JOIN_V2_MIN_REVISION;
+}
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     UCHAR payload[1024] = {0}, rsn[22] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0,0,0};
     USHORT rsnLen = 18;
@@ -782,13 +792,13 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     for (i = 0; i < RTL_NUMBER_OF(durations); ++i) CenPut32(timeouts + i * 4, durations[i]);
     ssid[0] = 1; ssid[1] = 4; ssid[2] = R->SsidLength;
     RtlCopyMemory(ssid + 3, R->Ssid, R->SsidLength);
-    /* On T8152 (0x8152), firmware does not copy TLV 48 verbatim into the
+    /* On Rev 92+ firmware (WifiJoinV2), firmware does not copy TLV 48 verbatim into the
      * over-the-air Association Request; it rebuilds a 22-byte RSN IE body with
      * capabilities = 0x000c | (beacon_caps & 0x0080) and a 2-byte PMKID Count
      * (0x0000). Match those exact bytes in TLV 48 and W->JoinRsn so the RSNE
      * Windows echoes in EAPOL-Key M2 matches the Association Request byte for
      * byte. On 0x8142 and older silicon, keep the 18-byte RSNE. */
-    if (W->Bus.Platform.ChipId == 0x8152u) {
+    if (WifiJoinV2(W)) {
         rsn[18] = (UCHAR)(0x0cu | (bss->RsnCapabilities & 0x80u));
         rsn[19] = 0;
         rsn[20] = 0;
@@ -806,7 +816,7 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
         !WifiTlv(payload, &used, 342, ssid, (USHORT)(3 + R->SsidLength)) ||
         !WifiTlv(payload, &used, 48, rsn, rsnLen) ||
         !WifiTlv(payload, &used, 316, &pmf, 1) ||
-        !WifiTlv(payload, &used, 376, mld, W->Bus.Platform.ChipId == 0x8152u ? 14u : 12u))
+        !WifiTlv(payload, &used, 376, mld, WifiJoinV2(W) ? 14u : 12u))
         return STATUS_BUFFER_OVERFLOW;
     /* The association request indicated to Windows carries these exact bytes
      * as its RSN element body (CentauriWifiCx.cpp). */
