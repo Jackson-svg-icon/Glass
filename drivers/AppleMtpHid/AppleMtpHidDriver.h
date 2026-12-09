@@ -36,7 +36,7 @@
 #define APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX 35U
 #define APPLE_MTP_HID_PALM_AREA_MAX 32767U
 #define APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS (500ULL * 10000ULL)
-#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020B00UL
+#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020C00UL
 #define APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS (1500ULL * 10000ULL)
 
 typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
@@ -144,8 +144,9 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];
     WDFIOTARGET Pm2AfeResetTarget;
-    /* TransportLock: a bootstrap send has dropped the lock to drive the reset line or settle. */
-    BOOLEAN BootstrapSendBusy;
+    /* TransportLock: coordinates concurrent bootstrap send passes across the
+     * unlocked AFE reset / settle window and prevents stalled bounces. */
+    APPLE_MTP_BOOTSTRAP_SEND_GATE BootstrapSendGate;
     ULONG MtDiagLastState;
     NTSTATUS MtDiagGpioStatus;
     NTSTATUS MtDiagFwStatus;
