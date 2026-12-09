@@ -19,6 +19,9 @@ Options:
   --no-chainload           Skip chainloading aura-windows.macho (if already resident)
   --no-mtp                 Disable MTP keyboard/trackpad handoff (fallback)
   --no-usb                 Disable non-proxy USB-C passthrough (fallback)
+  --no-pcie                Disable PCIe / Wi-Fi / Bluetooth / SD handoff (fallback)
+  --no-cpufreq             Leave the CPU clusters at their iBoot state (no boot DVFS)
+  --no-reboot              Stay in Aura proxy on Windows shutdown/reboot instead of hardware rebooting
   --validate-only          Generate & validate profile JSON without touching hardware
   --kit-dir PATH           Path to kit root (default: parent of scripts/)
   --out PATH               Directory for retained boot logs (default: logs/boot-<timestamp>)
@@ -35,6 +38,9 @@ serial_mode="auto"
 do_chainload=1
 enable_mtp=1
 enable_usb=1
+enable_pcie=1
+enable_cpufreq=1
+reboot_on_exit=1
 validate_only=0
 out_dir=""
 
@@ -48,6 +54,9 @@ while (($# > 0)); do
         --no-chainload)  do_chainload=0; shift ;;
         --no-mtp)        enable_mtp=0; shift ;;
         --no-usb)        enable_usb=0; shift ;;
+        --no-pcie)       enable_pcie=0; shift ;;
+        --no-cpufreq)    enable_cpufreq=0; shift ;;
+        --no-reboot)     reboot_on_exit=0; shift ;;
         --validate-only) validate_only=1; shift ;;
         --kit-dir)       kit_dir=${2:?missing --kit-dir}; shift 2 ;;
         --out)           out_dir=${2:?missing --out}; shift 2 ;;
@@ -129,11 +138,11 @@ fi
 profile_file=$(mktemp "${TMPDIR:-/tmp}/j514s-profile.XXXXXX")
 trap 'rm -f "$profile_file"' EXIT
 
-python3 - "$profile_file" "$mode" "$mu_fd" "$winpe_img" "$serial_mode" "$enable_mtp" "$enable_usb" <<'PY'
+python3 - "$profile_file" "$mode" "$mu_fd" "$winpe_img" "$serial_mode" "$enable_mtp" "$enable_usb" "$enable_pcie" "$enable_cpufreq" "$reboot_on_exit" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
-out_path, mode, mu_fd, winpe_img, serial_mode, enable_mtp, enable_usb = sys.argv[1:]
+out_path, mode, mu_fd, winpe_img, serial_mode, enable_mtp, enable_usb, enable_pcie, enable_cpufreq, reboot_on_exit = sys.argv[1:]
 
 def sha256(p: Path) -> str:
     h = hashlib.sha256()
@@ -159,8 +168,14 @@ profile = {
     "framebuffer": "bgra-shadow",
     "usb": "j514s-v1" if enable_usb == "1" else "disabled",
     "mtp": "j514s-v1" if enable_mtp == "1" else "disabled",
+    "pcie": "j514s-v1" if enable_pcie == "1" else "disabled",
     "tso": True,
+    # aura raises the J514s clusters for boot only when the profile asks
+    # (j514s-boot-v1: P-cluster target from the ADT ladder).
+    "cpufreq": "boot-dvfs" if enable_cpufreq == "1" else "disabled",
     "serial": serial_mode,
+    "on_reset": "reboot" if reboot_on_exit == "1" else "stay",
+    "on_poweroff": "reboot" if reboot_on_exit == "1" else "stay",
 }
 
 if mode == "winpe":
@@ -176,7 +191,7 @@ if mode == "winpe":
 Path(out_path).write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
 PY
 
-print "Validating boot profile ($mode, serial=$serial_mode, usb=$enable_usb, mtp=$enable_mtp)..."
+print "Validating boot profile ($mode, serial=$serial_mode, usb=$enable_usb, mtp=$enable_mtp, pcie=$enable_pcie, cpufreq=$enable_cpufreq, reboot=$reboot_on_exit)..."
 "$python_bin" "$proxy_dir/tools/boot_windows.py" validate --profile "$profile_file"
 
 if [[ $validate_only -eq 1 ]]; then
