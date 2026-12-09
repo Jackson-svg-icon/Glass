@@ -189,6 +189,16 @@ static volatile ULONG gNtasiProgress;
 static volatile ULONG gNtasiTraceIndex;
 static volatile ULONG gNtasiTrace[32];
 
+/*
+ * The two progress steps the hypervisor acts on: Aura's T6030 AIC hold
+ * releases on LOCAL_UNIT_READY and IOUNIT_ENTER, reported through the
+ * NTAIC call 0x103.  Every other step stays in gNtasiTrace only, so the
+ * hot path issues no SMC.  The C_ASSERTs below the step list keep these in
+ * step with NTASI_STEP_*.
+ */
+#define NTASI_SMC_STEP_LOCAL_UNIT_READY 35u
+#define NTASI_SMC_STEP_IOUNIT_ENTER     23u
+
 static void NtasiReportProgressSmc(ULONG Step)
 {
     register ULONGLONG X0 __asm("x0") = UINT64_C(0x4e54414943);
@@ -209,10 +219,10 @@ static void NtasiRecord(ULONG Step)
     if (Index < RTL_NUMBER_OF(gNtasiTrace)) {
         gNtasiTrace[Index] = Step;
         gNtasiTraceIndex = Index + 1;
-        NtasiReportProgressSmc(Step);
-    } else if (Step == 35u || Step == 23u) {
-        NtasiReportProgressSmc(Step);
     }
+    if (Step == NTASI_SMC_STEP_LOCAL_UNIT_READY ||
+        Step == NTASI_SMC_STEP_IOUNIT_ENTER)
+        NtasiReportProgressSmc(Step);
     gNtasiProgress = Step;
 }
 
@@ -388,6 +398,8 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_STEP_LINES_EARLY      32
 #define NTASI_STEP_LINES_EARLY_FAIL 33
 #define NTASI_STEP_LINES_EARLY_OK   34
+C_ASSERT(NTASI_STEP_LOCAL_UNIT_READY == NTASI_SMC_STEP_LOCAL_UNIT_READY);
+C_ASSERT(NTASI_STEP_IOUNIT_ENTER == NTASI_SMC_STEP_IOUNIT_ENTER);
 
 #define NTASI_ACCEPT_FATAL_ARGUMENTS 1u
 #define NTASI_ACCEPT_FATAL_CPU       2u
