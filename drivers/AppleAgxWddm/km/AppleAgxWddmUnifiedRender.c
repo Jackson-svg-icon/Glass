@@ -48,7 +48,7 @@
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
 #define AGXW_G17R_PAGE 0x4000u
-#define AGXW_G17R_MAX_COMMANDS 16u
+#define AGXW_G17R_MAX_COMMANDS 64u
 #define AGXW_G17R_PENDING 64u
 #define AGXW_G17R_PENDING_GLOBAL 256u
 #define AGXW_G17R_HANDOFF_JOURNAL 16
@@ -142,6 +142,8 @@ typedef struct _AGXW_G17R_INFLIGHT_SLOT {
     LONGLONG SubmitQpc;
     LONGLONG FragQpc;
     uint64_t CdmBase;
+    uint64_t TsPa[4]; /* [0]=vtx/cp start, [1]=vtx/cp end, [2]=frag start, [3]=frag end */
+    BOOLEAN HasTs;
     AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
 } AGXW_G17R_INFLIGHT_SLOT;
 
@@ -587,6 +589,50 @@ static BOOLEAN AgxwG17rVmHasStandardPrimaryInflight(const AGXW_G17R_VM *Vm)
             return TRUE;
     }
     return FALSE;
+}
+
+static BOOLEAN AgxwG17rVmHasTimestampInflight(const AGXW_G17R_VM *Vm)
+{
+    for (uint32_t i = 0u; i < Vm->InflightCount; i++)
+    {
+        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        if (Vm->InflightSlots[idx].HasTs)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN AgxwG17rComputeTouchesQueries(const uint8_t *Payload, size_t Bytes)
+{
+    uint32_t flags = 0u;
+    if (Payload == NULL || Bytes < 4u)
+        return FALSE;
+    RtlCopyMemory(&flags, Payload, sizeof(flags));
+    return (flags & (1u << 17)) == 0u; /* !DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS */
+}
+
+static VOID AgxwG17rWriteTimestampPa(uint64_t Pa, uint64_t Ns)
+{
+    struct {
+        MDL Mdl;
+        PFN_NUMBER Pfn[2];
+    } storage;
+    PVOID mapped;
+
+    if (Pa == 0u || (Pa & 7u) != 0u || ((Pa & (PAGE_SIZE - 1u)) + sizeof(uint64_t)) > PAGE_SIZE)
+        return;
+    RtlZeroMemory(&storage, sizeof(storage));
+    MmInitializeMdl(&storage.Mdl, NULL, PAGE_SIZE);
+    storage.Mdl.MdlFlags |= MDL_PAGES_LOCKED;
+    MmGetMdlPfnArray(&storage.Mdl)[0] = (PFN_NUMBER)(Pa >> PAGE_SHIFT);
+    mapped = MmMapLockedPagesSpecifyCache(&storage.Mdl, KernelMode, MmCached, NULL, FALSE,
+                                          NormalPagePriority | MdlMappingNoExecute);
+    if (mapped != NULL)
+    {
+        *(volatile uint64_t *)((PUCHAR)mapped + (Pa & (PAGE_SIZE - 1u))) = Ns;
+        KeMemoryBarrier();
+        MmUnmapLockedPages(mapped, &storage.Mdl);
+    }
 }
 
 static uint64_t AgxwG17rReadHwTimestampDelta(const struct agxw_g17_job *Job,
@@ -2377,6 +2423,50 @@ static uint64_t AgxwG17rResolveTableCpuLocked(AGXW_G17R_STATE *St, uint64_t Phys
     if (idx >= 0 && !St->Tables[idx].Free)
         return (uint64_t)(ULONG_PTR)St->Tables[idx].Cpu;
     return 0u;
+}
+
+/* Walk Vm's 3-level 16 KiB UAT page table to resolve a client 42-bit GPU VA
+ * (encoded by d3dkmt_bo_bind_object as (handle << 14) + offset) to a physical
+ * address for host-published GPU timestamp writeback. */
+static uint64_t AgxwG17rResolveTimestampVaPaLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm,
+                                                   uint32_t Handle, uint32_t Offset)
+{
+    const uint64_t tableMask = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
+    uint64_t va, rootCpu, rootPde, midPa, midCpu, midPde, leafPa, leafCpu, leafPte;
+    uint32_t rIdx, mIdx, lIdx;
+
+    if (St == NULL || Vm == NULL || Vm->Root == 0u || Handle == 0u)
+        return 0u;
+    va = ((uint64_t)Handle << 14u) + (uint64_t)Offset;
+    if ((va & 7u) != 0u || va >= (UINT64_C(1) << 42u))
+        return 0u;
+    rIdx = (uint32_t)((va >> 36u) & 0x7ffu);
+    mIdx = (uint32_t)((va >> 25u) & 0x7ffu);
+    lIdx = (uint32_t)((va >> 14u) & 0x7ffu);
+    rootCpu = AgxwG17rResolveTableCpuLocked(St, Vm->Root);
+    if (rootCpu == 0u)
+        return 0u;
+    rootPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
+                                           (SIZE_T)rIdx * sizeof(uint64_t));
+    if ((rootPde & tableMask) != tableMask)
+        return 0u;
+    midPa = rootPde & NTASI_AGX_UAT_OFFSET_MASK;
+    midCpu = AgxwG17rResolveTableCpuLocked(St, midPa);
+    if (midCpu == 0u)
+        return 0u;
+    midPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)midCpu +
+                                          (SIZE_T)mIdx * sizeof(uint64_t));
+    if ((midPde & tableMask) != tableMask)
+        return 0u;
+    leafPa = midPde & NTASI_AGX_UAT_OFFSET_MASK;
+    leafCpu = AgxwG17rResolveTableCpuLocked(St, leafPa);
+    if (leafCpu == 0u)
+        return 0u;
+    leafPte = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)leafCpu +
+                                           (SIZE_T)lIdx * sizeof(uint64_t));
+    if ((leafPte & NTASI_AGX_UAT_PTE_VALID) == 0u)
+        return 0u;
+    return (leafPte & NTASI_AGX_UAT_OFFSET_MASK) + (va & (AGXW_G17R_PAGE - 1u));
 }
 
 /* Snapshot the exact root and mid PDEs covering every driver object (and its
@@ -5390,12 +5480,43 @@ completed:
             const uint32_t pushedIdx =
                 (Vm->InflightTail + AGXW_G17_JOB_MAX_INFLIGHT - 1u) &
                 (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+            AGXW_G17R_INFLIGHT_SLOT *pslot = &Vm->InflightSlots[pushedIdx];
+            uint32_t tsRaw[4] = {0u, 0u, 0u, 0u};
             RtlCopyMemory(&cc, Payload, sizeof(cc));
-            Vm->InflightSlots[pushedIdx].CdmBase = cc.cdm_ctrl_stream_base;
-            Vm->InflightSlots[pushedIdx].ComputeClass =
+            pslot->CdmBase = cc.cdm_ctrl_stream_base;
+            pslot->ComputeClass =
                 AgxwG17rClassifyComputePayload(Payload, Bytes);
-            Vm->InflightSlots[pushedIdx].IsLongCompute =
+            pslot->IsLongCompute =
                 AgxwG17rIsLongComputePayload(Payload, Bytes);
+            if (Bytes >= 0x40u)
+            {
+                RtlCopyMemory(tsRaw, (const uint8_t *)Payload + 0x30u, sizeof(tsRaw));
+                if (tsRaw[0] != 0u)
+                    pslot->TsPa[0] = AgxwG17rResolveTimestampVaPaLocked(St, Vm, tsRaw[0], tsRaw[1]);
+                if (tsRaw[2] != 0u)
+                    pslot->TsPa[1] = AgxwG17rResolveTimestampVaPaLocked(St, Vm, tsRaw[2], tsRaw[3]);
+                if (pslot->TsPa[0] != 0u || pslot->TsPa[1] != 0u)
+                    pslot->HasTs = TRUE;
+            }
+        }
+        else if (!compute && Payload != NULL && Bytes >= 0xf0u)
+        {
+            const uint32_t pushedIdx =
+                (Vm->InflightTail + AGXW_G17_JOB_MAX_INFLIGHT - 1u) &
+                (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+            AGXW_G17R_INFLIGHT_SLOT *pslot = &Vm->InflightSlots[pushedIdx];
+            uint32_t tsRaw[8] = {0u};
+            RtlCopyMemory(tsRaw, (const uint8_t *)Payload + 0xd0u, sizeof(tsRaw));
+            for (uint32_t ti = 0u; ti < 4u; ti++)
+            {
+                if (tsRaw[ti * 2u] != 0u)
+                {
+                    pslot->TsPa[ti] = AgxwG17rResolveTimestampVaPaLocked(
+                        St, Vm, tsRaw[ti * 2u], tsRaw[ti * 2u + 1u]);
+                    if (pslot->TsPa[ti] != 0u)
+                        pslot->HasTs = TRUE;
+                }
+            }
         }
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
@@ -6187,6 +6308,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
                          !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
+                         !(pc->Compute &&
+                           AgxwG17rComputeTouchesQueries(pc->Payload, pc->Header.size) &&
+                           AgxwG17rVmHasTimestampInflight(vm)) &&
                          (pc->Compute
                               ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job, pc->Payload,
                                                                        pc->Header.size) != 0)
@@ -6209,6 +6333,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
                          !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
+                         !(pc->Compute &&
+                           AgxwG17rComputeTouchesQueries(pc->Payload, pc->Header.size) &&
+                           AgxwG17rVmHasTimestampInflight(vm)) &&
                          (pc->Compute
                               ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job, pc->Payload,
                                                                        pc->Header.size) != 0)
@@ -6808,6 +6935,8 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
             (p->Header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && !pCompute) ||
             AgxwPrimaryWritesHasStandardPrimary(p->PrimaryWrites) ||
             p->PrepPrimaryWrites != NULL ||
+            (pCompute && AgxwG17rComputeTouchesQueries(p->Payload, p->Bytes) &&
+             AgxwG17rVmHasTimestampInflight(vm)) ||
             (pCompute ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job, p->Payload, p->Bytes) == 0)
                       : (agxw_g17_job_can_pipeline(vm->Job, p->Payload, p->Bytes) == 0)))
             break;
@@ -7005,12 +7134,14 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
             AgxwG17rSyncFastPollLocked(St);
             break;
         }
-        if (wasDraw && result == AGXW_G17_JOB_SERVICE_RETIRED)
+        if (!headSlot->Compute && result == AGXW_G17_JOB_SERVICE_RETIRED)
         {
             uint64_t taStart = 0u, taEnd = 0u, fragStart = 0u, fragEnd = 0u;
+            BOOLEAN haveHwTs;
             KeMemoryBarrier();
-            if (agxw_g17_job_read_timestamps(vm->Job, headGen, &taStart, &taEnd,
-                                             &fragStart, &fragEnd))
+            haveHwTs = (agxw_g17_job_read_timestamps(vm->Job, headGen, &taStart, &taEnd,
+                                                     &fragStart, &fragEnd) != 0);
+            if (haveHwTs)
             {
                 if (!headSlot->SplitTaRecorded && taStart != 0u && taEnd > taStart &&
                     (taEnd - taStart) < UINT64_C(0x100000000))
@@ -7040,13 +7171,49 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
                                                    (LONG64)(fragEnd - taStart));
                 }
             }
+            if (headSlot->HasTs)
+            {
+                const uint64_t ticks4[4] = {
+                    taStart,
+                    taEnd != 0u ? taEnd : taStart,
+                    fragStart != 0u ? fragStart : (taEnd != 0u ? taEnd : taStart),
+                    fragEnd != 0u ? fragEnd : (fragStart != 0u ? fragStart : taEnd)
+                };
+                for (uint32_t ti = 0u; ti < 4u; ti++)
+                {
+                    if (headSlot->TsPa[ti] != 0u)
+                    {
+                        uint64_t ns = 0u;
+                        if (!haveHwTs || ticks4[ti] == 0u ||
+                            agxw_clock_ticks_to_ns(24000000u, ticks4[ti], &ns) != 0 || ns == 0u)
+                            ns = 1u;
+                        AgxwG17rWriteTimestampPa(headSlot->TsPa[ti], ns);
+                    }
+                }
+            }
         }
-        if (wasCompute && result == AGXW_G17_JOB_SERVICE_RETIRED)
+        if (headSlot->Compute && result == AGXW_G17_JOB_SERVICE_RETIRED)
         {
             uint64_t cStart = 0u, cEnd = 0u;
+            BOOLEAN haveHwTs;
             KeMemoryBarrier();
-            if (agxw_g17_job_read_compute_timestamps(vm->Job, headGen, &cStart, &cEnd) &&
-                cStart != 0u && cEnd > cStart && (cEnd - cStart) < UINT64_C(0x100000000))
+            haveHwTs = (agxw_g17_job_read_compute_timestamps(vm->Job, headGen, &cStart, &cEnd) != 0);
+            if (headSlot->HasTs)
+            {
+                const uint64_t ticks2[2] = { cStart, cEnd != 0u ? cEnd : cStart };
+                for (uint32_t ti = 0u; ti < 2u; ti++)
+                {
+                    if (headSlot->TsPa[ti] != 0u)
+                    {
+                        uint64_t ns = 0u;
+                        if (!haveHwTs || ticks2[ti] == 0u ||
+                            agxw_clock_ticks_to_ns(24000000u, ticks2[ti], &ns) != 0 || ns == 0u)
+                            ns = 1u;
+                        AgxwG17rWriteTimestampPa(headSlot->TsPa[ti], ns);
+                    }
+                }
+            }
+            if (cStart != 0u && cEnd > cStart && (cEnd - cStart) < UINT64_C(0x100000000))
             {
                 const LONG64 ticks = (LONG64)(cEnd - cStart);
                 (VOID)InterlockedIncrement64(&St->HwComputeCount);

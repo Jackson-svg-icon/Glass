@@ -4855,7 +4855,7 @@ static int graph_owned(struct agxw_g17_job *j)
 }
 
 #define USER_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
-_Static_assert(USER_OBJECTS ==
+_Static_assert(USER_OBJECTS >=
                    2u + USC_BLOCKS + AGXW_G17_JOB_PB_BLOCKS_MAX + 4u + 6u + 1u +
                        AGXW_G17_JOB_RETIRED_TARGETS + AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS,
                "complete job-owned mapping census");

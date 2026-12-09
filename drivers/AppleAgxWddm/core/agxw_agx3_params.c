@@ -118,7 +118,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->max_frequency_khz = 1380000u;
         out->usc_generation = USC_GENERATION;
         out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
-        out->max_commands_per_submission = MAX_COMMANDS; /* multi-command submission parity across AGX3 */
+        out->max_commands_per_submission = 64u; /* multi-command submission (<= AGXW_G17R_MAX_COMMANDS) */
         out->max_attachments = MAX_ATTACHMENTS;
         out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
         out->vm_start = profile->user_start;
@@ -134,7 +134,11 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
                         AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                         AGXW_G17_FEATURE_RENDER_RAY_QUERY |
                         AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
-                        AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+                        AGXW_G17_FEATURE_VDM_USC_INVALIDATE |
+                        AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_TILE_BUFFER_48K |
+                        AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |
+                        AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
         return 0;
     }
 

@@ -40,13 +40,14 @@
 #define G15_VM_END ((UINT64_C(1) << 42) - UINT64_C(0x8000))
 
 #define G15_QUEUE_CAP 256u
-#define G15_UNITS 4u    /* Depth-4 hardware render pipelining (shared PB + UMA) */
-#define G15_CP_UNITS 8u /* Depth-8 hardware compute pipelining (independent of G17 depth-16) */
+#define G15_UNITS 4u     /* Depth-4 hardware render pipelining (shared PB + UMA) */
+#define G15_CP_UNITS 12u /* Depth-12 hardware compute pipelining (4 + 12 = 16 = AGXW_G17_JOB_MAX_INFLIGHT) */
 #define G15_TOTAL_INFLIGHT (G15_UNITS + G15_CP_UNITS)
 #define G15_RENDER_WAIT_UUID 0x3d420u
 #define G15_ACTIVE_CORES 40u
 #define G15_UMA_BASE_SEEDS 8192u
 #define G15_COMPUTE_AS_BUILD (1u << 2)
+#define G15_COMPUTE_NO_QUERY_ACCESS (1u << 17)
 #define G15_RENDER_NO_VERTEX_CLUSTERING (1u << 2)
 #define G15_RENDER_FRAGMENT_BARRIERS (1u << 20)
 #define G15_CLUSTER_PB_PAGES 0x5cu /* 4-cluster V25G83/26B123 free pages: 28 + 16 * 4 = 92 */
@@ -348,6 +349,7 @@ struct g15_render_unit {
     uint64_t tpc_dirty;
     uint64_t tilemap_dirty;
     uint64_t ct_dirty;
+    uint64_t last_ttb0;
     uint32_t last_gen;
     uint8_t clean;
     uint8_t pad_ru[3];
@@ -460,8 +462,21 @@ struct agxw_g15_job_state {
     uint32_t cp_inflight_count;
     struct g15_inflight_compute cp_inflight[G15_CP_UNITS];
     uint8_t order_is_compute[G15_TOTAL_INFLIGHT];
+    uint8_t order_done[G15_TOTAL_INFLIGHT];
+    uint32_t order_gen[G15_TOTAL_INFLIGHT];
+    uint64_t order_tag[G15_TOTAL_INFLIGHT];
     uint32_t order_head;
     uint32_t order_count;
+    struct {
+        uint32_t gen;
+        uint32_t pad;
+        uint64_t ts[4];
+    } r_ts_cache[16];
+    struct {
+        uint32_t gen;
+        uint32_t pad;
+        uint64_t ts[2];
+    } cp_ts_cache[16];
     uint32_t inflight_rt_compute;
     uint32_t inflight_rt_render;
     uint32_t inflight_cp_stamp;
@@ -1457,13 +1472,11 @@ static void compute_cluster_layout(const struct agxw_g17_render_command *u,
     memset(cl, 0, sizeof(*cl));
     /* T6031 G15C (40-core, 26B123): keep TA in non-clustered mode (0x1c890 = 1),
      * matching Linux g16/encode.rs:270 (cluster_eligible -> false) and 40-core
-     * t6041.rs:229 (ta_mode_1 = true). Under 4-cluster TA (0x1c890 = 0x280540),
-     * Global VDM (gVDM_SSD_SP(0), unit 0xe2) fails to advance past 7-word Gen1
-     * mesh dispatch packets (0x70000600) and misparses their operands as
-     * VDM_PPP_STATE pointers (verified live on J516c GTA VI: (0x3, 0x1) ->
-     * 0x13_0000_0080 and (0x1, 0x40000d2c) -> 0x11_4000_0e80). Non-clustered
-     * dVDM executes Gen1 mesh packets cleanly (~40 us/pass TA vs ~23 us), while
-     * FS and Compute still run across all 40 cores / 4 clusters. */
+     * t6041.rs:229 (ta_mode_1 = true). Live J516c GTA VI testing with V25G83
+     * 4-cluster TA (0x1c890 = 0x280540) even with Gen1 mesh passes excluded via
+     * NO_VERTEX_CLUSTERING caused partial primitive dropping (-23% fragments /
+     * missing character meshes) and higher PrepUs. Non-clustered dVDM is 100%
+     * visually solid while FS and Compute run across all 40 cores / 4 clusters. */
     (void)u;
     (void)geo;
     (void)ct_base;
@@ -2077,6 +2090,35 @@ static void scrub_render_pass(struct g15_render_unit *ru)
     memset(ru->scene.mem.cpu, 0, SCENE_SIZE);
     for (uint32_t i = 0; i < 3u; i++)
         memset(ru->pre[i].memory.cpu, 0, 0x4000u);
+    ru->last_ttb0 = 0u;
+    ru->clean = 1u;
+}
+
+/* Same-VM clean reuse fast scrub (matching Linux g16/slots.rs:673-702):
+ * zero only tilemap_dirty + heap_meta + aux/scene_list, preserving tpc_dirty
+ * high-water mark for cross-VM or post-recovery full scrub. */
+static void scrub_render_pass_fast(struct g15_render_unit *ru)
+{
+    if (ru->tilemap_dirty != 0u)
+    {
+        uint64_t rem = ru->tilemap_dirty;
+        for (uint32_t i = 0; i < G15_TILEMAP_CHUNKS && rem > 0u; i++)
+        {
+            uint64_t n = rem < CHUNK_4M ? rem : CHUNK_4M;
+            memset(ru->tilemap[i].memory.cpu, 0, (size_t)n);
+            rem -= n;
+        }
+        ru->tilemap_dirty = 0u;
+    }
+    if (ru->ct_dirty != 0u)
+    {
+        uint64_t n = ru->ct_dirty < CHUNK_4M ? ru->ct_dirty : CHUNK_4M;
+        memset(ru->ct.memory.cpu, 0, (size_t)n);
+        ru->ct_dirty = 0u;
+    }
+    memset(ru->aux.memory.cpu, 0, 0x4000u);
+    memset(ru->scene_list.memory.cpu, 0, 0x4000u);
+    memset(ru->heap_meta.memory.cpu, 0, 0x4000u);
     ru->clean = 1u;
 }
 
@@ -2374,7 +2416,8 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
                                           AGXW_G17_JOB_ERR_TRANSLATE, st, refusal);
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    if ((cmd.flags & ~(G15_COMPUTE_AS_BUILD | AGXW_G17_COMPUTE_ADMITTED_FLAGS)) != 0u)
+    if ((cmd.flags & ~(G15_COMPUTE_AS_BUILD | G15_COMPUTE_NO_QUERY_ACCESS |
+                       AGXW_G17_COMPUTE_ADMITTED_FLAGS)) != 0u)
     {
         if (refusal != NULL)
             agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
@@ -2802,6 +2845,20 @@ static void g15_sync_job_head(struct agxw_g17_job *job, struct agxw_g15_job_stat
         job->trace.stage = idle_stage;
         return;
     }
+    if (gs->order_done[gs->order_head] != 0u)
+    {
+        gs->inflight_is_compute = gs->order_is_compute[gs->order_head];
+        job->inflight_generation = gs->order_gen[gs->order_head];
+        job->inflight_tag = gs->order_tag[gs->order_head];
+        job->inflight_polls = 0u;
+        job->inflight_phase = gs->inflight_is_compute != 0u
+                                  ? (uint32_t)AGXW_G17_JOB_PHASE_COMPUTE
+                                  : (uint32_t)AGXW_G17_JOB_PHASE_DRAW;
+        job->trace.stage = gs->inflight_is_compute != 0u
+                               ? (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_DONE
+                               : (uint32_t)AGXW_G17_JOB_STAGE_DONE;
+        return;
+    }
     if (gs->order_is_compute[gs->order_head] != 0u)
     {
         const struct g15_inflight_compute *next = &gs->cp_inflight[gs->cp_inflight_head];
@@ -2947,7 +3004,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         if (job->generation == 0u || gs->pb_exposed == 0u ||
             gs->order_count >= G15_TOTAL_INFLIGHT ||
             gs->inflight_count >= g15_render_pipeline_limit(job) ||
-            gs->inflight_rt_compute != 0u || gs->inflight_rt_render != 0u ||
+            gs->inflight_rt_render != 0u ||
             render_payload_is_rt(command, command_bytes))
             return AGXW_G17_JOB_ERR_BUSY;
     }
@@ -3005,11 +3062,18 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     int do_initbm = (gs->pb_exposed == 0u);
 
     if (!ru->clean)
-        scrub_render_pass(ru);
+    {
+        if (ru->last_ttb0 != job->vm_ttb[0])
+            scrub_render_pass(ru);
+        else
+            scrub_render_pass_fast(ru);
+    }
+    ru->last_ttb0 = job->vm_ttb[0];
     compute_geometry(&cmd, ru->heap_meta.va, &geo);
     struct g15_cluster_layout cl;
     compute_cluster_layout(&cmd, &geo, ru->ct.va, &cl);
-    ru->tpc_dirty = geo.tpc_bytes;
+    if (geo.tpc_bytes > ru->tpc_dirty)
+        ru->tpc_dirty = geo.tpc_bytes;
     ru->tilemap_dirty = geo.tilemap_bytes;
     ru->ct_dirty = cl.enabled ? cl.bytes : 0u;
     ru->clean = 0u;
@@ -3056,8 +3120,14 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         {
             uint32_t cp_wait_stamp = stamp_of(want_cp);
             if (!stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u), cp_wait_stamp,
+                               gs->q_cp.target_stamp) ||
+                !stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), cp_wait_stamp,
                                gs->q_cp.target_stamp))
             {
+                /* c2r (g15/engine.rs:1525; q_cp is class 2 -> q_ta class 0):
+                 * cross-engine c2ta MUST use BarrierType::Hold (type=1).
+                 * Live J516c GTA VI testing proved type=0 (StampOnly) races
+                 * Compute skinning/cloth writes against TA vertex reads. */
                 encode_barrier(ru->prev_barrier.mem.cpu, gs->q_cp.user_stamp.va, cp_wait_stamp,
                                AGXW_G15_EVENT_COMPUTE, target, G15_RENDER_WAIT_UUID, 1u);
                 put64_v(gs->q_ta.ring.mem.cpu, (size_t)ta_head * 8u, ru->prev_barrier.va);
@@ -3188,8 +3258,14 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     if (slot->is_rt != 0u)
         gs->inflight_rt_render++;
     gs->next_render_unit = (uint8_t)((k + 1u) % G15_UNITS);
-    gs->order_is_compute[(gs->order_head + gs->order_count) % G15_TOTAL_INFLIGHT] = 0u;
-    gs->order_count++;
+    {
+        uint32_t oi = (gs->order_head + gs->order_count) % G15_TOTAL_INFLIGHT;
+        gs->order_is_compute[oi] = 0u;
+        gs->order_done[oi] = 0u;
+        gs->order_gen[oi] = next_draw;
+        gs->order_tag[oi] = tag;
+        gs->order_count++;
+    }
     gs->last_submitted_is_compute = 0u;
     gs->prev_render_was_initbm = (uint8_t)do_initbm;
 
@@ -3236,14 +3312,17 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     if (pipelined)
     {
         int is_rt = compute_payload_is_rt(payload, bytes);
+        /* Match Linux g16/engine.rs:178 scs_compute_conflict: RT/SCS compute only
+         * conflicts with non-RT compute on the compute engine (never with same-VM
+         * non-RT renders, which use the independent TA/FS + r_pool slot 33 engine). */
+        int render_ok = (gs->inflight_rt_render == 0u &&
+                         (gs->inflight_count == 0u ||
+                          (gs->pb_exposed != 0u && job->generation > 0u)));
         int rt_ok = is_rt
-                        ? (gs->inflight_count == 0u && gs->inflight_rt_render == 0u &&
-                           gs->cp_inflight_count > 0u &&
+                        ? (render_ok &&
                            gs->cp_inflight_count < G15_RT_COMPUTE_MAX_PIPELINE &&
                            gs->inflight_rt_compute == gs->cp_inflight_count)
-                        : (gs->inflight_rt_compute == 0u && gs->inflight_rt_render == 0u &&
-                           (gs->inflight_count == 0u ||
-                            (gs->pb_exposed != 0u && job->generation > 0u)));
+                        : (render_ok && gs->inflight_rt_compute == 0u);
         if (gs->cp_inflight_count >= G15_CP_UNITS || gs->order_count >= G15_TOTAL_INFLIGHT || !rt_ok)
             return AGXW_G17_JOB_ERR_BUSY;
     }
@@ -3319,6 +3398,8 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
         {
             uint32_t fs_wait_stamp = stamp_of(want_fs);
             if (!stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), fs_wait_stamp,
+                               gs->q_fs.target_stamp) ||
+                !stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), fs_wait_stamp,
                                gs->q_fs.target_stamp))
             {
                 encode_barrier(cu->prev_barrier.mem.cpu, gs->q_fs.user_stamp.va, fs_wait_stamp,
@@ -3395,8 +3476,14 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     if (slot->is_rt != 0u)
         gs->inflight_rt_compute++;
     gs->next_compute_unit = (uint8_t)((k + 1u) % G15_CP_UNITS);
-    gs->order_is_compute[(gs->order_head + gs->order_count) % G15_TOTAL_INFLIGHT] = 1u;
-    gs->order_count++;
+    {
+        uint32_t oi = (gs->order_head + gs->order_count) % G15_TOTAL_INFLIGHT;
+        gs->order_is_compute[oi] = 1u;
+        gs->order_done[oi] = 0u;
+        gs->order_gen[oi] = next_ord;
+        gs->order_tag[oi] = tag;
+        gs->order_count++;
+    }
     gs->last_submitted_is_compute = 1u;
 
     job->compute_submitted_generation = next_ord;
@@ -3476,6 +3563,86 @@ static int compute_receipt_complete(struct agxw_g17_job *job, struct agxw_g15_jo
            agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_COMPUTE);
 }
 
+static void g15_retire_ready_engines(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
+{
+    while (gs->cp_inflight_count > 0u && compute_receipt_complete(job, gs))
+    {
+        struct g15_inflight_compute done = gs->cp_inflight[gs->cp_inflight_head];
+        const struct g15_compute_unit *cu = &gs->compute[done.unit];
+        uint32_t ci = done.generation & 15u;
+        gs->cp_ts_cache[ci].gen = done.generation;
+        if (cu->its.mem.cpu != NULL)
+        {
+            const uint8_t *its = (const uint8_t *)cu->its.mem.cpu;
+            gs->cp_ts_cache[ci].ts[0] = get64_unaligned_v(its, 0u);
+            gs->cp_ts_cache[ci].ts[1] = get64_unaligned_v(its, 8u);
+        }
+        else
+        {
+            gs->cp_ts_cache[ci].ts[0] = 0u;
+            gs->cp_ts_cache[ci].ts[1] = 0u;
+        }
+        job->compute_generation = done.generation;
+        job->compute_retired++;
+        gs->cp_inflight_head = (gs->cp_inflight_head + 1u) % G15_CP_UNITS;
+        gs->cp_inflight_count--;
+        if (done.is_rt != 0u && gs->inflight_rt_compute > 0u)
+            gs->inflight_rt_compute--;
+        for (uint32_t i = 0u; i < gs->order_count; i++)
+        {
+            uint32_t oi = (gs->order_head + i) % G15_TOTAL_INFLIGHT;
+            if (gs->order_is_compute[oi] != 0u && gs->order_done[oi] == 0u)
+            {
+                gs->order_done[oi] = 1u;
+                break;
+            }
+        }
+    }
+
+    while (gs->inflight_count > 0u && render_receipt_complete(job, gs))
+    {
+        struct g15_inflight_render done = gs->inflight[gs->inflight_head];
+        const struct g15_render_unit *ru = &gs->render[done.unit];
+        uint32_t ri = done.generation & 15u;
+        gs->r_ts_cache[ri].gen = done.generation;
+        if (ru->scene.mem.cpu != NULL)
+        {
+            const uint8_t *sc = (const uint8_t *)ru->scene.mem.cpu;
+            gs->r_ts_cache[ri].ts[0] = get64_unaligned_v(sc, 0x600u);
+            gs->r_ts_cache[ri].ts[1] = get64_unaligned_v(sc, 0x608u);
+            gs->r_ts_cache[ri].ts[2] = get64_unaligned_v(sc, 0x620u);
+            gs->r_ts_cache[ri].ts[3] = get64_unaligned_v(sc, 0x628u);
+        }
+        else
+        {
+            gs->r_ts_cache[ri].ts[0] = 0u;
+            gs->r_ts_cache[ri].ts[1] = 0u;
+            gs->r_ts_cache[ri].ts[2] = 0u;
+            gs->r_ts_cache[ri].ts[3] = 0u;
+        }
+        struct agxw_g17_job_generation *g =
+            &job->generations[(done.generation - 1u) % AGXW_G17_JOB_GENERATIONS];
+        g->status = AGXW_G17_JOB_OK;
+        g->polls = done.polls;
+        g->done_counter = now_counter(job->boot);
+        job->generation = done.generation;
+
+        gs->inflight_head = (gs->inflight_head + 1u) % G15_UNITS;
+        gs->inflight_count--;
+        if (done.is_rt != 0u && gs->inflight_rt_render > 0u)
+            gs->inflight_rt_render--;
+        for (uint32_t i = 0u; i < gs->order_count; i++)
+        {
+            uint32_t oi = (gs->order_head + i) % G15_TOTAL_INFLIGHT;
+            if (gs->order_is_compute[oi] == 0u && gs->order_done[oi] == 0u)
+            {
+                gs->order_done[oi] = 1u;
+                break;
+            }
+        }
+    }
+}
+
 int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
 {
     struct agxw_g15_job_state *gs =
@@ -3501,6 +3668,26 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
     if (gs->order_count == 0u || job->inflight_generation == 0u)
         return AGXW_G17_JOB_SERVICE_IDLE;
 
+    /* Out-of-order engine retirement: free completed render/compute hardware
+     * slots immediately even while an older job on the other engine is still
+     * running, while popping order_head in strict FIFO order for WDDM. */
+    g15_retire_ready_engines(job, gs);
+    if (gs->order_done[gs->order_head] != 0u)
+    {
+        uint32_t oi = gs->order_head;
+        uint8_t was_cp = gs->order_is_compute[oi];
+        uint64_t done_tag = gs->order_tag[oi];
+        gs->order_done[oi] = 0u;
+        gs->order_head = (oi + 1u) % G15_TOTAL_INFLIGHT;
+        gs->order_count--;
+        g15_sync_job_head(job, gs,
+                          was_cp != 0u ? (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_DONE
+                                       : (uint32_t)AGXW_G17_JOB_STAGE_DONE);
+        if (tag != NULL)
+            *tag = done_tag;
+        return AGXW_G17_JOB_SERVICE_RETIRED;
+    }
+
     if (gs->order_is_compute[gs->order_head] != 0u)
     {
         if (gs->cp_inflight_count == 0u)
@@ -3509,22 +3696,6 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
         head_cp->polls++;
         job->compute_polls++;
         job->inflight_polls = head_cp->polls;
-        if (compute_receipt_complete(job, gs))
-        {
-            struct g15_inflight_compute done = *head_cp;
-            job->compute_generation = done.generation;
-            job->compute_retired++;
-            gs->cp_inflight_head = (gs->cp_inflight_head + 1u) % G15_CP_UNITS;
-            gs->cp_inflight_count--;
-            if (done.is_rt != 0u && gs->inflight_rt_compute > 0u)
-                gs->inflight_rt_compute--;
-            gs->order_head = (gs->order_head + 1u) % G15_TOTAL_INFLIGHT;
-            gs->order_count--;
-            g15_sync_job_head(job, gs, (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_DONE);
-            if (tag != NULL)
-                *tag = done.tag;
-            return AGXW_G17_JOB_SERVICE_RETIRED;
-        }
         uint64_t cp_budget =
             ((head_cp->flags & G15_COMPUTE_AS_BUILD) != 0u || head_cp->is_rt != 0u)
                 ? AS_BUILD_COMPUTE_TIMEOUT_US
@@ -3561,27 +3732,6 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
     head_slot->polls++;
     job->inflight_polls = head_slot->polls;
     job->trace.draw_polls++;
-    if (render_receipt_complete(job, gs))
-    {
-        struct g15_inflight_render done = *head_slot;
-        struct agxw_g17_job_generation *g =
-            &job->generations[(done.generation - 1u) % AGXW_G17_JOB_GENERATIONS];
-        g->status = AGXW_G17_JOB_OK;
-        g->polls = done.polls;
-        g->done_counter = now_counter(job->boot);
-        job->generation = done.generation;
-
-        gs->inflight_head = (gs->inflight_head + 1u) % G15_UNITS;
-        gs->inflight_count--;
-        if (done.is_rt != 0u && gs->inflight_rt_render > 0u)
-            gs->inflight_rt_render--;
-        gs->order_head = (gs->order_head + 1u) % G15_TOTAL_INFLIGHT;
-        gs->order_count--;
-        g15_sync_job_head(job, gs, (uint32_t)AGXW_G17_JOB_STAGE_DONE);
-        if (tag != NULL)
-            *tag = done.tag;
-        return AGXW_G17_JOB_SERVICE_RETIRED;
-    }
 
     uint64_t budget =
         (head_slot->generation == 1u) ? FIRST_RENDER_TIMEOUT_US : NEXT_RENDER_TIMEOUT_US;
@@ -3812,6 +3962,9 @@ int agxw_g15_job_recover(struct agxw_g17_job *job)
     gs->inflight_rt_compute = 0u;
     gs->order_head = 0u;
     gs->order_count = 0u;
+    memset(gs->order_done, 0, sizeof(gs->order_done));
+    memset(gs->r_ts_cache, 0, sizeof(gs->r_ts_cache));
+    memset(gs->cp_ts_cache, 0, sizeof(gs->cp_ts_cache));
     gs->inflight_is_compute = 0u;
     g15_reset_barrier_tracking(gs);
 
@@ -3946,13 +4099,13 @@ int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *comman
     if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
         !job->boot->running || job->boot->faulted)
         return 0;
-    /* Pipeline non-RT render passes behind earlier non-RT renders/computes once initbm
-     * (generation 1) has completed; drain before/after any RT/SCS render or RT compute
-     * (g16/engine.rs:170-180, pools.rs:1099). */
+    /* Pipeline non-RT render passes behind earlier non-RT renders and computes
+     * (including RT computes on the independent CDM/cp_pool engine) once initbm
+     * (generation 1) has completed; drain before/after any RT/SCS render. */
     return job->generation > 0u && gs->pb_exposed != 0u &&
            gs->order_count > 0u && gs->order_count < G15_TOTAL_INFLIGHT &&
            gs->inflight_count < g15_render_pipeline_limit(job) &&
-           gs->inflight_rt_compute == 0u && gs->inflight_rt_render == 0u &&
+           gs->inflight_rt_render == 0u &&
            !render_payload_is_rt(command, bytes) &&
            gs->draw_ordinal < 0x00fffeffu;
 }
@@ -3965,18 +4118,18 @@ int agxw_g15_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const 
     if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
         !job->boot->running || job->boot->faulted)
         return 0;
-    /* Pipeline same-VM non-RT compute behind earlier non-RT computes/renders, and
-     * pipeline same-VM RT/SCS compute behind earlier same-VM RT/SCS computes (up to
-     * G15_RT_COMPUTE_MAX_PIPELINE, matching g16/engine.rs:178 scs_compute_conflict);
-     * drain across RT <-> non-RT and RT <-> render boundaries. */
+    /* Match Linux g16/engine.rs:178 scs_compute_conflict: RT/SCS compute only
+     * conflicts with non-RT compute on the compute engine (never with same-VM
+     * non-RT renders); drain across RT <-> non-RT compute and RT render. */
     int is_rt = compute_payload_is_rt(payload, bytes);
+    int render_ok = (gs->inflight_rt_render == 0u &&
+                     (gs->inflight_count == 0u ||
+                      (gs->pb_exposed != 0u && job->generation > 0u)));
     int rt_ok = is_rt
-                    ? (gs->inflight_count == 0u && gs->inflight_rt_render == 0u &&
-                       gs->cp_inflight_count > 0u &&
+                    ? (render_ok &&
                        gs->cp_inflight_count < G15_RT_COMPUTE_MAX_PIPELINE &&
                        gs->inflight_rt_compute == gs->cp_inflight_count)
-                    : (gs->inflight_rt_compute == 0u && gs->inflight_rt_render == 0u &&
-                       (gs->inflight_count == 0u || (gs->pb_exposed != 0u && job->generation > 0u)));
+                    : (render_ok && gs->inflight_rt_compute == 0u);
     return gs->order_count > 0u && gs->order_count < G15_TOTAL_INFLIGHT &&
            gs->cp_inflight_count < G15_CP_UNITS && rt_ok &&
            gs->compute_ordinal < 0x00fffeffu;
@@ -3994,23 +4147,27 @@ int agxw_g15_job_needs_settle(const struct agxw_g17_job *job)
     if (job == NULL || gs == NULL || job->boot == NULL || job->faulted ||
         gs->order_count == 0u || job->inflight_generation == 0u)
         return 0;
-    if (gs->order_is_compute[gs->order_head] != 0u)
+    if (gs->order_done[gs->order_head] != 0u)
+        return 1;
+    if (gs->cp_inflight_count > 0u)
     {
-        if (gs->cp_inflight_count == 0u)
-            return 0;
         const struct g15_inflight_compute *slot = &gs->cp_inflight[gs->cp_inflight_head];
-        return stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), slot->cp_stamp,
-                             gs->q_cp.target_stamp) ||
-               stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u),
-                             slot->cp_stamp, gs->q_cp.target_stamp);
+        if (stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), slot->cp_stamp,
+                          gs->q_cp.target_stamp) ||
+            stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u),
+                          slot->cp_stamp, gs->q_cp.target_stamp))
+            return 1;
     }
-    if (gs->inflight_count == 0u)
-        return 0;
-    const struct g15_inflight_render *slot = &gs->inflight[gs->inflight_head];
-    return stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), slot->fs_stamp,
-                         gs->q_fs.target_stamp) ||
-           stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), slot->fs_stamp,
-                         gs->q_fs.target_stamp);
+    if (gs->inflight_count > 0u)
+    {
+        const struct g15_inflight_render *slot = &gs->inflight[gs->inflight_head];
+        if (stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), slot->fs_stamp,
+                          gs->q_fs.target_stamp) ||
+            stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), slot->fs_stamp,
+                          gs->q_fs.target_stamp))
+            return 1;
+    }
+    return 0;
 }
 
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
@@ -4021,6 +4178,19 @@ int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
         (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     if (job == NULL || gs == NULL || generation == 0u)
         return 0;
+    uint32_t ri = generation & 15u;
+    if (gs->r_ts_cache[ri].gen == generation)
+    {
+        if (ta_start != NULL)
+            *ta_start = gs->r_ts_cache[ri].ts[0];
+        if (ta_end != NULL)
+            *ta_end = gs->r_ts_cache[ri].ts[1];
+        if (frag_start != NULL)
+            *frag_start = gs->r_ts_cache[ri].ts[2];
+        if (frag_end != NULL)
+            *frag_end = gs->r_ts_cache[ri].ts[3];
+        return 1;
+    }
     for (uint32_t k = 0u; k < G15_UNITS; k++)
     {
         const struct g15_render_unit *ru = &gs->render[k];
@@ -4048,6 +4218,15 @@ int agxw_g15_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_
         (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     if (job == NULL || gs == NULL || generation == 0u)
         return 0;
+    uint32_t ci = generation & 15u;
+    if (gs->cp_ts_cache[ci].gen == generation)
+    {
+        if (start_out != NULL)
+            *start_out = gs->cp_ts_cache[ci].ts[0];
+        if (end_out != NULL)
+            *end_out = gs->cp_ts_cache[ci].ts[1];
+        return 1;
+    }
     for (uint32_t k = 0u; k < G15_CP_UNITS; k++)
     {
         const struct g15_compute_unit *cu = &gs->compute[k];
@@ -4119,7 +4298,7 @@ int agxw_g15_job_scrub(struct agxw_g17_job *job)
     uint64_t scrubbed_bytes = 0u;
     for (uint32_t k = 0; k < G15_UNITS; k++)
     {
-        if (gs->render[k].clean)
+        if (gs->render[k].clean && gs->render[k].last_ttb0 == 0u)
             continue;
         uint64_t tpc_bytes = gs->render[k].tpc_dirty;
         uint64_t tm_bytes = gs->render[k].tilemap_dirty;
