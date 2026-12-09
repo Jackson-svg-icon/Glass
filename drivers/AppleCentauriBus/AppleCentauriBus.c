@@ -204,7 +204,10 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
 }
 static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     DECLARE_CONST_UNICODE_STRING(name,L"FirmwareSha256");
-    /* Each FTAB is board-specific; the file found decides the ROM board word. */
+    /* Each FTAB is board-specific; authenticate inside the candidate loop so a
+     * universal multi-board Windows image carrying both j815-ftab.bin and
+     * j813-ftab.bin falls through on hash mismatch instead of failing closed on
+     * the first file that happens to exist. */
     typedef struct { PCWSTR Path; ULONG BoardId; } FTAB_PATH;
     static const FTAB_PATH j813Paths[3]={
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j815-ftab.bin",0x26},
@@ -218,38 +221,52 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
     };
     const FTAB_PATH *paths=b->Pcie.t8152?j804Paths:j813Paths;
     ULONG pathCount=b->Pcie.t8152?RTL_NUMBER_OF(j804Paths):RTL_NUMBER_OF(j813Paths);
-    WDFKEY key;ULONG length=0,type=0,i;HANDLE file=NULL;
-    IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;NTSTATUS status=STATUS_OBJECT_NAME_NOT_FOUND;
+    WDFKEY key;ULONG length=0,type=0,i;
+    NTSTATUS status,lastStatus=STATUS_OBJECT_NAME_NOT_FOUND;
     b->BoardId=b->Pcie.t8152?0x22:0x24;
     status=WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ,WDF_NO_OBJECT_ATTRIBUTES,&key);
     if(!NT_SUCCESS(status))return status;
     status=WdfRegistryQueryValue(key,&name,sizeof(b->FirmwareHash),b->FirmwareHash,&length,&type);WdfRegistryClose(key);
     if(!NT_SUCCESS(status) || type!=REG_BINARY || length!=32)return STATUS_INVALID_IMAGE_HASH;
     for(i=0;i<pathCount;i++) {
-        UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;
+        UNICODE_STRING path;OBJECT_ATTRIBUTES attributes;HANDLE file=NULL;
+        IO_STATUS_BLOCK io;FILE_STANDARD_INFORMATION info;
         RtlInitUnicodeString(&path,paths[i].Path);
         InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
         status=ZwCreateFile(&file,FILE_READ_DATA|SYNCHRONIZE,&attributes,&io,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
             FILE_OPEN,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT,NULL,0);
-        if(NT_SUCCESS(status)){b->BoardId=paths[i].BoardId;break;}
+        if(!NT_SUCCESS(status)) {
+            if(lastStatus==STATUS_OBJECT_NAME_NOT_FOUND)lastStatus=status;
+            continue;
+        }
+        status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);
+        if(NT_SUCCESS(status) && (info.EndOfFile.QuadPart<0x30 || info.EndOfFile.QuadPart>64*1024*1024))status=STATUS_INVALID_IMAGE_FORMAT;
+        if(NT_SUCCESS(status)) {
+            b->FirmwareLength=(ULONG)info.EndOfFile.QuadPart;
+            b->Firmware=ExAllocatePool2(POOL_FLAG_NON_PAGED,b->FirmwareLength,CEN_TAG);
+            if(!b->Firmware)status=STATUS_INSUFFICIENT_RESOURCES;
+            else {
+                status=ZwReadFile(file,NULL,NULL,NULL,&io,b->Firmware,b->FirmwareLength,NULL,NULL);
+                if(NT_SUCCESS(status) && io.Information!=b->FirmwareLength)status=STATUS_END_OF_FILE;
+            }
+        }
+        ZwClose(file);
+        if(NT_SUCCESS(status) && Authenticate(b,b->Firmware,b->FirmwareLength)==0) {
+            b->BoardId=paths[i].BoardId;
+            return STATUS_SUCCESS;
+        }
+        if(NT_SUCCESS(status))status=STATUS_INVALID_IMAGE_HASH;
+        if(b->Firmware){ExFreePoolWithTag(b->Firmware,CEN_TAG);b->Firmware=NULL;}
+        b->FirmwareLength=0;
+        lastStatus=status;
     }
-    if(!NT_SUCCESS(status))return status;
-    status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);
-    if(NT_SUCCESS(status) && (info.EndOfFile.QuadPart<0x30 || info.EndOfFile.QuadPart>64*1024*1024))status=STATUS_INVALID_IMAGE_FORMAT;
-    if(NT_SUCCESS(status)) {
-        b->FirmwareLength=(ULONG)info.EndOfFile.QuadPart;
-        b->Firmware=ExAllocatePool2(POOL_FLAG_NON_PAGED,b->FirmwareLength,CEN_TAG);
-        if(!b->Firmware)status=STATUS_INSUFFICIENT_RESOURCES;
-        else {status=ZwReadFile(file,NULL,NULL,NULL,&io,b->Firmware,b->FirmwareLength,NULL,NULL);
-            if(NT_SUCCESS(status) && io.Information!=b->FirmwareLength)status=STATUS_END_OF_FILE;}
-    }
-    ZwClose(file);if(NT_SUCCESS(status) && Authenticate(b,b->Firmware,b->FirmwareLength))status=STATUS_INVALID_IMAGE_HASH;
-    return status;
+    return lastStatus;
 }
-/* The Wi-Fi image names its own build: "Rev a.b.c" (e.g. "Rev 92.4.10"). Returns
- * a << 16 | b << 8 | c from the first well-formed occurrence, 0 if none. Data from
- * the image the bus just authenticated, so radios can follow the firmware's
- * command formats instead of guessing them from the chip. */
+/* The Wi-Fi image names its own build: "Rev a.b.c" (e.g. "Rev 92.4.10" or
+ * "Rev 72.129.725"). Returns (a << 16) | (min(b,255) << 8) | min(c,255) from
+ * the first well-formed occurrence, 0 if none. Minor and patch are clamped
+ * rather than rejected when > 255 so real Apple N1 builds (such as J813 25G76
+ * "Rev 72.129.725") do not fail parsing and fall back to 0. */
 static ULONG FirmwareRevision(const UCHAR *Image, ULONG Length) {
     ULONG i,j,part,value[3],digits;
     for(i=0;Image && i+8<=Length;i++) {
@@ -257,11 +274,17 @@ static ULONG FirmwareRevision(const UCHAR *Image, ULONG Length) {
         j=i+4;
         for(part=0;part<3;part++) {
             value[part]=0;digits=0;
-            while(j<Length && Image[j]>='0' && Image[j]<='9' && digits<3){value[part]=value[part]*10+(Image[j]-'0');j++;digits++;}
-            if(!digits||value[part]>255)break;
+            while(j<Length && Image[j]>='0' && Image[j]<='9' && digits<5){value[part]=value[part]*10+(Image[j]-'0');j++;digits++;}
+            if(!digits)break;
+            if(part==0 && value[0]>65535)break;
             if(part<2){if(j>=Length||Image[j]!='.')break;j++;}
+            else if(j<Length && Image[j]>='0' && Image[j]<='9')break;
         }
-        if(part==3)return value[0]<<16|value[1]<<8|value[2];
+        if(part==3) {
+            ULONG minor=value[1]>255?255:value[1];
+            ULONG patch=value[2]>255?255:value[2];
+            return (value[0]<<16)|(minor<<8)|patch;
+        }
     }
     return 0;
 }
