@@ -41,8 +41,6 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        PipeState;
     uint32_t        LastAceStatus;
     uint32_t        LastAceDataStatus;
-    uint32_t        LastPlugStatus;
-    uint32_t        LastPlugDataStatus;
     uint32_t        ReconfigCount;
     uint32_t        LastError;
 
