@@ -1918,6 +1918,12 @@ static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     }
     *link = Record->Lookup.Next;
     Adapter->AllocationShadowLookupCount--;
+    if (Record->Allocation != NULL &&
+        !Record->Allocation->Plan.primary &&
+        !Record->Allocation->DirectScanout &&
+        Record->Allocation->Plan.cpu_visible != 0u &&
+        Adapter->NonPrimaryCpuVisibleShadowCount != 0u)
+        Adapter->NonPrimaryCpuVisibleShadowCount--;
     if (Record->Page.cpu_authoritative != 0u)
         AgxwCpuAuthShadowRemoveLocked(Adapter, Record->Allocation);
     RtlZeroMemory(&Record->Lookup, sizeof(Record->Lookup));
@@ -1942,6 +1948,11 @@ static VOID AgxwMemoryShadowLookupPublishCommittedLocked(
     entry->Next = Adapter->AllocationShadowLookupBuckets[bucket];
     Adapter->AllocationShadowLookupBuckets[bucket] = entry;
     Adapter->AllocationShadowLookupCount++;
+    if (Record->Allocation != NULL &&
+        !Record->Allocation->Plan.primary &&
+        !Record->Allocation->DirectScanout &&
+        Record->Allocation->Plan.cpu_visible != 0u)
+        Adapter->NonPrimaryCpuVisibleShadowCount++;
     if (Record->Page.cpu_authoritative != 0u)
         AgxwCpuAuthShadowAddLocked(Adapter, Record->Allocation, Record->PageIndex);
 }

@@ -4296,6 +4296,9 @@ typedef struct _AGXW_ADAPTER {
     PAGXW_ALLOCATION CpuAuthShadowHead;
     ULONG CpuAuthShadowAllocCount;
     ULONG CpuAuthShadowPageCount;
+    /* Non-primary, non-scanout, CPU-visible live shadow page count (DeviceLock). */
+    ULONG NonPrimaryCpuVisibleShadowCount;
+    ULONG NonPrimaryCpuVisibleShadowPad;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4712,10 +4715,12 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8;
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
+ *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit);
  * -> 0x5c028 (+0x130) for T6000/G13S unified-windows fields (PR #76);
  * -> 0x5c040 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
- * -> 0x5c050 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c050u,
+ * -> 0x5c050 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
+ * -> 0x5c058 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c058u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&

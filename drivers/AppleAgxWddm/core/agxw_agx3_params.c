@@ -134,8 +134,10 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
                         AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                         AGXW_G17_FEATURE_RENDER_RAY_QUERY |
                         AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
+                        AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                         AGXW_G17_FEATURE_VDM_USC_INVALIDATE |
                         AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_ORDERED_PARTIAL_RENDERS |
                         AGXW_G17_FEATURE_TILE_BUFFER_48K |
                         AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |
                         AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;

@@ -147,6 +147,14 @@ typedef struct _AGXW_G17R_INFLIGHT_SLOT {
     AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
 } AGXW_G17R_INFLIGHT_SLOT;
 
+/* Per-VM FIFO inflight tracking ring capacity (64 on G15C so slow B3 compute
+ * spikes at order_head never HoL-block out-of-order render/compute retirement;
+ * G17 remains capped at AGXW_G17_JOB_MAX_INFLIGHT = 16). */
+#define AGXW_G17R_MAX_INFLIGHT 64u
+_Static_assert((AGXW_G17R_MAX_INFLIGHT & (AGXW_G17R_MAX_INFLIGHT - 1u)) == 0u &&
+               AGXW_G17R_MAX_INFLIGHT >= AGXW_G17_JOB_MAX_INFLIGHT,
+               "AGXW_G17R_MAX_INFLIGHT power-of-two capacity");
+
 typedef struct _AGXW_G17R_VM {
     uint32_t Context; /* TTBAT slot 5..62, 0 = none */
     BOOLEAN Assigned;
@@ -172,7 +180,7 @@ typedef struct _AGXW_G17R_VM {
     ULONG Ordinal;
     uint32_t FirstGeneration;
     UINT InflightFence;
-    AGXW_G17R_INFLIGHT_SLOT InflightSlots[AGXW_G17_JOB_MAX_INFLIGHT];
+    AGXW_G17R_INFLIGHT_SLOT InflightSlots[AGXW_G17R_MAX_INFLIGHT];
     uint32_t InflightHead;
     uint32_t InflightTail;
     uint32_t InflightCount;
@@ -557,7 +565,7 @@ static VOID AgxwG17rVmPushInflight(AGXW_G17R_VM *Vm, UINT Fence, uint32_t Genera
     slot->SubmitQpc = SubmitQpc;
     slot->FragQpc = FragQpc;
     slot->PrimaryWrites = PrimaryWrites;
-    Vm->InflightTail = (Vm->InflightTail + 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+    Vm->InflightTail = (Vm->InflightTail + 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
     Vm->InflightCount++;
     AgxwG17rVmSyncHead(Vm);
 }
@@ -567,14 +575,14 @@ static VOID AgxwG17rVmPopInflight(AGXW_G17R_VM *Vm)
     if (Vm->InflightCount == 0u)
         return;
     RtlZeroMemory(&Vm->InflightSlots[Vm->InflightHead], sizeof(Vm->InflightSlots[0]));
-    Vm->InflightHead = (Vm->InflightHead + 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+    Vm->InflightHead = (Vm->InflightHead + 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
     Vm->InflightCount--;
     AgxwG17rVmSyncHead(Vm);
 }
 
 static BOOLEAN AgxwG17rVmHasPrimaryWrites(const AGXW_G17R_VM *Vm)
 {
-    for (uint32_t i = 0u; i < AGXW_G17_JOB_MAX_INFLIGHT; i++)
+    for (uint32_t i = 0u; i < AGXW_G17R_MAX_INFLIGHT; i++)
         if (Vm->InflightSlots[i].PrimaryWrites != NULL)
             return TRUE;
     return FALSE;
@@ -584,7 +592,7 @@ static BOOLEAN AgxwG17rVmHasStandardPrimaryInflight(const AGXW_G17R_VM *Vm)
 {
     for (uint32_t i = 0u; i < Vm->InflightCount; i++)
     {
-        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17R_MAX_INFLIGHT - 1u);
         if (AgxwPrimaryWritesHasStandardPrimary(Vm->InflightSlots[idx].PrimaryWrites))
             return TRUE;
     }
@@ -595,7 +603,7 @@ static BOOLEAN AgxwG17rVmHasTimestampInflight(const AGXW_G17R_VM *Vm)
 {
     for (uint32_t i = 0u; i < Vm->InflightCount; i++)
     {
-        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17R_MAX_INFLIGHT - 1u);
         if (Vm->InflightSlots[idx].HasTs)
             return TRUE;
     }
@@ -4255,7 +4263,7 @@ static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag)
             snap.vm_inflight_count = ovm->InflightCount;
             for (uint32_t k = 0u; k < ovm->InflightCount && k < AGXW_G17_JOB_MAX_INFLIGHT; k++)
             {
-                const uint32_t idx = (ovm->InflightHead + k) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+                const uint32_t idx = (ovm->InflightHead + k) & (AGXW_G17R_MAX_INFLIGHT - 1u);
                 snap.inflight_gen[k] = ovm->InflightSlots[idx].Generation;
                 snap.inflight_fence[k] = ovm->InflightSlots[idx].Fence;
                 snap.inflight_tslot[k] = ovm->InflightSlots[idx].Compute ? 1u : 0u;
@@ -4362,7 +4370,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
-        for (ULONG k = 0; k < AGXW_G17_JOB_MAX_INFLIGHT; k++)
+        for (ULONG k = 0; k < AGXW_G17R_MAX_INFLIGHT; k++)
             AgxwPrimaryWritesQuarantineLocked(St->Adapter,
                                               &St->Vm[v].InflightSlots[k].PrimaryWrites);
         RtlZeroMemory(St->Vm[v].InflightSlots, sizeof(St->Vm[v].InflightSlots));
@@ -4674,7 +4682,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
     {
         if (!DropAll && v != FaultSlot)
             continue;
-        for (ULONG k = 0; k < AGXW_G17_JOB_MAX_INFLIGHT; k++)
+        for (ULONG k = 0; k < AGXW_G17R_MAX_INFLIGHT; k++)
             AgxwPrimaryWritesCancelLocked(St->Adapter,
                                           &St->Vm[v].InflightSlots[k].PrimaryWrites);
         RtlZeroMemory(St->Vm[v].InflightSlots, sizeof(St->Vm[v].InflightSlots));
@@ -5432,7 +5440,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     (VOID)InterlockedExchange64(&St->LastWorkTime, (LONG64)KeQueryInterruptTime());
     prepStart = KeQueryPerformanceCounter(&prepFreq);
     if (St->Boot != NULL && St->Boot->config.is_g15c && Header != NULL)
-        agxw_g15_job_set_barriers(Vm->Job, Fence, Header->vdm_barrier, Header->cdm_barrier);
+        agxw_g15_job_set_barriers_ctx(Vm->Job, Fence, ContextId, Header->vdm_barrier,
+                                      Header->cdm_barrier);
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -5478,8 +5487,8 @@ completed:
         {
             struct ntasi_kmd_uapi_cmd_compute cc;
             const uint32_t pushedIdx =
-                (Vm->InflightTail + AGXW_G17_JOB_MAX_INFLIGHT - 1u) &
-                (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+                (Vm->InflightTail + AGXW_G17R_MAX_INFLIGHT - 1u) &
+                (AGXW_G17R_MAX_INFLIGHT - 1u);
             AGXW_G17R_INFLIGHT_SLOT *pslot = &Vm->InflightSlots[pushedIdx];
             uint32_t tsRaw[4] = {0u, 0u, 0u, 0u};
             RtlCopyMemory(&cc, Payload, sizeof(cc));
@@ -5502,8 +5511,8 @@ completed:
         else if (!compute && Payload != NULL && Bytes >= 0xf0u)
         {
             const uint32_t pushedIdx =
-                (Vm->InflightTail + AGXW_G17_JOB_MAX_INFLIGHT - 1u) &
-                (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+                (Vm->InflightTail + AGXW_G17R_MAX_INFLIGHT - 1u) &
+                (AGXW_G17R_MAX_INFLIGHT - 1u);
             AGXW_G17R_INFLIGHT_SLOT *pslot = &Vm->InflightSlots[pushedIdx];
             uint32_t tsRaw[8] = {0u};
             RtlCopyMemory(tsRaw, (const uint8_t *)Payload + 0xd0u, sizeof(tsRaw));
@@ -5718,7 +5727,7 @@ BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter)
         const AGXW_G17R_VM *vm = &st->Vm[s];
         for (uint32_t k = 0u; k < vm->InflightCount; k++)
         {
-            const uint32_t idx = (vm->InflightHead + k) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+            const uint32_t idx = (vm->InflightHead + k) & (AGXW_G17R_MAX_INFLIGHT - 1u);
             if (vm->InflightSlots[idx].IsLongCompute)
                 return TRUE;
         }
@@ -6305,7 +6314,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->Job != NULL &&
                          !vm->JobBroken && !vm->Stale && !vm->Redirected &&
                          vm->InflightCount > 0u &&
-                         vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
+                         vm->InflightCount < ((st->Boot != NULL && st->Boot->config.is_g15c)
+                                                  ? AGXW_G17R_MAX_INFLIGHT
+                                                  : AGXW_G17_JOB_MAX_INFLIGHT) &&
                          !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
                          !(pc->Compute &&
@@ -6330,7 +6341,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->PendingCount == 0u &&
                          vm->Job != NULL &&
                          !vm->JobBroken && !vm->Stale && !vm->Redirected &&
-                         vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
+                         vm->InflightCount < ((st->Boot != NULL && st->Boot->config.is_g15c)
+                                                  ? AGXW_G17R_MAX_INFLIGHT
+                                                  : AGXW_G17_JOB_MAX_INFLIGHT) &&
                          !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
                          !(pc->Compute &&
@@ -6921,7 +6934,9 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         St->ActiveSlot != Slot || AgxwG17rVmHasStandardPrimaryInflight(vm))
         return 0;
     while (St->PendingCount != 0u && vm->InflightCount > 0u &&
-           vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT)
+           vm->InflightCount < ((St->Boot != NULL && St->Boot->config.is_g15c)
+                                    ? AGXW_G17R_MAX_INFLIGHT
+                                    : AGXW_G17_JOB_MAX_INFLIGHT))
     {
         AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[St->PendingHead];
         AGXW_PRIMARY_WRITE_SET *primaryWrites;
@@ -7116,9 +7131,9 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         if ((wasDraw || wasCompute) && result == AGXW_G17_JOB_SERVICE_PENDING &&
             agxw_g17_job_needs_settle(vm->Job) != 0)
         {
-            for (ULONG settle = 0u; settle < 10u; settle++)
+            for (ULONG settle = 0u; settle < 4u; settle++)
             {
-                KeStallExecutionProcessor(5u);
+                KeStallExecutionProcessor(3u);
                 result = agxw_g17_job_service(vm->Job, &tag);
                 if (result != AGXW_G17_JOB_SERVICE_PENDING)
                 {
@@ -7369,7 +7384,9 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
     }
     while (vm->Pending != NULL && vm->PendingCount != 0u &&
            (!vm->Inflight ||
-            (vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
+            (vm->InflightCount < ((St->Boot != NULL && St->Boot->config.is_g15c)
+                                      ? AGXW_G17R_MAX_INFLIGHT
+                                      : AGXW_G17_JOB_MAX_INFLIGHT) &&
              !AgxwPrimaryWritesHasStandardPrimary(vm->Pending[vm->PendingHead].PrimaryWrites) &&
              vm->Pending[vm->PendingHead].PrepPrimaryWrites == NULL &&
              !AgxwG17rVmHasStandardPrimaryInflight(vm) &&

@@ -3029,6 +3029,7 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
 
     if (Adapter == NULL || GpuVa == 0u || Length == 0u ||
         !AgxwG17RenderHasLiveShadowSlabs(Adapter) ||
+        Adapter->NonPrimaryCpuVisibleShadowCount == 0u ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
     if (Length > UINT64_MAX - GpuVa)
@@ -3102,7 +3103,7 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
     return STATUS_SUCCESS;
 }
 
-#define AGXW_CDM_WALK_CHUNK_BYTES 1024u
+#define AGXW_CDM_WALK_CHUNK_BYTES 2048u
 
 static BOOLEAN AgxwReadVmU32PhysicalLocked(
     PAGXW_ADAPTER Adapter,
@@ -3183,6 +3184,7 @@ NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
     if (Adapter == NULL || BaseVa == 0u || EndVa <= BaseVa ||
         !AgxwG17RenderHasLiveShadowSlabs(Adapter) ||
         Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->NonPrimaryCpuVisibleShadowCount == 0u ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
     len = EndVa - BaseVa;

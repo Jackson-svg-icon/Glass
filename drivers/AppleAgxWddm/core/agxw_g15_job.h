@@ -53,6 +53,9 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
 
 void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
                                uint16_t vdm_barrier, uint16_t cdm_barrier);
+void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
+                                   uint32_t context_id,
+                                   uint16_t vdm_barrier, uint16_t cdm_barrier);
 
 int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag);
 int agxw_g15_job_recover(struct agxw_g17_job *job);

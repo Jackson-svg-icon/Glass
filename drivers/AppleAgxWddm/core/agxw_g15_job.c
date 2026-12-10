@@ -41,8 +41,9 @@
 
 #define G15_QUEUE_CAP 256u
 #define G15_UNITS 4u     /* Depth-4 hardware render pipelining (shared PB + UMA) */
-#define G15_CP_UNITS 12u /* Depth-12 hardware compute pipelining (4 + 12 = 16 = AGXW_G17_JOB_MAX_INFLIGHT) */
-#define G15_TOTAL_INFLIGHT (G15_UNITS + G15_CP_UNITS)
+#define G15_CP_UNITS 12u /* Depth-12 hardware compute pipelining */
+#define G15_ORDER_RING 64u /* Decoupled FIFO retirement ring (eliminates B3 HoL blocking) */
+#define G15_TOTAL_INFLIGHT G15_ORDER_RING
 #define G15_RENDER_WAIT_UUID 0x3d420u
 #define G15_ACTIVE_CORES 40u
 #define G15_UMA_BASE_SEEDS 8192u
@@ -63,7 +64,7 @@
  * 40,040 UMA pages out of the 110,592-page compute UMA pool (108 x 4 MiB), so
  * at most 2 concurrent RT kicks (80,080 pages) fit without exhausting the pool. */
 #define G15_RT_COMPUTE_MAX_PIPELINE 2u
-_Static_assert(G15_TOTAL_INFLIGHT <= AGXW_G17_JOB_MAX_INFLIGHT, "mixed inflight fits WDDM ring");
+_Static_assert(G15_ORDER_RING == 64u, "G15 order ring matches AGXW_G17R_MAX_INFLIGHT");
 
 /* Shared PB configuration: 96 MiB heap = 768 blocks of 128 KiB (4 x 32 KiB pages),
  * managed by one single parameter_id=0 PB manager across all pipelined render slots
@@ -295,7 +296,8 @@ struct g15_compute_unit {
     uint64_t last_ttb0;
     uint8_t scrubbed;
     uint8_t was_rt;
-    uint8_t pad_cu[2];
+    uint8_t preempt_dirty;
+    uint8_t pad_cu;
 };
 
 struct g15_inflight_compute {
@@ -471,17 +473,32 @@ struct agxw_g15_job_state {
         uint32_t gen;
         uint32_t pad;
         uint64_t ts[4];
-    } r_ts_cache[16];
+    } r_ts_cache[64];
     struct {
         uint32_t gen;
         uint32_t pad;
         uint64_t ts[2];
-    } cp_ts_cache[16];
+    } cp_ts_cache[64];
     uint32_t inflight_rt_compute;
     uint32_t inflight_rt_render;
     uint32_t inflight_cp_stamp;
     uint64_t inflight_uma_target;
     uint32_t inflight_cp_head;
+
+    /* Per-context exact prior_vdm/prior_cdm ordinal lookup (maps context command
+     * ordinals to exact VM draw_ordinal / compute_ordinal so prior != 0 avoids
+     * false cross-engine BarrierType::Hold stalls on unrelated previous submits). */
+    struct {
+        uint64_t vm_ttb0;
+        uint32_t ctx_id;
+        uint32_t pad;
+        uint64_t vdm_submitted;
+        uint64_t cdm_submitted;
+        uint32_t vdm_ring[64];
+        uint32_t cdm_ring[64];
+    } ctx_ords[8];
+    uint32_t cur_ctx_id;
+    uint32_t ctx_ord_evict;
 
     /* Per-submit barrier tracking for exact Compute <-> Render & Render <-> Render overlap */
     uint32_t cur_submit_fence;
@@ -1316,12 +1333,60 @@ static int compute_payload_is_rt(const void *payload, size_t bytes)
     return 0;
 }
 
-static uint32_t g15_resolve_barrier_ord(uint16_t bar, uint64_t prior, uint32_t base_ord,
-                                        const uint32_t *sub_ords, uint32_t sub_count,
-                                        uint32_t latest_ord)
+static int g15_find_ctx_ord_idx(struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
+                                uint32_t ctx_id, int create)
+{
+    if (gs == NULL || vm_ttb0 == 0u || ctx_id == 0u)
+        return -1;
+    for (int i = 0; i < 8; i++)
+    {
+        if (gs->ctx_ords[i].ctx_id == ctx_id && gs->ctx_ords[i].vm_ttb0 == vm_ttb0)
+            return i;
+    }
+    if (!create)
+        return -1;
+    for (int i = 0; i < 8; i++)
+    {
+        if (gs->ctx_ords[i].ctx_id == 0u)
+        {
+            memset(&gs->ctx_ords[i], 0, sizeof(gs->ctx_ords[i]));
+            gs->ctx_ords[i].vm_ttb0 = vm_ttb0;
+            gs->ctx_ords[i].ctx_id = ctx_id;
+            return i;
+        }
+    }
+    int slot = (int)(gs->ctx_ord_evict++ & 7u);
+    memset(&gs->ctx_ords[slot], 0, sizeof(gs->ctx_ords[slot]));
+    gs->ctx_ords[slot].vm_ttb0 = vm_ttb0;
+    gs->ctx_ords[slot].ctx_id = ctx_id;
+    return slot;
+}
+
+static uint32_t g15_resolve_barrier_ord(struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
+                                        int is_cdm, uint16_t bar, uint64_t prior,
+                                        uint32_t base_ord, const uint32_t *sub_ords,
+                                        uint32_t sub_count, uint32_t latest_ord)
 {
     if (bar == 0xffffu)
-        return prior != 0u ? base_ord : 0u;
+    {
+        if (prior == 0u)
+            return 0u;
+        int idx = g15_find_ctx_ord_idx(gs, vm_ttb0, gs->cur_ctx_id, 0);
+        if (idx >= 0)
+        {
+            uint64_t sub = is_cdm ? gs->ctx_ords[idx].cdm_submitted
+                                  : gs->ctx_ords[idx].vdm_submitted;
+            const uint32_t *ring = is_cdm ? gs->ctx_ords[idx].cdm_ring
+                                          : gs->ctx_ords[idx].vdm_ring;
+            if (sub != 0u && prior <= sub)
+            {
+                if (sub - prior < 64u)
+                    return ring[(uint32_t)(prior & 63u)];
+                return ring[(uint32_t)((sub - 63u) & 63u)];
+            }
+        }
+        return base_ord;
+    }
     if (bar == 0u)
         return base_ord;
     if ((uint32_t)bar <= sub_count && (uint32_t)bar <= 128u)
@@ -1332,6 +1397,7 @@ static uint32_t g15_resolve_barrier_ord(uint16_t bar, uint64_t prior, uint32_t b
 static void g15_reset_barrier_tracking(struct agxw_g15_job_state *gs)
 {
     gs->cur_submit_fence = 0u;
+    gs->cur_ctx_id = 0u;
     gs->submit_base_fs_ord = gs->draw_ordinal;
     gs->submit_base_cp_ord = gs->compute_ordinal;
     gs->submit_vdm_count = 0u;
@@ -1344,8 +1410,9 @@ static void g15_reset_barrier_tracking(struct agxw_g15_job_state *gs)
     gs->have_explicit_barriers = 0u;
 }
 
-void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
-                               uint16_t vdm_barrier, uint16_t cdm_barrier)
+void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
+                                   uint32_t context_id,
+                                   uint16_t vdm_barrier, uint16_t cdm_barrier)
 {
     struct agxw_g15_job_state *gs =
         (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
@@ -1359,9 +1426,16 @@ void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
         gs->submit_vdm_count = 0u;
         gs->submit_cdm_count = 0u;
     }
+    gs->cur_ctx_id = context_id;
     gs->pending_vdm_barrier = vdm_barrier;
     gs->pending_cdm_barrier = cdm_barrier;
     gs->have_explicit_barriers = 1u;
+}
+
+void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
+                               uint16_t vdm_barrier, uint16_t cdm_barrier)
+{
+    agxw_g15_job_set_barriers_ctx(job, submit_fence, 0u, vdm_barrier, cdm_barrier);
 }
 
 static int render_payload_is_rt(const void *payload, size_t bytes)
@@ -2129,6 +2203,7 @@ static void scrub_compute_unit(struct g15_compute_unit *cu)
     memset(cu->ctx_store.memory.cpu, 0, 0x80000u);
     /* Linux g15/slots.rs:80,134: T6031 4-cluster preemption buffer is 0x10000 (64 KiB) filled with 0xcc. */
     memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
+    cu->preempt_dirty = 0u;
     cu->scrubbed = 1u;
 }
 
@@ -3110,12 +3185,12 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     }
     if (pipelined && explicit_bar)
     {
-        uint32_t want_cp = g15_resolve_barrier_ord(cdm_bar, cmd.prior_cdm, gs->submit_base_cp_ord,
-                                                   gs->submit_cdm_ords, gs->submit_cdm_count,
-                                                   gs->compute_ordinal);
-        uint32_t want_fs = g15_resolve_barrier_ord(vdm_bar, cmd.prior_vdm, gs->submit_base_fs_ord,
-                                                   gs->submit_vdm_ords, gs->submit_vdm_count,
-                                                   gs->draw_ordinal);
+        uint32_t want_cp = g15_resolve_barrier_ord(gs, job->vm_ttb[0], 1, cdm_bar, cmd.prior_cdm,
+                                                   gs->submit_base_cp_ord, gs->submit_cdm_ords,
+                                                   gs->submit_cdm_count, gs->compute_ordinal);
+        uint32_t want_fs = g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0, vdm_bar, cmd.prior_vdm,
+                                                   gs->submit_base_fs_ord, gs->submit_vdm_ords,
+                                                   gs->submit_vdm_count, gs->draw_ordinal);
         if (want_cp > gs->ta_waited_cp_ord && gs->cp_inflight_count > 0u)
         {
             uint32_t cp_wait_stamp = stamp_of(want_cp);
@@ -3249,6 +3324,16 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     gs->draw_ordinal = next_draw;
     if (gs->submit_vdm_count < 128u)
         gs->submit_vdm_ords[gs->submit_vdm_count++] = next_draw;
+    if (gs->cur_ctx_id != 0u)
+    {
+        int cidx = g15_find_ctx_ord_idx(gs, job->vm_ttb[0], gs->cur_ctx_id, 1);
+        if (cidx >= 0)
+        {
+            gs->ctx_ords[cidx].vdm_submitted++;
+            gs->ctx_ords[cidx].vdm_ring[(uint32_t)(gs->ctx_ords[cidx].vdm_submitted & 63u)] =
+                next_draw;
+        }
+    }
     ru->last_gen = next_draw;
     gs->q_ta.head = ta_head;
     gs->q_fs.head = fs_head;
@@ -3378,9 +3463,15 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     {
         memset(cu->its.mem.cpu, 0, 16u);
         memset(cu->aux.memory.cpu, 0, 0x4000u);
-        memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
+        if (cu->preempt_dirty != 0u)
+        {
+            memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
+            cu->preempt_dirty = 0u;
+        }
     }
     cu->was_rt = (uint8_t)is_rt_cmd;
+    if (is_rt_cmd)
+        cu->preempt_dirty = 1u;
     encode_compute_work(bs, gs, cu, &cmd, &rt, job->context, next_ord, target);
     memcpy(cu->work.mem.cpu, gs->scratch_cp_work, CP_WORK_COPY_BYTES);
 
@@ -3391,9 +3482,9 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
         gs->cp_waited_fs_ord = gs->draw_ordinal;
     if (pipelined && explicit_bar)
     {
-        uint32_t want_fs = g15_resolve_barrier_ord(vdm_bar, cmd.prior_vdm, gs->submit_base_fs_ord,
-                                                   gs->submit_vdm_ords, gs->submit_vdm_count,
-                                                   gs->draw_ordinal);
+        uint32_t want_fs = g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0, vdm_bar, cmd.prior_vdm,
+                                                   gs->submit_base_fs_ord, gs->submit_vdm_ords,
+                                                   gs->submit_vdm_count, gs->draw_ordinal);
         if (want_fs > gs->cp_waited_fs_ord && gs->inflight_count > 0u)
         {
             uint32_t fs_wait_stamp = stamp_of(want_fs);
@@ -3470,6 +3561,16 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     gs->compute_ordinal = next_ord;
     if (gs->submit_cdm_count < 128u)
         gs->submit_cdm_ords[gs->submit_cdm_count++] = next_ord;
+    if (gs->cur_ctx_id != 0u)
+    {
+        int cidx = g15_find_ctx_ord_idx(gs, job->vm_ttb[0], gs->cur_ctx_id, 1);
+        if (cidx >= 0)
+        {
+            gs->ctx_ords[cidx].cdm_submitted++;
+            gs->ctx_ords[cidx].cdm_ring[(uint32_t)(gs->ctx_ords[cidx].cdm_submitted & 63u)] =
+                next_ord;
+        }
+    }
     gs->q_cp.head = cp_head;
     gs->q_cp.target_stamp = target;
     gs->cp_inflight_count++;
@@ -3568,19 +3669,26 @@ static void g15_retire_ready_engines(struct agxw_g17_job *job, struct agxw_g15_j
     while (gs->cp_inflight_count > 0u && compute_receipt_complete(job, gs))
     {
         struct g15_inflight_compute done = gs->cp_inflight[gs->cp_inflight_head];
-        const struct g15_compute_unit *cu = &gs->compute[done.unit];
-        uint32_t ci = done.generation & 15u;
+        struct g15_compute_unit *cu = &gs->compute[done.unit];
+        uint32_t ci = done.generation & 63u;
         gs->cp_ts_cache[ci].gen = done.generation;
         if (cu->its.mem.cpu != NULL)
         {
             const uint8_t *its = (const uint8_t *)cu->its.mem.cpu;
-            gs->cp_ts_cache[ci].ts[0] = get64_unaligned_v(its, 0u);
-            gs->cp_ts_cache[ci].ts[1] = get64_unaligned_v(its, 8u);
+            uint64_t t0 = get64_unaligned_v(its, 0u);
+            uint64_t t1 = get64_unaligned_v(its, 8u);
+            gs->cp_ts_cache[ci].ts[0] = t0;
+            gs->cp_ts_cache[ci].ts[1] = t1;
+            /* Sub-millisecond non-RT compute kicks (<24000 ticks @ 24 MHz) are never
+             * time-sliced by AGX firmware; skip 64 KiB WC preempt re-fill on reuse. */
+            if (done.is_rt != 0u || t0 == 0u || t1 <= t0 || (t1 - t0) >= 24000u)
+                cu->preempt_dirty = 1u;
         }
         else
         {
             gs->cp_ts_cache[ci].ts[0] = 0u;
             gs->cp_ts_cache[ci].ts[1] = 0u;
+            cu->preempt_dirty = 1u;
         }
         job->compute_generation = done.generation;
         job->compute_retired++;
@@ -3603,7 +3711,7 @@ static void g15_retire_ready_engines(struct agxw_g17_job *job, struct agxw_g15_j
     {
         struct g15_inflight_render done = gs->inflight[gs->inflight_head];
         const struct g15_render_unit *ru = &gs->render[done.unit];
-        uint32_t ri = done.generation & 15u;
+        uint32_t ri = done.generation & 63u;
         gs->r_ts_cache[ri].gen = done.generation;
         if (ru->scene.mem.cpu != NULL)
         {
@@ -4149,16 +4257,19 @@ int agxw_g15_job_needs_settle(const struct agxw_g17_job *job)
         return 0;
     if (gs->order_done[gs->order_head] != 0u)
         return 1;
-    if (gs->cp_inflight_count > 0u)
+    if (gs->order_is_compute[gs->order_head] != 0u)
     {
-        const struct g15_inflight_compute *slot = &gs->cp_inflight[gs->cp_inflight_head];
-        if (stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), slot->cp_stamp,
-                          gs->q_cp.target_stamp) ||
-            stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u),
-                          slot->cp_stamp, gs->q_cp.target_stamp))
-            return 1;
+        if (gs->cp_inflight_count > 0u)
+        {
+            const struct g15_inflight_compute *slot = &gs->cp_inflight[gs->cp_inflight_head];
+            if (stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), slot->cp_stamp,
+                              gs->q_cp.target_stamp) ||
+                stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u),
+                              slot->cp_stamp, gs->q_cp.target_stamp))
+                return 1;
+        }
     }
-    if (gs->inflight_count > 0u)
+    else if (gs->inflight_count > 0u)
     {
         const struct g15_inflight_render *slot = &gs->inflight[gs->inflight_head];
         if (stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), slot->fs_stamp,
@@ -4178,7 +4289,7 @@ int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
         (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     if (job == NULL || gs == NULL || generation == 0u)
         return 0;
-    uint32_t ri = generation & 15u;
+    uint32_t ri = generation & 63u;
     if (gs->r_ts_cache[ri].gen == generation)
     {
         if (ta_start != NULL)
@@ -4218,7 +4329,7 @@ int agxw_g15_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_
         (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     if (job == NULL || gs == NULL || generation == 0u)
         return 0;
-    uint32_t ci = generation & 15u;
+    uint32_t ci = generation & 63u;
     if (gs->cp_ts_cache[ci].gen == generation)
     {
         if (start_out != NULL)
