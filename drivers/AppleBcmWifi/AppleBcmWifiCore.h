@@ -2603,4 +2603,25 @@ int AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
                                         uint32_t CommandStatus,
                                         int ApertureAnswered);
 
+/*
+ * Broadcom "country" iovar wire format (brcmfmac fwil_types.h:1036,
+ * struct brcmf_fil_country_le, 12 bytes). Every Apple Silicon DTS sets
+ * brcm,ccode-map-trivial, meaning ISO-3166 alpha-2 maps directly to
+ * country_abbrev == ccode with rev = 0 (falling back to rev = -1 if firmware
+ * requests default revision selection).
+ */
+#define APPLE_BCM_WIFI_COUNTRY_BUF_SZ 4u
+#define APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES 12u
+
+struct apple_bcm_wifi_country {
+    char country_abbrev[APPLE_BCM_WIFI_COUNTRY_BUF_SZ];
+    int32_t rev;
+    char ccode[APPLE_BCM_WIFI_COUNTRY_BUF_SZ];
+};
+
+int AppleBcmWifiBuildCountrySetOp(struct apple_bcm_wifi_iovar_op *Op,
+                                  const char Alpha2[2], int32_t Rev);
+int AppleBcmWifiParseCountryReply(const uint8_t *Buffer, size_t Length,
+                                  struct apple_bcm_wifi_country *Out);
+
 #endif

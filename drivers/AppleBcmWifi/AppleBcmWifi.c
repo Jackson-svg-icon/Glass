@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmWifi.h"
+#include "../AppleWifiCommon/WifiCountryWin.h"
 
 #include <string.h>
 
@@ -132,6 +133,66 @@ AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
         return FALSE;
     }
     return TRUE;
+}
+
+static BOOLEAN
+AppleBcmWifiResolveInitialCountry(WDFDEVICE Device, char Alpha2Out[2],
+                                  enum apple_wifi_country_source *SourceOut,
+                                  BOOLEAN *PinnedOut)
+{
+    DECLARE_CONST_UNICODE_STRING(countryName, APPLE_BCM_WIFI_REG_COUNTRY);
+    WDFKEY key = NULL;
+    BOOLEAN present = FALSE;
+
+    if (SourceOut != NULL)
+        *SourceOut = APPLE_WIFI_COUNTRY_SRC_NONE;
+    if (PinnedOut != NULL)
+        *PinnedOut = FALSE;
+
+    /* 1. Explicit per-device WifiCountry override (REG_SZ or REG_BINARY). */
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE,
+                                            KEY_READ, WDF_NO_OBJECT_ATTRIBUTES,
+                                            &key))) {
+        BOOLEAN ok = AppleWifiWinQueryCountryValue(key, &countryName, Alpha2Out,
+                                                   &present);
+        WdfRegistryClose(key);
+        if (ok) {
+            if (SourceOut != NULL)
+                *SourceOut = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
+            if (PinnedOut != NULL)
+                *PinnedOut = TRUE;
+            return TRUE;
+        }
+        if (present) {
+            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                     "device WifiCountry registry value is invalid; ignoring "
+                     "and falling back to Windows region / 802.11d\n");
+        }
+    }
+
+    /* 2. Explicit service Parameters WifiCountry override (alongside
+     *    ProvisionedMacAddress). */
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        BOOLEAN ok = AppleWifiWinQueryCountryValue(key, &countryName, Alpha2Out,
+                                                   &present);
+        WdfRegistryClose(key);
+        if (ok) {
+            if (SourceOut != NULL)
+                *SourceOut = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
+            if (PinnedOut != NULL)
+                *PinnedOut = TRUE;
+            return TRUE;
+        }
+        if (present) {
+            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                     "service WifiCountry registry value is invalid; ignoring "
+                     "and falling back to Windows region / 802.11d\n");
+        }
+    }
+
+    /* 3. Windows system Geo (Name / Nation) or LocaleName region subtag. */
+    return AppleWifiWinReadSystemCountry(Alpha2Out, SourceOut);
 }
 
 /* ==========================================================================
@@ -521,6 +582,28 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "(0x%08lx)\n",
                 status);
     }
+    {
+        DECLARE_CONST_UNICODE_STRING(countryVal, L"ActiveCountry");
+        DECLARE_CONST_UNICODE_STRING(sourceVal, L"ActiveCountrySource");
+        DECLARE_CONST_UNICODE_STRING(revVal, L"ActiveCountryRev");
+        WCHAR countryStr[3];
+
+        if (Context->ActiveCountryValid) {
+            countryStr[0] = (WCHAR)(UCHAR)Context->ActiveCountry[0];
+            countryStr[1] = (WCHAR)(UCHAR)Context->ActiveCountry[1];
+            countryStr[2] = L'\0';
+        } else {
+            countryStr[0] = L'X';
+            countryStr[1] = L'Z';
+            countryStr[2] = L'\0';
+        }
+        (VOID)WdfRegistryAssignValue(key, &countryVal, REG_SZ,
+                                     sizeof(countryStr), countryStr);
+        (VOID)WdfRegistryAssignULong(key, &sourceVal,
+                                     (ULONG)Context->ActiveCountrySource);
+        (VOID)WdfRegistryAssignULong(key, &revVal,
+                                     (ULONG)Context->ActiveCountryRev);
+    }
 
     /*
      * ==================================================================
@@ -611,6 +694,42 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         if (rawHandle != NULL)
             (VOID)ZwFlushKey(rawHandle);
     }
+    WdfRegistryClose(key);
+}
+
+VOID
+AppleBcmWifiPublishCountryState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    DECLARE_CONST_UNICODE_STRING(countryVal, L"ActiveCountry");
+    DECLARE_CONST_UNICODE_STRING(sourceVal, L"ActiveCountrySource");
+    DECLARE_CONST_UNICODE_STRING(revVal, L"ActiveCountryRev");
+    WDFKEY key = NULL;
+    WCHAR countryStr[3];
+
+    if (Context == NULL || Context->Device == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
+                                             PLUGPLAY_REGKEY_DRIVER,
+                                             KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+
+    if (Context->ActiveCountryValid) {
+        countryStr[0] = (WCHAR)(UCHAR)Context->ActiveCountry[0];
+        countryStr[1] = (WCHAR)(UCHAR)Context->ActiveCountry[1];
+        countryStr[2] = L'\0';
+    } else {
+        countryStr[0] = L'X';
+        countryStr[1] = L'Z';
+        countryStr[2] = L'\0';
+    }
+    (VOID)WdfRegistryAssignValue(key, &countryVal, REG_SZ,
+                                 sizeof(countryStr), countryStr);
+    (VOID)WdfRegistryAssignULong(key, &sourceVal,
+                                 (ULONG)Context->ActiveCountrySource);
+    (VOID)WdfRegistryAssignULong(key, &revVal,
+                                 (ULONG)Context->ActiveCountryRev);
     WdfRegistryClose(key);
 }
 
@@ -2700,7 +2819,72 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * proven, and a devnode with no published bands is diagnosable from
      * the v50 record where a failed start is not.
      */
-    AppleBcmWifiWdiPublishRadioCapabilities(Context);
+    /*
+     * APPLY INTERNATIONAL REGULATORY COUNTRY BEFORE CAPABILITY PUBLICATION.
+     *
+     * Apple board NVRAM leaves firmware at ccode=XZ/0 (worldwide safe floor)
+     * after clmload. Resolve country from:
+     *   1. Explicit WifiCountry (device or service Parameters key, pinned)
+     *   2. Windows system Geo (Name / Nation) or LocaleName (unpinned, may be
+     *      refined by 802.11d beacon consensus after scans)
+     *   3. Firmware default XZ + 802.11d beacon adoption
+     *
+     * When unpinned, snapshot the chip-measured world/XZ chanspecs first so
+     * WiFiCx's static channel-to-frequency map keeps international channels
+     * (e.g. EU ch 12-13) usable if 802.11d changes the firmware country later.
+     * Non-fatal: a refused country leaves firmware's existing CLM table intact.
+     */
+    {
+        struct apple_bcm_wifi_country fwCountry;
+        struct apple_bcm_wifi_radio_caps *baselineCaps = NULL;
+        char desiredCountry[2] = { 0, 0 };
+        enum apple_wifi_country_source countrySource =
+            APPLE_WIFI_COUNTRY_SRC_NONE;
+        BOOLEAN countryPinned = FALSE;
+
+        if (NT_SUCCESS(AppleBcmWifiHwGetCountry(Context, &fwCountry))) {
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                     "initial firmware country: abbrev=%.3s ccode=%.3s rev=%ld\n",
+                     fwCountry.country_abbrev, fwCountry.ccode,
+                     (long)fwCountry.rev);
+            if (AppleWifiCountryIsValid(fwCountry.country_abbrev)) {
+                Context->ActiveCountry[0] = fwCountry.country_abbrev[0];
+                Context->ActiveCountry[1] = fwCountry.country_abbrev[1];
+                Context->ActiveCountryValid = TRUE;
+                Context->ActiveCountrySource = APPLE_WIFI_COUNTRY_SRC_FIRMWARE;
+                Context->ActiveCountryRev = fwCountry.rev;
+            }
+        }
+
+        if (AppleBcmWifiResolveInitialCountry(Context->Device, desiredCountry,
+                                              &countrySource, &countryPinned)) {
+            Context->CountryPinned = countryPinned;
+            if (!countryPinned) {
+                baselineCaps = (struct apple_bcm_wifi_radio_caps *)
+                    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*baselineCaps),
+                                    APPLE_BCM_WIFI_POOL_TAG);
+                if (baselineCaps != NULL &&
+                    !NT_SUCCESS(AppleBcmWifiHwQueryRadioCapabilities(
+                        Context, baselineCaps))) {
+                    ExFreePoolWithTag(baselineCaps, APPLE_BCM_WIFI_POOL_TAG);
+                    baselineCaps = NULL;
+                }
+            }
+            if (NT_SUCCESS(AppleBcmWifiHwSetCountry(Context, desiredCountry))) {
+                Context->ActiveCountrySource = countrySource;
+            }
+        } else {
+            WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
+                     "no WifiCountry or Windows Geo resolved; starting in "
+                     "firmware world domain (802.11d auto-adoption enabled)\n");
+        }
+
+        AppleBcmWifiWdiPublishRadioCapabilitiesWithBaseline(Context,
+                                                            baselineCaps);
+        if (baselineCaps != NULL) {
+            ExFreePoolWithTag(baselineCaps, APPLE_BCM_WIFI_POOL_TAG);
+        }
+    }
 
     Context->FirmwareReady = TRUE;
     return STATUS_SUCCESS;
