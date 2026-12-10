@@ -11,6 +11,7 @@
 #include <ntddk.h>
 #include <pepfx.h>
 #include <wdmsec.h>
+#include <intrin.h>
 #include <stdint.h>
 
 #include "AppleAdtCore.h"
@@ -132,8 +133,14 @@ DetectSocProfileFromAdt(VOID)
     PHYSICAL_ADDRESS pa;
     const uint8_t *adt;
     uint32_t chipId;
+#if defined(_M_ARM64)
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+#else
+    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
+#endif
 
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    pa.QuadPart = (LONGLONG)adtPa;
     adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
     if (adt == NULL)
         return NULL;

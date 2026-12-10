@@ -2140,7 +2140,7 @@ StartCrashDumpHardware(
 {
     static const struct ntasi_asc_ops ascOps = {
         CpuRead32, CpuWrite32, MailboxRead32, MailboxRead64, MailboxWrite64,
-        DmaBarrier, DmaBarrier, PollPause,
+        DmaBarrier, DmaBarrier, PollPause, NULL, NULL,
     };
     static const struct ntasi_sart_runtime_ops sartOps = {
         SartRead32, SartWrite32, DmaBarrier,
@@ -2400,14 +2400,14 @@ StartHardware(
 {
     static const struct ntasi_asc_ops ascOps = {
         CpuRead32, CpuWrite32, MailboxRead32, MailboxRead64, MailboxWrite64,
-        DmaBarrier, DmaBarrier, PollPause,
+        DmaBarrier, DmaBarrier, PollPause, NULL, NULL,
     };
     static const struct ntasi_sart_runtime_ops sartOps = {
         SartRead32, SartWrite32, DmaBarrier,
     };
     static const struct ntasi_rtkit_runtime_ops rtkitOps = {
         AllocateRtkitShared, ReleaseRtkitShared, RtkitCrashed,
-        AnsReadyToRelease, AnsAfterRelease,
+        AnsReadyToRelease, AnsAfterRelease, NULL,
     };
     static const struct ntasi_ans_pmgr_reset_ops pmgrResetOps = {
         PmgrResetRead32, PmgrResetWrite32, PmgrResetStallUs,
@@ -3791,10 +3791,12 @@ MapResources(
                 Adapter->NvmeCtrlLength,
                 Adapter->NvmeCtrlBase != NULL ? 1u : 0u);
     } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
-               NTASI_ANS_T6031_ASC_BASE) {
+                   NTASI_ANS_T6031_ASC_BASE ||
+               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                   NTASI_ANS_T8103_ASC_BASE) {
         Adapter->NvmeHw = &ntasi_ans_hw_t603x;
-        ANS_LOG("_CRS: T6031/T6034 ANS base detected; selected T603x "
-                "register contract (no +0x24008 UNKNOWN_CTRL)\n");
+        ANS_LOG("_CRS: T8103/T6031/T6034 ANS base detected; selected "
+                "no-+0x24008 UNKNOWN_CTRL register contract\n");
     }
     if (!Adapter->CrashDumpMode) {
         if (Adapter->PmgrResourcesPresent) {
