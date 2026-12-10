@@ -122,9 +122,9 @@ _Static_assert(G15_ORDER_RING == 64u, "G15 order ring matches AGXW_G17R_MAX_INFL
 #define VA_RAUX(k) (VA_RLIST + UINT64_C(0x100000) + (uint64_t)(k) * UINT64_C(0x10000))
 
 #define VA_PB_HEAP(i) (UINT64_C(0x70c0000000) + (uint64_t)(i) * CHUNK_4M)
-#define VA_CP_WORK(k) (UINT64_C(0x70e0100000) + (uint64_t)(k) * UINT64_C(0x10000))
-#define VA_TA_WORK(k) (UINT64_C(0x70e0040000) + (uint64_t)(k) * UINT64_C(0x10000))
-#define VA_FS_WORK(k) (UINT64_C(0x70e0080000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_TA_WORK(k) (UINT64_C(0x70e0000000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_FS_WORK(k) (UINT64_C(0x70e0100000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_CP_WORK(k) (UINT64_C(0x70e0200000) + (uint64_t)(k) * UINT64_C(0x10000))
 #define VA_PB_PAGES UINT64_C(0x1074000000)
 #define VA_SCENE_LIST(k) (UINT64_C(0x1074040000) + (uint64_t)(k) * UINT64_C(0x10000))
 
@@ -136,10 +136,23 @@ _Static_assert(G15_ORDER_RING == 64u, "G15 order ring matches AGXW_G17R_MAX_INFL
 #define VA_PASS_AUX(k) (UINT64_C(0x7030000000) + (uint64_t)(k) * UINT64_C(0x100000))
 _Static_assert(VA_RAUX(G15_UNITS) <= VA_PASS_AUX(0), "render UMA must not overlap pass_aux");
 _Static_assert(VA_PASS_AUX(G15_UNITS) <= VA_TPC(0, 0), "pass_aux must not overlap TPC");
+_Static_assert(VA_TPC(0, G15_TPC_CHUNKS) <= VA_TILEMAP(0, 0), "TPC must not overlap tilemap");
+_Static_assert(VA_TILEMAP(0, G15_TILEMAP_CHUNKS) <= VA_TPC(1, 0),
+               "tilemap must not overlap next unit TPC");
+_Static_assert(VA_TILEMAP(G15_UNITS - 1u, G15_TILEMAP_CHUNKS) <= VA_CPOOL_BASE,
+               "TPC/tilemap must not overlap compute UMA");
 _Static_assert(VA_CLIST + 0x4000u <= VA_CSLOT_BASE(0), "compute UMA must not overlap cslots");
 _Static_assert(VA_CSLOT_BASE(G15_CP_UNITS) <= VA_CT(0), "cslots must not overlap CT");
 _Static_assert(VA_CT(G15_UNITS) <= VA_PB_HEAP(0), "CT must not overlap PB heap");
 _Static_assert(VA_PB_HEAP(G15_PB_HEAP_CHUNKS) <= VA_TA_WORK(0), "PB heap must not overlap TA work");
+_Static_assert(VA_TA_WORK(G15_UNITS) <= VA_FS_WORK(0), "TA work must not overlap FS work");
+_Static_assert(VA_FS_WORK(G15_UNITS) <= VA_CP_WORK(0), "FS work must not overlap CP work");
+_Static_assert(VA_CP_WORK(G15_CP_UNITS) <= UINT64_C(0x70f1000000),
+               "CP work must not overlap ctx0 lower work allocator");
+_Static_assert(VA_PB_PAGES + G15_PB_PAGE_LIST_SIZE <= VA_SCENE_LIST(0),
+               "PB pages must not overlap scene_list");
+_Static_assert(VA_SCENE_LIST(G15_UNITS) <= UINT64_C(0x1080000000),
+               "scene_list must stay inside J516c driver range 1");
 _Static_assert(G15_R_UMA_POOL_CHUNKS * 2u <= 256u && G15_CP_UMA_POOL_CHUNKS * 2u <= 256u,
                "UMA pool table rows fit 16 KiB list");
 _Static_assert(G15_PB_HEAP_CHUNKS + 1u + G15_CP_UMA_POOL_CHUNKS + 2u + G15_CP_UNITS * 4u +
@@ -152,6 +165,10 @@ _Static_assert(G15_PB_HEAP_CHUNKS + 1u + G15_CP_UMA_POOL_CHUNKS + 2u + G15_CP_UN
 #define VA_PRE2(k) (UINT64_C(0x10060b0000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
 #define VA_HEAP_META(k) (UINT64_C(0x1006140000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
 #define VA_SCENE_USER(k) (UINT64_C(0x1006158000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
+_Static_assert(VA_SCENE_USER(0) + 0x10000u <= VA_PRE0(1),
+               "compact pass slot objects must not overlap next unit");
+_Static_assert(VA_SCENE_USER(G15_UNITS - 1u) + 0x10000u <= VA_PB_PAGES,
+               "compact pass slots must not overlap PB pages");
 
 /* Work & sequence sizes (26B123). */
 #define TA_WORK_SIZE 0x940u
