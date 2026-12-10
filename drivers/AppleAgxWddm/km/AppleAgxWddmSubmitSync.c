@@ -514,6 +514,46 @@ int AgxwSubmitReadPhysical(
             AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress) {
         return -1;
     }
+    /* Invariant S8 (FAILURE-MODES-J813-GPU-POOL.md): Local Segment 2
+     * (BackingPoolPartition) is a non-PFN reserved carveout mapped strictly
+     * write-combined (MmWriteCombined) in EL0 and CDD. Never let MmCopyMemory
+     * fail through to an MmCached alias on ARM64, which would leave clean
+     * cacheable lines in L1/L2 that subsequent EL0 WC writes bypass and
+     * corrupt future DMA command reads on slot reuse. */
+    {
+        PAGXW_ADAPTER adapter =
+            ((PAGXW_SUBMIT_READ_CONTEXT)Context)->Adapter;
+        if (adapter != NULL && AgxwG17LocalPoolReady(adapter) &&
+            adapter->BackingPoolPartition.vidmm_local_size != 0u &&
+            PhysicalAddress >= adapter->BackingPoolPartition.vidmm_local_base &&
+            PhysicalAddress - adapter->BackingPoolPartition.vidmm_local_base <
+                adapter->BackingPoolPartition.vidmm_local_size &&
+            (uint64_t)Size <=
+                adapter->BackingPoolPartition.vidmm_local_size -
+                (PhysicalAddress - adapter->BackingPoolPartition.vidmm_local_base)) {
+            PHYSICAL_ADDRESS mapping_physical;
+            SIZE_T local_offset = (SIZE_T)(PhysicalAddress & page_mask);
+            SIZE_T local_bytes;
+            PVOID io_mapped;
+
+            if (Size > SIZE_MAX - local_offset)
+                return -1;
+            local_bytes = (local_offset + Size + PAGE_SIZE - 1u) & ~(SIZE_T)page_mask;
+            if (local_bytes == 0u || local_bytes > NTASI_AGX_UAT_PAGE_SIZE)
+                return -1;
+            mapping_physical.QuadPart = (LONGLONG)(PhysicalAddress & ~page_mask);
+            io_mapped = MmMapIoSpaceEx(
+                mapping_physical, local_bytes,
+                PAGE_READONLY | PAGE_WRITECOMBINE);
+            if (io_mapped == NULL)
+                return -1;
+            KeMemoryBarrier();
+            RtlCopyMemory(Destination, (const uint8_t *)io_mapped + local_offset, Size);
+            KeMemoryBarrier();
+            MmUnmapIoSpace(io_mapped, local_bytes);
+            return 0;
+        }
+    }
     /* Fast path when the caller has already proven the DMA range coherent in
      * RAM (WC writes released via dsb sy, or WB lines cleaned via
      * KeFlushIoBuffers): MmCopyMemory uses a private per-CPU mapping without
@@ -553,13 +593,14 @@ int AgxwSubmitReadPhysical(
         NormalPagePriority | MdlMappingNoExecute);
     if (mapped_address == NULL)
         return -1;
-    KeFlushIoBuffers(mdl, FALSE, TRUE);
+    KeFlushIoBuffers(mdl, TRUE, TRUE);
     KeMemoryBarrier();
     RtlCopyMemory(
         Destination,
         (const uint8_t *)mapped_address + page_offset,
         Size);
     KeMemoryBarrier();
+    KeFlushIoBuffers(mdl, TRUE, TRUE);
     MmUnmapLockedPages(mapped_address, mdl);
     return 0;
 }
