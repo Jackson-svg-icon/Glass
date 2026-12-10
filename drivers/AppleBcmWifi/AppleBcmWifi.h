@@ -64,7 +64,7 @@
  * silently ignored -- a drop counter that never moves is evidence, and one
  * that does move is a tuning signal.
  */
-#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
+#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 2048u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
 #define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 
@@ -318,6 +318,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     volatile LONG TxNotificationEnabled;
     volatile LONG RxNotificationEnabled;
+    volatile LONG TxBackpressured;
 
     /* Set by the WDI dispatch (any IRQL) when the v52 WDI trace fields change;
      * the passive poll timer persists them to the registry and clears this. */

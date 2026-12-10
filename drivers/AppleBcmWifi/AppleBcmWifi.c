@@ -2561,6 +2561,51 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 
     /*
+     * DOWNLOAD TXCAP (jura.txcb) AND FACTORY CALIBRATION (wifi-calibration-msf.bin)
+     * BLOBS BEFORE BRCMF_C_UP, mirroring brcmf_c_preinit_dcmds() (common.c:369-381).
+     * Both roles are already hash-verified by AppleBcmWifiLoadManifest().
+     */
+    {
+        const struct apple_bcm_wifi_manifest_file *txcapFile =
+            AppleBcmWifiManifestGetFile(&Context->Manifest,
+                                        APPLE_BCM_WIFI_ROLE_WIFI_TXCAP);
+        PUCHAR blob = NULL;
+        ULONG blobLen = 0;
+        uint32_t pushed = 0;
+        uint32_t fwSt = 0xdeadbeefu;
+        NTSTATUS st =
+            AppleBcmWifiLoadVerifiedBlob(txcapFile, &blob, &blobLen);
+        if (NT_SUCCESS(st)) {
+            st = AppleBcmWifiHwDownloadBlob(Context, "txcapload",
+                                            "txcapload_status", blob,
+                                            (uint32_t)blobLen, &pushed, &fwSt);
+            ExFreePoolWithTag(blob, APPLE_BCM_WIFI_POOL_TAG);
+        }
+        WIFI_LOG(DPFLTR_INFO_LEVEL,
+                 "TxCap blob download: status=0x%08lx bytes=%lu fw_status=0x%08lx\n",
+                 (ULONG)st, (ULONG)pushed, (ULONG)fwSt);
+    }
+    {
+        const struct apple_bcm_wifi_manifest_file *calFile =
+            AppleBcmWifiManifestGetFile(
+                &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_CALIBRATION_MSF);
+        PUCHAR blob = NULL;
+        ULONG blobLen = 0;
+        uint32_t pushed = 0;
+        uint32_t fwSt = 0xdeadbeefu;
+        NTSTATUS st = AppleBcmWifiLoadVerifiedBlob(calFile, &blob, &blobLen);
+        if (NT_SUCCESS(st)) {
+            st = AppleBcmWifiHwDownloadBlob(Context, "calload",
+                                            "calload_status", blob,
+                                            (uint32_t)blobLen, &pushed, &fwSt);
+            ExFreePoolWithTag(blob, APPLE_BCM_WIFI_POOL_TAG);
+        }
+        WIFI_LOG(DPFLTR_INFO_LEVEL,
+                 "Calibration blob download: status=0x%08lx bytes=%lu fw_status=0x%08lx\n",
+                 (ULONG)st, (ULONG)pushed, (ULONG)fwSt);
+    }
+
+    /*
      * SET THE EVENT MASK BEFORE THE RADIO COMES UP (0.32.0.0).
      *
      * This driver never set "event_msgs" at all, so whatever the firmware
@@ -2629,11 +2674,17 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * path via unsolicited WDI_INDICATION_DISASSOCIATION + stray DISASSOC. */
     {
         uint32_t pmOff = 0u;
+        uint32_t one = 1u;
         NTSTATUS pmStatus = AppleBcmWifiHwIoctl(
             Context, APPLE_BCM_WIFI_C_SET_PM, &pmOff, sizeof(pmOff), NULL, 0,
             NULL);
         WIFI_LOG(DPFLTR_INFO_LEVEL, "BRCMF_C_SET_PM(PM_OFF) status=0x%08lx\n",
                  (ULONG)pmStatus);
+        /* Match brcmfmac common.c:454 & cfg80211.c:9631: enable TX beamforming
+         * and frameburst mode. */
+        (VOID)AppleBcmWifiHwSetIovarU32(Context, "txbf", 1u);
+        (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_FAKEFRAG, &one,
+                                  sizeof(one), NULL, 0, NULL);
     }
 
     /*
@@ -3084,8 +3135,10 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                                          context->MacAddress);
     NetAdapterSetCurrentLinkLayerAddress(adapter, &linkAddress);
     NET_ADAPTER_TX_CAPABILITIES_INIT(&txCapabilities, 1);
+    txCapabilities.FragmentRingNumberOfElementsHint = 512;
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(
         &rxCapabilities, APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE, 1);
+    rxCapabilities.FragmentRingNumberOfElementsHint = 512;
     NetAdapterSetDataPathCapabilities(adapter, &txCapabilities,
                                       &rxCapabilities);
 
@@ -3360,22 +3413,25 @@ AppleBcmWifiNotifyRxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     NetRxQueueNotifyMoreReceivedPacketsAvailable(Context->RxQueue);
 }
 
-/* RxStageLock must be held. */
+/* RxStageLock must be held. Drops the NEW incoming frame on full so
+ * RxStageTail remains exclusively owned by the consumer (EvtAdvanceRxQueue),
+ * enabling single-lock batch dequeuing without per-packet spinlock traffic. */
 static VOID
 AppleBcmWifiStageReceiveLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                const UCHAR *Frame, ULONG FrameLength)
 {
     LONG head = Context->RxStageHead;
+    LONG tail = InterlockedCompareExchange(&Context->RxStageTail, 0, 0);
     LONG next = (head + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
 
-    if (next == Context->RxStageTail) {
-        Context->RxStageTail =
-            (Context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-        Context->RxStageDropped++;
+    if (next == tail) {
+        InterlockedIncrement(&Context->RxStageDropped);
+        return;
     }
     Context->RxStage[head].Length = FrameLength;
     RtlCopyMemory(Context->RxStage[head].Frame, Frame, FrameLength);
-    Context->RxStageHead = next;
+    KeMemoryBarrier();
+    InterlockedExchange(&Context->RxStageHead, next);
     InterlockedIncrement(&Context->RxIndicated);
 }
 
@@ -3465,9 +3521,9 @@ AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * which is what a stalled receiver wants; either way the count is what makes
  * the condition visible instead of silent.
  */
-VOID
-AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                            const UCHAR *Frame, ULONG FrameLength)
+BOOLEAN
+AppleBcmWifiIndicateReceiveDeferred(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                    const UCHAR *Frame, ULONG FrameLength)
 {
     KIRQL irql;
     BOOLEAN isEapol = FALSE;
@@ -3475,7 +3531,7 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     if (Context->RxStage == NULL || FrameLength == 0 ||
         FrameLength > APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE)
-        return;
+        return FALSE;
 
     /* v59 EAPOL datapath trace: the mirror of the TX trace. If the AP's M1/M3
      * reach the host, they surface here as ethertype 0x888E with SA = the AP. */
@@ -3518,20 +3574,33 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                     Context->PendingEapolCount;
         }
         KeReleaseSpinLock(&Context->RxStageLock, irql);
-        return;
+        return FALSE;
     }
     AppleBcmWifiStageReceiveLocked(Context, Frame, FrameLength);
     KeReleaseSpinLock(&Context->RxStageLock, irql);
+    return TRUE;
+}
 
-    /*
-     * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
-     * the queue exists AND the framework has enabled notifications: the
-     * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
-     * notifications are disabled is a violation. Frames staged while disabled
-     * are not lost -- they stay in the FIFO and are flushed by the notify that
-     * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
-     */
+/*
+ * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
+ * the queue exists AND the framework has enabled notifications: the
+ * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
+ * notifications are disabled is a violation. Frames staged while disabled
+ * are not lost -- they stay in the FIFO and are flushed by the notify that
+ * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
+ */
+VOID
+AppleBcmWifiFlushRxNotification(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
     AppleBcmWifiNotifyRxAvailable(Context);
+}
+
+VOID
+AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                            const UCHAR *Frame, ULONG FrameLength)
+{
+    if (AppleBcmWifiIndicateReceiveDeferred(Context, Frame, FrameLength))
+        AppleBcmWifiNotifyRxAvailable(Context);
 }
 
 /*
@@ -3838,6 +3907,7 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                   Context->Wdi.ConnectBssid);
     } else {
         Context->LinkUp = FALSE;
+        AppleBcmWifiHwDetachUnicastFlowRing(Context);
         AppleBcmWifiSetOperationalMedia(
             Context, MediaConnectStateDisconnected,
             AppleBcmWifiMediaSetStageDisconnect, FALSE);
@@ -4027,6 +4097,8 @@ AppleBcmWifiEvtStopTxQueue(NETPACKETQUEUE PacketQueue)
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
         AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
 
+    InterlockedExchange(&context->TxNotificationEnabled, 0);
+    InterlockedExchange(&context->TxBackpressured, 0);
     context->StartTelemetry.tx_queue_stop_count++;
 }
 
@@ -4047,6 +4119,17 @@ AppleBcmWifiEvtStopRxQueue(NETPACKETQUEUE PacketQueue)
  * NetTxQueueNotifyMoreCompletedPacketsAvailable call is warranted. The callback
  * still must exist; it only records the state. Runs at PASSIVE_LEVEL.
  */
+VOID
+AppleBcmWifiNotifyTxSpaceAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context == NULL || Context->TxQueue == NULL)
+        return;
+    if (InterlockedCompareExchange(&Context->TxNotificationEnabled, 0, 0) == 0)
+        return;
+    if (InterlockedExchange(&Context->TxBackpressured, 0) != 0)
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(Context->TxQueue);
+}
+
 VOID NTAPI
 AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
                                      BOOLEAN NotificationEnabled)
@@ -4056,6 +4139,17 @@ AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
 
     InterlockedExchange(&context->TxNotificationEnabled,
                         NotificationEnabled ? 1 : 0);
+    if (!NotificationEnabled)
+        return;
+
+    /* If EvtAdvanceTxQueue left unsubmitted packets due to TX flow-ring
+     * backpressure, wake NetAdapterCx immediately if space has already opened
+     * up (Dekker re-check against TX_STATUS completions). */
+    if (InterlockedCompareExchange(&context->TxBackpressured, 0, 0) != 0 &&
+        AppleBcmWifiHwHasTxSpace(context)) {
+        if (InterlockedExchange(&context->TxBackpressured, 0) != 0)
+            NetTxQueueNotifyMoreCompletedPacketsAvailable(PacketQueue);
+    }
 }
 
 /*
@@ -4236,13 +4330,10 @@ AppleBcmWifiPrepareTxPacket(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
  * closely as Windows permits: Linux DMA-maps the skb payload; our private DART
  * domain requires one payload copy, but no intermediate frame or memmove.
  *
- * Every packet is released back to the OS in the same pass, whether it was
- * transmitted or not: NetAdapterCx requires BeginIndex to reach EndIndex, and
- * holding packets for a later TX-status completion would need an ownership
- * scheme the flow ring does not provide (the ring gives no per-slot
- * completion token this driver can map back to a NET_PACKET). Packets that
- * could not be posted are counted in TxDropped, so backpressure is measurable
- * rather than invisible.
+ * When the TX flow ring is temporarily full, stop advancing BeginIndex/NextIndex
+ * at the first unsubmitted packet instead of dropping it, and signal
+ * TxBackpressured so TX_STATUS completions wake NetAdapterCx via
+ * NetTxQueueNotifyMoreCompletedPacketsAvailable() once slots free up.
  */
 VOID NTAPI
 AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
@@ -4253,6 +4344,9 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
     ULONG index;
+    ULONG nextFragIndex = fragmentRing->BeginIndex;
+    ULONG batchSubmitted = 0;
+    BOOLEAN backpressured = FALSE;
 
     /* v61: proof the OS is polling this queue at all. */
     context->StartTelemetry.dp_tx_advance_calls++;
@@ -4266,16 +4360,39 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
             continue;
 
         if (!AppleBcmWifiPrepareTxPacket(context, fragmentRing, packet,
-                                         &preparedLength) ||
-            !AppleBcmWifiHwSubmitPreparedTransmit(context, preparedLength))
+                                         &preparedLength)) {
             InterlockedIncrement(&context->TxDropped);
-        else
+        } else if (!AppleBcmWifiHwSubmitPreparedTransmitEx(context,
+                                                           preparedLength,
+                                                           FALSE)) {
+            /* TX flow ring is temporarily full. Pause here without dropping
+             * the packet; TX_STATUS completions will wake NetAdapterCx once
+             * slots free up. */
+            nextFragIndex = packet->FragmentIndex;
+            InterlockedExchange(&context->TxBackpressured, 1);
+            backpressured = TRUE;
+            break;
+        } else {
             InterlockedIncrement(&context->TxSubmitted);
+            batchSubmitted++;
+        }
     }
 
-    /* Release every packet and every fragment back to NetAdapterCx. */
-    packetRing->BeginIndex = packetRing->EndIndex;
-    fragmentRing->BeginIndex = fragmentRing->EndIndex;
+    if (batchSubmitted != 0)
+        AppleBcmWifiHwRingDoorbell(context);
+
+    if (backpressured) {
+        packetRing->BeginIndex = index;
+        packetRing->NextIndex = index;
+        fragmentRing->BeginIndex = nextFragIndex;
+        fragmentRing->NextIndex = nextFragIndex;
+    } else {
+        InterlockedExchange(&context->TxBackpressured, 0);
+        packetRing->BeginIndex = packetRing->EndIndex;
+        packetRing->NextIndex = packetRing->EndIndex;
+        fragmentRing->BeginIndex = fragmentRing->EndIndex;
+        fragmentRing->NextIndex = fragmentRing->EndIndex;
+    }
 }
 
 /*
@@ -4326,90 +4443,68 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
     context->StartTelemetry.rx_fragment_begin_before = fragmentRing->BeginIndex;
     context->StartTelemetry.rx_fragment_end_before = fragmentRing->EndIndex;
 
-    while (packetIndex != packetRing->EndIndex &&
-           fragmentIndex != fragmentRing->EndIndex) {
-        NET_PACKET *packet;
-        NET_FRAGMENT *fragment;
-        NET_FRAGMENT_VIRTUAL_ADDRESS *virtualAddress;
-        KIRQL irql;
-        ULONG length = 0;
-        LONG tail;
+    {
+        LONG tail = InterlockedCompareExchange(&context->RxStageTail, 0, 0);
+        LONG head = InterlockedCompareExchange(&context->RxStageHead, 0, 0);
 
-        /* Take one frame out of the FIFO. */
-        KeAcquireSpinLock(&context->RxStageLock, &irql);
-        tail = context->RxStageTail;
-        if (tail == context->RxStageHead) {
-            KeReleaseSpinLock(&context->RxStageLock, irql);
-            break;
-        }
-        length = context->RxStage[tail].Length;
-        KeReleaseSpinLock(&context->RxStageLock, irql);
+        KeMemoryBarrier();
+        while (tail != head && packetIndex != packetRing->EndIndex &&
+               fragmentIndex != fragmentRing->EndIndex) {
+            NET_PACKET *packet;
+            NET_FRAGMENT *fragment;
+            NET_FRAGMENT_VIRTUAL_ADDRESS *virtualAddress;
+            ULONG length = context->RxStage[tail].Length;
 
-        fragment = NetRingGetFragmentAtIndex(fragmentRing, fragmentIndex);
-        virtualAddress = NetExtensionGetFragmentVirtualAddress(
-            &context->RxVirtualAddressExtension, fragmentIndex);
-        if (virtualAddress == NULL || length > fragment->Capacity) {
-            /*
-             * The OS buffer cannot hold this frame. Drop it (counted) rather
-             * than truncating, and keep going: a single oversized frame must
-             * not wedge the whole receive path.
-             */
-            KeAcquireSpinLock(&context->RxStageLock, &irql);
-            context->RxStageTail =
-                (context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-            context->RxStageDropped++;
-            KeReleaseSpinLock(&context->RxStageLock, irql);
-            continue;
-        }
-
-        {
-            ULONG nativeLength = 0;
-
-            if (!AppleBcmWifiEthernetToNativeWifi(
-                    context, context->RxStage[tail].Frame, length,
-                    (PUCHAR)virtualAddress->VirtualAddress,
-                    (ULONG)fragment->Capacity, &nativeLength)) {
-                KeAcquireSpinLock(&context->RxStageLock, &irql);
-                context->RxStageTail =
-                    (context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-                context->RxStageDropped++;
-                context->StartTelemetry.rx_native_translate_failed++;
-                KeReleaseSpinLock(&context->RxStageLock, irql);
+            fragment = NetRingGetFragmentAtIndex(fragmentRing, fragmentIndex);
+            virtualAddress = NetExtensionGetFragmentVirtualAddress(
+                &context->RxVirtualAddressExtension, fragmentIndex);
+            if (virtualAddress == NULL || length > fragment->Capacity) {
+                tail = (tail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+                InterlockedIncrement(&context->RxStageDropped);
                 continue;
             }
-            length = nativeLength;
-            context->StartTelemetry.rx_ethernet_to_dot11++;
-            context->StartTelemetry.rx_last_native_length = length;
-            context->StartTelemetry.rx_last_frame_control = 0x0208u;
+
+            {
+                ULONG nativeLength = 0;
+
+                if (!AppleBcmWifiEthernetToNativeWifi(
+                        context, context->RxStage[tail].Frame, length,
+                        (PUCHAR)virtualAddress->VirtualAddress,
+                        (ULONG)fragment->Capacity, &nativeLength)) {
+                    tail = (tail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+                    InterlockedIncrement(&context->RxStageDropped);
+                    context->StartTelemetry.rx_native_translate_failed++;
+                    continue;
+                }
+                length = nativeLength;
+                context->StartTelemetry.rx_ethernet_to_dot11++;
+                context->StartTelemetry.rx_last_native_length = length;
+                context->StartTelemetry.rx_last_frame_control = 0x0208u;
+            }
+            fragment->Offset = 0;
+            fragment->ValidLength = length;
+            fragment->Scratch = 1;
+
+            packet = NetRingGetPacketAtIndex(packetRing, packetIndex);
+            RtlZeroMemory(packet, sizeof(*packet));
+            packet->FragmentIndex = fragmentIndex;
+            packet->FragmentCount = 1;
+            packet->Scratch = 1;
+            packet->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
+            packet->Layout.Layer2HeaderLength = 0;
+            context->StartTelemetry.rx_last_layout_layer2_type =
+                NetPacketLayer2TypeIeee80211;
+            context->StartTelemetry.rx_last_layout_l2_length = 0;
+            context->StartTelemetry.dp_rx_delivered++;
+            context->StartTelemetry.rx_packets_offered++;
+            offered++;
+
+            tail = (tail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+            packetIndex = NetRingIncrementIndex(packetRing, packetIndex);
+            fragmentIndex = NetRingIncrementIndex(fragmentRing, fragmentIndex);
         }
-        fragment->Offset = 0;
-        fragment->ValidLength = length;
-        fragment->Scratch = 1;
-
-        packet = NetRingGetPacketAtIndex(packetRing, packetIndex);
-        RtlZeroMemory(packet, sizeof(*packet));
-        packet->FragmentIndex = fragmentIndex;
-        packet->FragmentCount = 1;
-        packet->Scratch = 1;
-        /* HeaderLength zero asks NetAdapterCx to parse the MAC and SNAP headers. */
-        packet->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
-        packet->Layout.Layer2HeaderLength = 0;
-        context->StartTelemetry.rx_last_layout_layer2_type =
-            NetPacketLayer2TypeIeee80211;
-        context->StartTelemetry.rx_last_layout_l2_length = 0;
-        /* v61: frames actually handed into OS receive buffers. */
-        context->StartTelemetry.dp_rx_delivered++;
-        context->StartTelemetry.rx_packets_offered++;
-        offered++;
-
-        /* Consume the FIFO entry only after its bytes are safely copied. */
-        KeAcquireSpinLock(&context->RxStageLock, &irql);
-        context->RxStageTail =
-            (context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-        KeReleaseSpinLock(&context->RxStageLock, irql);
-
-        packetIndex = NetRingIncrementIndex(packetRing, packetIndex);
-        fragmentIndex = NetRingIncrementIndex(fragmentRing, fragmentIndex);
+        KeMemoryBarrier();
+        InterlockedExchange(&context->RxStageTail, tail);
     }
 
     /* Hand the filled receive buffers back to the OS by advancing BeginIndex
@@ -4445,10 +4540,13 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
 VOID NTAPI
 AppleBcmWifiEvtCancelTxQueue(NETPACKETQUEUE PacketQueue)
 {
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
     NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(PacketQueue);
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
 
+    InterlockedExchange(&context->TxBackpressured, 0);
     packetRing->BeginIndex = packetRing->EndIndex;
     packetRing->NextIndex = packetRing->EndIndex;
     fragmentRing->BeginIndex = fragmentRing->EndIndex;

@@ -142,6 +142,9 @@ typedef enum _APPLE_BCM_WIFI_ASSOC_RESULT_STATE {
 /* Best-effort PASSIVE-level firmware DISASSOC after an unsolicited firmware
  * roam moves the radio onto a different BSSID behind WiFiCx's back. */
 #define APPLE_BCM_WIFI_WORK_FW_DISASSOC 0xFE02u
+/* Deferred PASSIVE-level post-association link setup (PM_OFF + unicast TX flow
+ * ring) for open networks whose LINK-up event completes at DISPATCH_LEVEL. */
+#define APPLE_BCM_WIFI_WORK_CONFIGURE_LINK 0xFE03u
 
 enum apple_bcm_wifi_unsolicited_disconnect_reason {
     APPLE_BCM_WIFI_UNSOLICITED_LINK_LOST = 0,
