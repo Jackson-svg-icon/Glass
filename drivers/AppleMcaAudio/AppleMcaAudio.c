@@ -246,6 +246,14 @@ static VOID AppleMcaUnmapResources(PNTASI_MCA_ADAPTER Adapter)
             Adapter->MappedLength[i] = 0;
         }
     }
+    if (Adapter->T8103GpioAp != NULL) {
+        MmUnmapIoSpace(Adapter->T8103GpioAp, 0x1000u);
+        Adapter->T8103GpioAp = NULL;
+    }
+    if (Adapter->T8103Pmgr != NULL) {
+        MmUnmapIoSpace(Adapter->T8103Pmgr, 0x1000u);
+        Adapter->T8103Pmgr = NULL;
+    }
     Adapter->ResourceCount = 0;
 }
 
@@ -347,6 +355,77 @@ static VOID AppleMcaReadRegistryRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
     WdfRegistryClose(key);
 }
 
+/*
+ * Load owner-provisioned ATSP thermal parameters from the device's registry
+ * key.  No Apple tuning numbers are compiled into the driver; if any required
+ * parameter is missing, this returns FALSE, ATSP stays uninitialised, and
+ * T8103 speaker playback is refused.
+ */
+static BOOLEAN AppleMcaLoadAtspConfigFromRegistry(PNTASI_MCA_ADAPTER Adapter,
+                                                  struct ntasi_atsp_config *OutCfg)
+{
+    WDFKEY key = NULL;
+    ULONG vfs = 0, rdc = 0, rthVc = 0, tauVc = 0, rthMg = 0, tauMg = 0;
+    ULONG ambient = 0, tempLimit = 0, hardHeadroom = 0, attack = 0, release = 0;
+    ULONG gainLinkAll = 1;
+    DECLARE_CONST_UNICODE_STRING(kVfs, L"AtspVfsMv");
+    DECLARE_CONST_UNICODE_STRING(kRdc, L"AtspRdcMohm");
+    DECLARE_CONST_UNICODE_STRING(kRthVc, L"AtspRthVcMdegPerW");
+    DECLARE_CONST_UNICODE_STRING(kTauVc, L"AtspTauVcMs");
+    DECLARE_CONST_UNICODE_STRING(kRthMg, L"AtspRthMgMdegPerW");
+    DECLARE_CONST_UNICODE_STRING(kTauMg, L"AtspTauMgMs");
+    DECLARE_CONST_UNICODE_STRING(kAmbient, L"AtspAmbientMdeg");
+    DECLARE_CONST_UNICODE_STRING(kTempLimit, L"AtspTempLimitMdeg");
+    DECLARE_CONST_UNICODE_STRING(kHardHeadroom, L"AtspHardHeadroomMdeg");
+    DECLARE_CONST_UNICODE_STRING(kAttack, L"AtspAttackMs");
+    DECLARE_CONST_UNICODE_STRING(kRelease, L"AtspReleaseMs");
+    DECLARE_CONST_UNICODE_STRING(kGainLinkAll, L"AtspGainLinkAll");
+    BOOLEAN ok = FALSE;
+    ULONG ch;
+
+    if (Adapter == NULL || Adapter->Device == NULL || OutCfg == NULL)
+        return FALSE;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Adapter->Device, PLUGPLAY_REGKEY_DEVICE,
+                                             KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &kVfs, &vfs)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kRdc, &rdc)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kRthVc, &rthVc)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kTauVc, &tauVc)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kRthMg, &rthMg)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kTauMg, &tauMg)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kAmbient, &ambient)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kTempLimit, &tempLimit)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kHardHeadroom, &hardHeadroom)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kAttack, &attack)) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &kRelease, &release))) {
+        (VOID)WdfRegistryQueryULong(key, &kGainLinkAll, &gainLinkAll);
+        RtlZeroMemory(OutCfg, sizeof(*OutCfg));
+        OutCfg->channels = NTASI_TAS5770_J313_AMP_COUNT;
+        OutCfg->sample_rate = NTASI_MCA_DEFAULT_RATE;
+        OutCfg->gain_link_all = (gainLinkAll != 0u) ? true : false;
+        for (ch = 0; ch < NTASI_TAS5770_J313_AMP_COUNT; ch++) {
+            OutCfg->slot[ch].v_fs_mv = (int32_t)vfs;
+            OutCfg->slot[ch].rdc_mohm = (int32_t)rdc;
+            OutCfg->slot[ch].rth_vc_mdeg_per_w = (int32_t)rthVc;
+            OutCfg->slot[ch].tau_vc_ms = (int32_t)tauVc;
+            OutCfg->slot[ch].rth_mg_mdeg_per_w = (int32_t)rthMg;
+            OutCfg->slot[ch].tau_mg_ms = (int32_t)tauMg;
+            OutCfg->slot[ch].ambient_mdeg = (int32_t)ambient;
+            OutCfg->slot[ch].temp_limit_mdeg = (int32_t)tempLimit;
+            OutCfg->slot[ch].hard_headroom_mdeg = (int32_t)hardHeadroom;
+            OutCfg->slot[ch].attack_ms = (int32_t)attack;
+            OutCfg->slot[ch].release_ms = (int32_t)release;
+        }
+        ok = TRUE;
+    }
+
+    WdfRegistryClose(key);
+    return ok;
+}
+
 /* ------------------------------------------------------------- bring-up */
 
 static VOID AppleMcaReadAdmacIdentity(PNTASI_MCA_ADAPTER Adapter)
@@ -446,12 +525,14 @@ static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    /* The sense path first: it is the one that matters. */
-    (VOID)AppleMcaSenseStart(Adapter);
+    if (!Adapter->IsT8103) {
+        /* The sense path first: it is the one that matters on J414s. */
+        (VOID)AppleMcaSenseStart(Adapter);
 
-    /* Then the jack.  A codec that does not answer costs the microphone
-     * endpoint and nothing else. */
-    (VOID)AppleMcaJackStart(Adapter);
+        /* Then the jack.  A codec that does not answer costs the microphone
+         * endpoint and nothing else. */
+        (VOID)AppleMcaJackStart(Adapter);
+    }
 
     if (!NT_SUCCESS(AppleMcaStartCaptureTimer(Adapter))) {
         AppleMcaSenseStop(Adapter);
@@ -478,6 +559,14 @@ static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->Telemetry.AmpsInitialised) {
         (VOID)AppleMcaAmpSenseArmAll(Adapter);
     }
+
+#ifdef NTASI_J313_ATSP_AUDIBLE
+    if (Adapter->IsT8103 && Adapter->Atsp.initialised && Adapter->DartInstalled &&
+        Adapter->Telemetry.AmpsInitialised) {
+        Adapter->RenderPermitted = TRUE;
+        Adapter->Telemetry.RenderPermitted = TRUE;
+    }
+#endif
 
     /*
      * The speaker endpoint, last, and only when both opt-ins are present.
@@ -578,6 +667,37 @@ static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter)
         adapter->Telemetry.LastError = status;
         goto fail;
     }
+    /* T8103 (J313) exposes 6 MCA clusters (0x18000) vs T6020's 4 (0x10000). */
+    adapter->IsT8103 = (adapter->ClusterCount == 6u) ? TRUE : FALSE;
+    if (adapter->IsT8103) {
+        PHYSICAL_ADDRESS gpio_pa;
+        PHYSICAL_ADDRESS pmgr_pa;
+
+        gpio_pa.QuadPart = 0x23C100000ll;
+        if (adapter->T8103GpioAp == NULL) {
+            adapter->T8103GpioAp =
+                MmMapIoSpaceEx(gpio_pa, 0x1000u, PAGE_NOCACHE | PAGE_READWRITE);
+        }
+        pmgr_pa.QuadPart = 0x23B700000ll;
+        if (adapter->T8103Pmgr == NULL) {
+            adapter->T8103Pmgr =
+                MmMapIoSpaceEx(pmgr_pa, 0x1000u, PAGE_NOCACHE | PAGE_READWRITE);
+        }
+        /*
+         * Load owner-provisioned ATSP parameters from the device registry key
+         * and start the limiter in its conservative hot/quiet state (-20 dB).
+         * If parameters are absent or invalid, Atsp.initialised stays false
+         * and speaker playback is refused.
+         */
+        {
+            struct ntasi_atsp_config atspCfg;
+
+            RtlZeroMemory(&adapter->Atsp, sizeof(adapter->Atsp));
+            if (AppleMcaLoadAtspConfigFromRegistry(adapter, &atspCfg)) {
+                (VOID)ntasi_atsp_init(&adapter->Atsp, &atspCfg, true);
+            }
+        }
+    }
 
     ntasi_nco_compute_tables(&adapter->NcoTables);
 
@@ -632,8 +752,13 @@ static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter)
 fail_amps:
     AppleMcaAmpShutdownAll(adapter);
 fail_power:
-    AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
-    AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+    if (adapter->IsT8103) {
+        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_T8103_SPEAKER_PORT_LEFT);
+        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_T8103_SPEAKER_CLUSTER);
+    } else {
+        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
+        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+    }
     AppleMcaPowerDownChain(adapter);
 fail:
     return status;
@@ -655,8 +780,13 @@ NTSTATUS AppleMcaEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
 
     if (adapter->HardwareReady) {
         AppleMcaAmpShutdownAll(adapter);
-        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
-        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        if (adapter->IsT8103) {
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_T8103_SPEAKER_PORT_LEFT);
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_T8103_SPEAKER_CLUSTER);
+        } else {
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        }
         AppleMcaPowerDownChain(adapter);
         adapter->HardwareReady = FALSE;
     }
@@ -724,8 +854,13 @@ NTSTATUS AppleMcaEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 
     if (adapter->HardwareReady) {
         AppleMcaAmpShutdownAll(adapter);
-        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
-        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        if (adapter->IsT8103) {
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_T8103_SPEAKER_PORT_LEFT);
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_T8103_SPEAKER_CLUSTER);
+        } else {
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
+            AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        }
         AppleMcaPowerDownChain(adapter);
         adapter->HardwareReady = FALSE;
     }

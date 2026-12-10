@@ -94,9 +94,24 @@ static BOOLEAN AppleMcaRenderAuthorise(PNTASI_MCA_ADAPTER Adapter,
     return TRUE;
 }
 
+static const struct ntasi_mca_render_desc ntasi_mca_j313_render = {
+    "j313-speakers",
+    NTASI_MCA_T8103_SPEAKER_CLUSTER, /* 1 */
+    false,                           /* TXA */
+    4u,                              /* ADMAC chan 4 (mca1a TX) */
+    2u,                              /* stereo */
+    0x03u,                           /* slots 0, 1 */
+    32u,                             /* 32-bit MSB-aligned (TX_LSB_PAD = 0 for Windows PCM) */
+    32u,                             /* 32-bit slot */
+    64u,                             /* bclk_ratio */
+    48000u,
+    false,
+};
+
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 {
-    const struct ntasi_mca_render_desc *desc = &ntasi_mca_j414s_render;
+    const struct ntasi_mca_render_desc *desc =
+        Adapter->IsT8103 ? &ntasi_mca_j313_render : &ntasi_mca_j414s_render;
     PNTASI_MCA_RENDER ren = &Adapter->Render;
     struct ntasi_mca_render_auth auth;
     ULONG mix_bytes;
@@ -119,20 +134,29 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         Adapter->Telemetry.RenderStatus = STATUS_NOT_SUPPORTED;
         return STATUS_NOT_SUPPORTED;
     }
-    /*
-     * The sense capture must already be running.  Not because the code needs
-     * it, but because starting the transmit side of a link whose receive side
-     * is dead means driving six speakers with no measurement at all -- and the
-     * supervisor would arm on the resulting silence rather than trip.
-     */
-    if (!Adapter->Sense.Running || !Adapter->SafetyArmed) {
-        Adapter->Telemetry.RenderStatus = STATUS_DEVICE_NOT_READY;
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
-        Adapter->Telemetry.RenderStatus = STATUS_ACCESS_DENIED;
-        return STATUS_ACCESS_DENIED;
+    if (Adapter->IsT8103) {
+        if (!Adapter->RenderPermitted || !Adapter->Atsp.initialised ||
+            Adapter->Safety.tripped) {
+            Adapter->Telemetry.RenderStatus = STATUS_ACCESS_DENIED;
+            return STATUS_ACCESS_DENIED;
+        }
+        /* Initialise auth via single wrapper (cleared token; T8103 uses ATSP gate). */
+        (VOID)AppleMcaRenderAuthorise(Adapter, &auth);
+    } else {
+        /*
+         * The sense capture must already be running.  Not because the code needs
+         * it, but because starting the transmit side of a link whose receive side
+         * is dead means driving six speakers with no measurement at all -- and the
+         * supervisor would arm on the resulting silence rather than trip.
+         */
+        if (!Adapter->Sense.Running || !Adapter->SafetyArmed) {
+            Adapter->Telemetry.RenderStatus = STATUS_DEVICE_NOT_READY;
+            return STATUS_DEVICE_NOT_READY;
+        }
+        if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
+            Adapter->Telemetry.RenderStatus = STATUS_ACCESS_DENIED;
+            return STATUS_ACCESS_DENIED;
+        }
     }
 
     status = AppleMcaDmaSetupRender(Adapter, desc, NTASI_MCA_RENDER_PERIOD_FRAMES,
@@ -201,6 +225,22 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         goto fail;
     }
 
+#if defined(NTASI_J313_ATSP_AUDIBLE)
+    if (Adapter->IsT8103) {
+        status = AppleMcaDmaConnectRenderPort(Adapter, auth);
+        if (!NT_SUCCESS(status)) {
+            AppleMcaSafetySetOutputActive(Adapter, FALSE);
+            Adapter->Telemetry.RenderStatus = status;
+            goto fail;
+        }
+        status = AppleMcaAmpOutputEnableT8103(Adapter);
+        if (!NT_SUCCESS(status)) {
+            AppleMcaSafetySetOutputActive(Adapter, FALSE);
+            Adapter->Telemetry.RenderStatus = status;
+            goto fail;
+        }
+    }
+#endif
 #if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE
     /*
      * Phase 2 only, and compiled out below that.  The port connect comes
@@ -208,18 +248,20 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
      * are unmuted, and unmuting comes last so nothing is audible until every
      * other step has succeeded.
      */
-    status = AppleMcaDmaConnectRenderPort(Adapter, auth);
-    if (!NT_SUCCESS(status)) {
-        AppleMcaSafetySetOutputActive(Adapter, FALSE);
-        Adapter->Telemetry.RenderStatus = status;
-        goto fail;
-    }
+    if (!Adapter->IsT8103) {
+        status = AppleMcaDmaConnectRenderPort(Adapter, auth);
+        if (!NT_SUCCESS(status)) {
+            AppleMcaSafetySetOutputActive(Adapter, FALSE);
+            Adapter->Telemetry.RenderStatus = status;
+            goto fail;
+        }
 
-    status = AppleMcaAmpOutputEnableAll(Adapter, auth);
-    if (!NT_SUCCESS(status)) {
-        AppleMcaSafetySetOutputActive(Adapter, FALSE);
-        Adapter->Telemetry.RenderStatus = status;
-        goto fail;
+        status = AppleMcaAmpOutputEnableAll(Adapter, auth);
+        if (!NT_SUCCESS(status)) {
+            AppleMcaSafetySetOutputActive(Adapter, FALSE);
+            Adapter->Telemetry.RenderStatus = status;
+            goto fail;
+        }
     }
 #else
     /*
@@ -406,7 +448,14 @@ static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
      * is explicit that there is no cached permission, and a period is the
      * smallest unit this path can refuse at.
      */
-    if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
+    if (Adapter->IsT8103) {
+        if (!Adapter->RenderPermitted || !Adapter->Atsp.initialised ||
+            Adapter->Safety.tripped) {
+            RtlZeroMemory((PUCHAR)ren->BufferVa + Offset, period_bytes);
+            Adapter->Telemetry.RenderAuthDenied++;
+            return;
+        }
+    } else if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
         RtlZeroMemory((PUCHAR)ren->BufferVa + Offset, period_bytes);
         Adapter->Telemetry.RenderAuthDenied++;
         return;
@@ -431,6 +480,38 @@ static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
                       (NTASI_MCA_RENDER_PERIOD_FRAMES - frames) *
                           NTASI_MCA_RENDER_ENDPOINT_CHANNELS * sizeof(int32_t));
         Adapter->Telemetry.RenderUnderruns++;
+    }
+
+    if (Adapter->IsT8103) {
+        (VOID)ntasi_atsp_process_i32(&Adapter->Atsp, stereo, stereo,
+                                     NTASI_MCA_RENDER_PERIOD_FRAMES);
+        Adapter->RenderPeriodsMixed++;
+        Adapter->Telemetry.RenderFramesWritten += NTASI_MCA_RENDER_PERIOD_FRAMES;
+        if (Adapter->RenderSnapshot != NULL) {
+            PNTASI_MCA_RENDER_SNAPSHOT snap = Adapter->RenderSnapshot;
+            uint32_t peak[2] = {0, 0};
+            uint64_t energy[2] = {0, 0};
+            (VOID)ntasi_mca_render_slot_levels(stereo, NTASI_MCA_RENDER_PERIOD_FRAMES,
+                                               2u, peak, energy);
+            snap->Phase = 2u;
+            snap->PortConnected = Adapter->Telemetry.RenderPortConnected ? 1u : 0u;
+            snap->AmpsOutputActive = Adapter->Telemetry.AmpsOutputActive ? 1u : 0u;
+            snap->FrameCount = NTASI_MCA_RENDER_PERIOD_FRAMES;
+            snap->Channels = 2u;
+            snap->SampleRate = Adapter->Render.SampleRate;
+            snap->ValidBitsPerSample = NTASI_MCA_RENDER_ENDPOINT_VALID;
+            snap->SequenceNumber = Adapter->RenderPeriodsMixed;
+            snap->FramesWritten = Adapter->Telemetry.RenderFramesWritten;
+            snap->Underruns = Adapter->Telemetry.RenderUnderruns;
+            snap->AuthDenied = Adapter->Telemetry.RenderAuthDenied;
+            snap->ChannelPeak[0] = (ULONG)peak[0];
+            snap->ChannelPeak[1] = (ULONG)peak[1];
+            snap->ChannelEnergy[0] = (ULONG64)energy[0];
+            snap->ChannelEnergy[1] = (ULONG64)energy[1];
+            snap->Valid = 1u;
+        }
+        RtlCopyMemory((PUCHAR)ren->BufferVa + Offset, stereo, period_bytes);
+        return;
     }
 
     if (ntasi_mca_render_map_stereo_to_amps(

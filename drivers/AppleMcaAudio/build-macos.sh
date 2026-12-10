@@ -49,6 +49,7 @@ flags=(
     /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
     /DACX_VERSION_MAJOR=1 /DACX_VERSION_MINOR=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
+    ${=EXTRA_CFLAGS:-}
 )
 # The eight *Core.c units are the host-tested seams.  AppleI2cCore.c is reused
 # from ../AppleI2c and AppleDart{,Runtime}Core.c from ../AppleDart, following
@@ -62,7 +63,9 @@ sources=(
     "$driver/AppleAdmacCore.c"
     "$driver/AppleNcoCore.c"
     "$driver/AppleTas2764Core.c"
+    "$driver/AppleTas5770Core.c"
     "$driver/AppleSpeakerSafetyCore.c"
+    "$driver/AppleAtspCore.c"
     "$driver/AppleCs42l84Core.c"
     "$driver/AppleMcaDmaCore.c"
     "$driver/AppleMcaCaptureCore.c"

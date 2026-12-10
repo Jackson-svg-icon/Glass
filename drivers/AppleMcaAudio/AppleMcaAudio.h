@@ -38,9 +38,11 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleAtspCore.h"
 #include "AppleNcoCore.h"
 #include "AppleSpeakerSafetyCore.h"
 #include "AppleTas2764Core.h"
+#include "AppleTas5770Core.h"
 #include "../AppleDart/AppleDartRuntimeCore.h"
 
 #define NTASI_MCA_POOL_TAG 'aCMA' /* "AMCa" */
@@ -93,6 +95,25 @@
  * offset is recorded so nobody re-derives it, and is deliberately never used.
  */
 #define NTASI_MCA_PS_MCA3_UNUSED 0x3B0u
+
+/* T8103 (J313) PMGR offsets from pmgr reg[0] = 0x23b700000 (live IODeviceTree). */
+#define NTASI_MCA_T8103_PS_SIO_BUSIF 0x01C0u
+#define NTASI_MCA_T8103_PS_SIO       0x01C8u
+#define NTASI_MCA_T8103_PS_I2C1      0x01F8u
+#define NTASI_MCA_T8103_PS_I2C2      0x0200u
+#define NTASI_MCA_T8103_PS_I2C3      0x0208u
+#define NTASI_MCA_T8103_PS_AUDIO_P   0x0228u
+#define NTASI_MCA_T8103_PS_SIO_ADMA  0x0230u
+#define NTASI_MCA_T8103_PS_MCA0      0x02B8u
+#define NTASI_MCA_T8103_PS_MCA1      0x02C0u
+#define NTASI_MCA_T8103_PS_MCA2      0x02C8u
+#define NTASI_MCA_T8103_PS_MCA3      0x02D0u
+
+/* J313 (T8103) speaker amp reset pin on pinctrl_ap (0x23c100000 + 0x2d4). */
+#define NTASI_MCA_T8103_GPIO_SPEAKER_RESET  181u
+#define NTASI_MCA_T8103_SPEAKER_CLUSTER     1u /* FE: mca1a (SERDES + ADMAC ch 4) */
+#define NTASI_MCA_T8103_SPEAKER_PORT_LEFT   0u /* BE: pin0 (mca0 port -> Left TAS5770L) */
+#define NTASI_MCA_T8103_SPEAKER_PORT_RIGHT  1u /* BE: pin1 (mca1 port -> Right TAS5770L) */
 
 /*
  * apple,pmgr-pwrstate register model, matching this repo's ApplePmgr driver and
@@ -348,7 +369,11 @@ typedef struct _NTASI_MCA_ADAPTER {
     ULONG               ResourceCount;
 
     ULONG               ClusterCount;
+    BOOLEAN             IsT8103;
+    PVOID               T8103GpioAp; /* direct map of 0x23c100000 + 0x1000 to avoid SPI3 Code 12 */
+    PVOID               T8103Pmgr;   /* direct map of 0x23b700000 + 0x1000 to avoid KBBL Code 12 */
     struct ntasi_nco_tables NcoTables;
+    struct ntasi_atsp_state Atsp;
 
     /*
      * Safety gate, part one.  RenderPermitted is the AND of the ACPI _DSD
@@ -492,6 +517,7 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter);
  * that takes a render authorisation token. */
 NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
                                     struct ntasi_mca_render_auth Auth);
+NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter);
 /* ACTIVE -> MUTE.  Takes no token, deliberately. */
 VOID     AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter);
