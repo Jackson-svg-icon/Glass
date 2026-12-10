@@ -4716,11 +4716,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
  *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit);
- * -> 0x5c028 (+0x130) for T6000/G13S unified-windows fields (PR #76);
- * -> 0x5c040 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
- * -> 0x5c050 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
- * -> 0x5c058 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c058u,
+ * -> 0x5bf10 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
+ * -> 0x5c028 (+0x118) for T6000/G13S unified-windows fields (PR #76);
+ * -> 0x5c038 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
+ * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c040u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
