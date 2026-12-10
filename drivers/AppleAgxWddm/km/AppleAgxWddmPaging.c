@@ -1905,7 +1905,9 @@ static NTSTATUS AgxwUpdatePageTable(
      * ordinary refusal. Before the commit every touched group must already be
      * invalid in the AGX twin (PARTIAL_LIVE otherwise), so a live neighbouring
      * mapping is never zeroed. */
-    if (AgxwUsesAgx3Backend(Adapter) && !initial_table_leaf && !use64k &&
+    if ((AgxwUsesAgx3Backend(Adapter) ||
+         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) &&
+        !initial_table_leaf && !use64k &&
         !partial_initial_clear && Update->PageTableLevel == 0u &&
         Update->hAllocation == NULL &&
         ((Update->StartIndex % group_size) != 0u ||
@@ -1957,7 +1959,7 @@ static NTSTATUS AgxwUpdatePageTable(
                        Update->FirstPteVirtualAddress,
                        Update->NumPageTableEntries,
                        logical_page_size,
-                       partial_initial_clear ? 1u : 0u)) != 0) {
+                       (partial_initial_clear || g17_partial_leaf) ? 1u : 0u)) != 0) {
             return AgxwUpdateRefuse(
                 Adapter, AGXW_UPDATE_DETAIL_VA,
                 STATUS_INVALID_PARAMETER);
@@ -2127,7 +2129,9 @@ static NTSTATUS AgxwUpdatePageTable(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
-    if (AgxwUsesAgx3Backend(Adapter) && Update->hProcess != NULL && Update->PageTableLevel == 0u &&
+    if ((AgxwUsesAgx3Backend(Adapter) ||
+         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) &&
+        Update->hProcess != NULL && Update->PageTableLevel == 0u &&
         (flags & 6u) == 2u && base_known && output_count < agxw_page_table_entry_count(0u))
         leaf_initial_unit = use64k ? 2u : 1u;
     table_transaction->LeafInitialUnit = leaf_initial_unit;
@@ -2674,7 +2678,9 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
-    if (AgxwUsesAgx3Backend(Adapter) && Update->hProcess != NULL && level == 0u &&
+    if ((AgxwUsesAgx3Backend(Adapter) ||
+         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) &&
+        Update->hProcess != NULL && level == 0u &&
         (flags & 6u) == 2u && base_known && count < entries)
         table_transaction->LeafInitialUnit = use64k ? 2u : 1u;
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
@@ -3472,7 +3478,9 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
 {
     const uint64_t page_size = NTASI_AGX_UAT_PAGE_SIZE;
     const uint64_t capacity = (uint64_t)(Adapter->AperturePageCount / 2u);
-    const BOOLEAN g17 = AgxwUsesAgx3Backend(Adapter);
+    const BOOLEAN g17 =
+        AgxwUsesAgx3Backend(Adapter) ||
+        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13;
     struct agxw_allocation_plan plan;
     AGXW_VIRTUAL_OP op;
     uint64_t pages;
@@ -4973,7 +4981,8 @@ NTSTATUS AgxwBuildPagingBuffer(
                  * validates all pages before copying any byte, so fall back
                  * cleanly to the G17 aperture path when the pages are not in
                  * Local Segment 2. */
-                if (AgxwUsesAgx3Backend(adapter) &&
+                if ((AgxwUsesAgx3Backend(adapter) ||
+                     AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13) &&
                     (status == STATUS_INVALID_ADDRESS ||
                      status == STATUS_NOT_FOUND ||
                      status == STATUS_INVALID_DEVICE_STATE)) {
@@ -5031,7 +5040,8 @@ NTSTATUS AgxwBuildPagingBuffer(
                  * STATUS_INVALID_ADDRESS on Op 9). FillVirtualLocked validates
                  * all pages before writing any byte, so fall back cleanly to
                  * the G17 aperture path when the pages live in Aperture. */
-                if (AgxwUsesAgx3Backend(adapter) &&
+                if ((AgxwUsesAgx3Backend(adapter) ||
+                     AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13) &&
                     (status == STATUS_INVALID_ADDRESS ||
                      status == STATUS_NOT_FOUND ||
                      status == STATUS_INVALID_DEVICE_STATE)) {

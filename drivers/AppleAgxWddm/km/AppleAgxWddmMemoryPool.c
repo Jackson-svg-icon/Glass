@@ -3581,6 +3581,12 @@ static NTSTATUS AgxwMemoryRetireShadowBindingLocked(
     }
     AgxwMemoryShadowBackingRelease(backing);
     (VOID)InterlockedDecrement(&Adapter->AllocationShadowBoundPages);
+    if (!AgxwAllocationOwnsCanonicalBacking(Allocation)) {
+        uint32_t sb = Allocation->ShadowBucketVmId < AGXW_VM_CONTEXT_COUNT
+            ? Allocation->ShadowBucketVmId : 0u;
+        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
+        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowPagesByVm[sb]);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3828,6 +3834,19 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
     *page = next_page;
     if (!was_bound) {
         (VOID)InterlockedIncrement(&Adapter->AllocationShadowBoundPages);
+        if (!AgxwAllocationOwnsCanonicalBacking(Allocation)) {
+            if (!Allocation->ShadowBucketLatched) {
+                Allocation->ShadowBucketVmId =
+                    (Allocation->Plan.shareable == 0u && Allocation->OwnerVmId > 0u &&
+                     Allocation->OwnerVmId < AGXW_VM_CONTEXT_COUNT)
+                        ? Allocation->OwnerVmId
+                        : 0u;
+                Allocation->ShadowBucketLatched = TRUE;
+            }
+            (VOID)InterlockedIncrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
+            (VOID)InterlockedIncrement(
+                &Adapter->AllocationNonPrimaryShadowPagesByVm[Allocation->ShadowBucketVmId]);
+        }
     }
     *EncodedPte = encoded;
     return STATUS_SUCCESS;

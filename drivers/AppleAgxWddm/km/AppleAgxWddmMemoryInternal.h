@@ -113,6 +113,9 @@ struct _AGXW_ALLOCATION {
     SIZE_T ShadowPageCount;
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *FallbackRecords;
     ULONG OpenCount;
+    uint32_t OwnerVmId;
+    uint32_t ShadowBucketVmId;
+    BOOLEAN ShadowBucketLatched;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
     /* Negotiated J813 primary writers, a subset of SubmissionReferenceCount.

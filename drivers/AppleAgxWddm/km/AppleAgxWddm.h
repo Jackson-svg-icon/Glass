@@ -1456,6 +1456,7 @@ typedef struct _AGXW_ADAPTER {
     SIZE_T AllocationLeafTransactionStorageSize;
     volatile LONG AllocationLeafTransactionInUse;
     volatile LONG AllocationShadowBoundPages;
+    volatile LONG AllocationNonPrimaryShadowBoundPages;
     volatile LONG AllocationShadowDirtyPages;
     volatile LONG64 AllocationShadowCopyInBytes;
     volatile LONG64 AllocationShadowCopyOutBytes;
@@ -4277,6 +4278,11 @@ typedef struct _AGXW_ADAPTER {
     PVOID DisplayFlipThread;
     /* Pure UMA reporting-only dedicated VRAM size (default 512 MiB, zero RAM). */
     SIZE_T UmaDedicatedVramSize;
+    PUCHAR T6000PmgrAfrPage;
+    PUCHAR T6000PmgrGfxPage;
+    volatile LONG G13DirectFbPresentSeq;
+    volatile LONG G13DirectFbConsumedSeq;
+    volatile LONG AllocationNonPrimaryShadowPagesByVm[AGXW_VM_CONTEXT_COUNT];
     /* 0.1.879.0 (J815): AGXW_VAPROT_SINGLE_PAGE updates that are not a fill
      * (writable, non-repeating, mixed or 64 KiB source PTEs) and passed the
      * ordinary allocation-range check, so they were encoded as an ordinary
@@ -4703,7 +4709,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
  *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bf10u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c028u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
@@ -5717,6 +5723,8 @@ NTSTATUS AgxwLookupAllocationShadowPhysicalCachedLocked(
 /* Batched source->shadow sync for a run of consecutive pages. One mapping per
  * run instead of one per page, which is what keeps MmUnmapReservedMapping's
  * multi-CPU TLB shootdown off the per-submit path. */
+BOOLEAN AgxwAllocationOwnsCanonicalBacking(
+    _In_opt_ const AGXW_ALLOCATION *Allocation);
 NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T FirstPage, SIZE_T PageCount);
@@ -5768,6 +5776,7 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     BOOLEAN CensusPublished;
     BOOLEAN HostWritesReleased;
     PVOID WcCertificateDevice;
+    PVOID ReadRangeCertDevice;
     BOOLEAN WcCertificatePublished;
     BOOLEAN WcCertificatePublishFailed;
     UCHAR Accounting;
@@ -6702,6 +6711,29 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+VOID AgxwReleasePrimaryWriteAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation,
+    _In_ BOOLEAN Succeeded);
+NTSTATUS AgxwRetainPrimaryReadAllocationByPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+VOID AgxwReleasePrimaryReadAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
 NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
@@ -7151,6 +7183,13 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
     _In_ const struct agxw_submit_read_range *Range,
     _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
     _Out_ uint64_t *PageCount);
+NTSTATUS AgxwUserUatReadRangeCertificateReplayPrefixLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    uint64_t GpuVa,
+    uint64_t MaxLength,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *CoveredLength,
+    _Out_ uint64_t *PageCount);
 NTSTATUS AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
     _Inout_ PAGXW_DEVICE Device,
     _In_ const struct agxw_submit_read_range *Range,
@@ -7282,6 +7321,11 @@ NTSTATUS AgxwQueryAdapterInfo(_In_ PAGXW_ADAPTER Adapter,
 
 /* Diagnostic profile selection precedes all hardware lifecycle actions. */
 NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter);
+/* Replace the default G14 profile with the one the measured SGX identity
+ * names (G13 -> T6000, G14X -> G14). Diagnostic J813/J516C selections are
+ * left alone. Called after AgxwMeasureGpuParams and before firmware boot. */
+NTSTATUS AgxwAdoptMeasuredGpuProfile(PAGXW_ADAPTER Adapter,
+                                     uint32_t GpuGeneration);
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter);
 VOID AgxwProfileMmuCaps(PAGXW_ADAPTER Adapter, DXGK_GPUMMUCAPS *Caps);
 NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,
