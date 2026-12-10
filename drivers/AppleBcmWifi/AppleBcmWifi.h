@@ -33,9 +33,9 @@
  * Floor and cap bound what the registry can ask for; an EXPLICIT 0 is
  * refused at the read site, not here -- see AppleBcmWifiCreatePollTimer.
  */
-#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 32u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 8u
 #define APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS 512u
-#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 8u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 4u
 #define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
 
 /*
@@ -246,6 +246,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
     volatile LONG PollTicks;
+    LONG PollLastInterruptsClaimed;
 
     /*
      * Three distinct MAC identities (0.139.0.0) -- do NOT collapse them:
@@ -454,6 +455,7 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmWifiEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleBcmWifiEvtD0Entry;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT AppleBcmWifiEvtD0Exit;
 EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER AppleBcmWifiEvtCreateAdapter;
 EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;

@@ -1742,6 +1742,7 @@ int AppleBcmWifiManifestVerifyRole(
  * BRCMF_C_SCAN). See AppleBcmWifiBuildScanAbort() in AppleBcmWifiScanCore.h. */
 #define APPLE_BCM_WIFI_C_SCAN 50u
 #define APPLE_BCM_WIFI_C_DISASSOC 52u
+#define APPLE_BCM_WIFI_C_SET_PM 86u
 #define APPLE_BCM_WIFI_C_SET_WSEC 134u
 #define APPLE_BCM_WIFI_C_GET_VAR 262u
 #define APPLE_BCM_WIFI_C_SET_VAR 263u
