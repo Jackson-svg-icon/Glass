@@ -240,6 +240,7 @@ enum ntasi_ans_pmgr_domain_id {
  * Any other base refuses the derivation and leaves the reset unavailable,
  * which fails loudly in telemetry rather than writing an unknown register.
  */
+#define NTASI_ANS_T8103_ASC_BASE            UINT64_C(0x27BC00000)
 #define NTASI_ANS_T602X_ASC_BASE            UINT64_C(0x347400000)
 
 #define NTASI_ANS_PMGR_T602X_EAST_BASE      UINT64_C(0x290280000)
