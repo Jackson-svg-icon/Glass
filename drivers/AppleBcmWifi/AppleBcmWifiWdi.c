@@ -1904,8 +1904,19 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * Release an early buffered M1 only after the successful M4 is on its way.
      */
     if (Success && associationDelivered) {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        wdi->StationAssociated = 1u;
+        wdi->AssociatedPortId = task.PortId;
+        KeReleaseSpinLock(&Context->WdiLock, irql);
         AppleBcmWifiReleaseBufferedEapol(Context);
     } else {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        wdi->StationAssociated = 0u;
+        KeReleaseSpinLock(&Context->WdiLock, irql);
         AppleBcmWifiSetOperationalMedia(
             Context, MediaConnectStateDisconnected,
             AppleBcmWifiMediaSetStageAssociationFailure, FALSE);
@@ -2085,6 +2096,9 @@ WdiResetPortStateToInit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->ConnectReqIesLength = 0;
     wdi->AssocReqFrameLength = 0;
     wdi->AssocRespFrameLength = 0;
+    wdi->StationAssociated = 0;
+    wdi->AssociatedPortId = 0;
+    AppleBcmWifiHwResetPendingEapolTx(Context);
 }
 
 /*
@@ -2113,6 +2127,14 @@ AppleBcmWifiWdiCompleteDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     task = WdiTaskRelease(Context, &wdi->ConnectTask, WDI_TASK_DISCONNECT);
     if (task.MessageId == 0) {
         return;
+    }
+
+    {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        wdi->StationAssociated = 0u;
+        KeReleaseSpinLock(&Context->WdiLock, irql);
     }
 
     /*
@@ -2180,6 +2202,14 @@ AppleBcmWifiWdiCompleteDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     if (task.MessageId == 0) {
         return;
+    }
+
+    {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        wdi->StationAssociated = 0u;
+        KeReleaseSpinLock(&Context->WdiLock, irql);
     }
 
     AppleBcmWifiSetOperationalMedia(
@@ -2267,6 +2297,7 @@ typedef struct _APPLE_BCM_WIFI_WDI_WORK_CONTEXT {
     WIFIREQUEST CompletionRequest;
     UINT16 CompletionPortId;
     UINT32 CompletionTransactionId;
+    uint32_t ConnectGeneration;
 } APPLE_BCM_WIFI_WDI_WORK_CONTEXT, *PAPPLE_BCM_WIFI_WDI_WORK_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_WDI_WORK_CONTEXT,
@@ -2377,6 +2408,10 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
          * on the host and passed no traffic ever after.
          */
         context->StartTelemetry.key_workers_started++;
+        /* Wait for any in-flight EAPOL TX (specifically 4-way handshake M4) to
+         * leave the radio unencrypted before installing the PTK/GTK, matching
+         * brcmfmac brcmf_netdev_wait_pend8021x(). */
+        AppleBcmWifiHwWaitPendingEapolTx(context, 200u);
         status = AppleBcmWifiHwRunIovarOps(context, work->Ops, work->OpCount);
         context->StartTelemetry.key_last_fw_status = (int32_t)status;
         if (!NT_SUCCESS(status)) {
@@ -2450,6 +2485,43 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
         (VOID)WdiApplyVerifiedMac(context, work->ApplyMac, work->ApplyMacSource);
         break;
 
+    case APPLE_BCM_WIFI_WORK_FW_DISASSOC: {
+        /*
+         * Best-effort PASSIVE-level firmware DISASSOC queued after an
+         * unsolicited firmware roam or autonomous re-association so the radio
+         * drops the stray BSSID before Windows WlanSvc issues a clean
+         * reconnect. Guarded by ConnectGeneration so a stale work item can
+         * never disturb a newer DOT11_RESET or WDI_TASK_CONNECT.
+         */
+        KIRQL irql;
+        BOOLEAN stale;
+
+        KeAcquireSpinLock(&context->WdiLock, &irql);
+        stale = (BOOLEAN)(context->Wdi.ConnectGeneration !=
+                              work->ConnectGeneration ||
+                          context->Wdi.ConnectTask.MessageId ==
+                              WDI_TASK_CONNECT ||
+                          context->Wdi.StationAssociated != 0u);
+        KeReleaseSpinLock(&context->WdiLock, irql);
+
+        if (!stale) {
+            status =
+                AppleBcmWifiHwRunIovarOps(context, work->Ops, work->OpCount);
+            if (!NT_SUCCESS(status)) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "unsolicited-roam firmware DISASSOC failed 0x%08lx\n",
+                        (ULONG)status);
+            }
+        } else {
+            WDI_LOG(DPFLTR_INFO_LEVEL,
+                    "skipping stale stray firmware DISASSOC (gen %lu != %lu)\n",
+                    (ULONG)work->ConnectGeneration,
+                    (ULONG)context->Wdi.ConnectGeneration);
+        }
+        (VOID)InterlockedExchange(&context->Wdi.FwDisassocQueued, 0);
+        break;
+    }
+
     default:
         break;
     }
@@ -2503,6 +2575,13 @@ WdiQueueWork(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
     work->CompletionRequest = CompletionRequest;
     work->CompletionPortId = CompletionPortId;
     work->CompletionTransactionId = CompletionTransactionId;
+    if (MessageId == APPLE_BCM_WIFI_WORK_FW_DISASSOC) {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        work->ConnectGeneration = Context->Wdi.ConnectGeneration;
+        KeReleaseSpinLock(&Context->WdiLock, irql);
+    }
 
     WdfWorkItemEnqueue(workItem);
     return STATUS_SUCCESS;
@@ -2542,6 +2621,112 @@ WdiQueueApplyMac(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, const uint8_t Mac[6],
 
     WdfWorkItemEnqueue(workItem);
     return STATUS_SUCCESS;
+}
+
+BOOLEAN
+AppleBcmWifiWdiHasPendingConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    KIRQL irql;
+    BOOLEAN pending;
+
+    KeAcquireSpinLock(&Context->WdiLock, &irql);
+    pending = (BOOLEAN)(Context->Wdi.ConnectTask.MessageId == WDI_TASK_CONNECT);
+    KeReleaseSpinLock(&Context->WdiLock, irql);
+    return pending;
+}
+
+VOID
+AppleBcmWifiWdiQueueStrayDisassoc(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                  const uint8_t Bssid[6])
+{
+    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
+    struct apple_bcm_wifi_iovar_op disassocOp;
+    NTSTATUS status;
+
+    if (InterlockedCompareExchange(&wdi->FwDisassocQueued, 1, 0) != 0)
+        return;
+
+    RtlZeroMemory(&disassocOp, sizeof(disassocOp));
+    AppleBcmWifiBuildDisconnectOpEx(&disassocOp, Bssid,
+                                    APPLE_BCM_WIFI_REASON_DEAUTH_LEAVING);
+    status = WdiQueueWork(Context, APPLE_BCM_WIFI_WORK_FW_DISASSOC, NULL,
+                          &disassocOp, 1u, NULL, NULL, 0, 0);
+    if (!NT_SUCCESS(status)) {
+        (VOID)InterlockedExchange(&wdi->FwDisassocQueued, 0);
+    }
+}
+
+BOOLEAN
+AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    enum apple_bcm_wifi_unsolicited_disconnect_reason Reason,
+    const uint8_t *FirmwareDisassocBssid)
+{
+    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
+    KIRQL irql;
+    UINT16 portId = 0;
+    uint8_t bssid[6];
+    WDI_INDICATION_DISASSOCIATION_PARAMETERS disassoc;
+    TLV_CONTEXT tlv;
+    UINT8 *generated = NULL;
+    ULONG generatedLength = 0;
+    NDIS_STATUS ndisStatus;
+    WDI_ASSOC_STATUS wdiReason;
+
+    KeAcquireSpinLock(&Context->WdiLock, &irql);
+    if (wdi->StationAssociated == 0u || wdi->ConnectTask.MessageId != 0u) {
+        KeReleaseSpinLock(&Context->WdiLock, irql);
+        return FALSE;
+    }
+    wdi->StationAssociated = 0u;
+    portId = wdi->AssociatedPortId;
+    RtlCopyMemory(bssid, wdi->ConnectBssid, sizeof(bssid));
+    KeReleaseSpinLock(&Context->WdiLock, irql);
+
+    wdiReason = (Reason == APPLE_BCM_WIFI_UNSOLICITED_ROAM)
+                    ? WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST
+                    : WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED;
+
+    RtlZeroMemory(&disassoc, sizeof(disassoc));
+    RtlCopyMemory(disassoc.DisconnectIndicationParameters.MacAddress.Address,
+                  bssid,
+                  sizeof(disassoc.DisconnectIndicationParameters.MacAddress
+                             .Address));
+    disassoc.DisconnectIndicationParameters.DisassociationWABIReason =
+        wdiReason;
+    disassoc.Optional.NeedPeerStateCleanup_IsPresent = 1;
+    disassoc.NeedPeerStateCleanup = 0;
+
+    WdiMakeTlvContext(Context, &tlv);
+    ndisStatus = GenerateWdiIndicationDisassociation(
+        &disassoc, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
+        &generated);
+    if (ndisStatus == NDIS_STATUS_SUCCESS) {
+        (VOID)WdiIndicateGenerated(Context, WDI_INDICATION_DISASSOCIATION,
+                                   portId, WDI_TRANSACTION_ID_UNSOLICIT,
+                                   NDIS_STATUS_SUCCESS, generated,
+                                   generatedLength);
+        FreeGenerated(generated);
+    } else {
+        WdiRecordRefusal(Context, WDI_INDICATION_DISASSOCIATION,
+                         APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
+    }
+
+    AppleBcmWifiSetOperationalMedia(
+        Context, MediaConnectStateDisconnected,
+        AppleBcmWifiMediaSetStageDisconnect, FALSE);
+    AppleBcmWifiClearBufferedEapol(Context, TRUE);
+
+    if (FirmwareDisassocBssid != NULL)
+        AppleBcmWifiWdiQueueStrayDisassoc(Context, FirmwareDisassocBssid);
+
+    WDI_LOG(DPFLTR_INFO_LEVEL,
+            "unsolicited disassociation indicated: reason=%u (wdi=%lu) "
+            "port=0x%04x bssid=%02x:%02x:%02x:%02x:%02x:%02x fwDisassoc=%u\n",
+            (unsigned)Reason, (ULONG)wdiReason, portId, bssid[0], bssid[1],
+            bssid[2], bssid[3], bssid[4], bssid[5],
+            FirmwareDisassocBssid != NULL ? 1u : 0u);
+    return TRUE;
 }
 
 /* ==========================================================================
@@ -2970,6 +3155,15 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                       APPLE_BCM_WIFI_WDI_TASK_ALREADY_ACTIVE,
                       STATUS_DEVICE_BUSY);
             return;
+        }
+
+        {
+            KIRQL irql;
+
+            KeAcquireSpinLock(&Context->WdiLock, &irql);
+            wdi->StationAssociated = 0u;
+            wdi->ConnectGeneration++;
+            KeReleaseSpinLock(&Context->WdiLock, irql);
         }
 
         /* Start a fresh bounded early-EAPOL epoch only for an accepted connect.
@@ -3433,6 +3627,14 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                   PortId, TransactionId,
                   APPLE_BCM_WIFI_WDI_TASK_ALREADY_ACTIVE, STATUS_DEVICE_BUSY);
         return;
+    }
+
+    {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        wdi->ConnectGeneration++;
+        KeReleaseSpinLock(&Context->WdiLock, irql);
     }
 
     /* Stash the validated MAC for the completion to apply AFTER the reset op. */

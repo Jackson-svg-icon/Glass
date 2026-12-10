@@ -1448,10 +1448,17 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     /* Bounce-pool free lists, index-based so no pointer chasing at DISPATCH. */
     ULONG TxNextBuffer;
     uint8_t TxBufferIsDhcp[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    volatile LONG TxBufferIsEapol[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    volatile LONG PendingEapolTx;
+    KEVENT EapolTxIdle;
     ULONG RxPostedCount;
     ULONG EventPostedCount;
 
-    /* IOCTL channel. */
+    /* IOCTL channel. Serialized by IoctlMutex across concurrent PASSIVE WDI
+     * work items so background maintenance (e.g. stray-roam DISASSOC or
+     * SET_ADAPTER_CONFIGURATION MAC apply) never bounces DOT11_RESET / SCAN /
+     * CONNECT / ADD_CIPHER_KEYS with STATUS_DEVICE_BUSY. */
+    KMUTEX IoctlMutex;
     uint32_t NextRequestId;
     uint16_t NextTransactionId;
     volatile LONG IoctlPending;
@@ -1832,6 +1839,16 @@ PUCHAR AppleBcmWifiHwGetTxBuffer(
 /* Submit the current TX slot after the caller has filled FrameLength bytes. */
 BOOLEAN AppleBcmWifiHwSubmitPreparedTransmit(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG FrameLength);
+
+/* Wait up to TimeoutMs for any in-flight 802.1X/EAPOL TX frames (such as
+ * 4-way handshake M4) to finish transmitting before installing pairwise/group
+ * cipher keys (mirrors brcmfmac brcmf_netdev_wait_pend8021x). PASSIVE_LEVEL. */
+VOID AppleBcmWifiHwWaitPendingEapolTx(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG TimeoutMs);
+
+/* Clear pending EAPOL TX tracking on port reset or hardware stop. */
+VOID AppleBcmWifiHwResetPendingEapolTx(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Create the single TX flow ring for the primary interface. */
 NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
