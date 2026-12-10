@@ -2513,6 +2513,13 @@ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
      * GLOBALS +0x8c/+0x90/+0x9c (ceiling) and POWER_PERFORMANCE +0x2220 (demand
      * floor) directly from shared memory — no DevCtl IMPORT_GLOBALS needed. */
     uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * 700u) / AGXW_G17_EFFORT_MAX);
+    /* Snap to exact multiples of 100 (S1=100..S8=800, matching g16/power.rs:277)
+     * so Warm thermal cap holds solid P7 (700 = 1312 MHz) instead of dithering P6/P7. */
+    cap = ((cap + 50u) / 100u) * 100u;
+    if (cap < 100u)
+        cap = 100u;
+    if (cap > 800u)
+        cap = 800u;
     if (cap == s->pstate_cap)
     {
         b->current_effort = effort;

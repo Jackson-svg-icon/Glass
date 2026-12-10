@@ -1703,12 +1703,12 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     if (gotGpu || gotDie)
     {
         BOOLEAN activeFans = (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) > 0);
-        LONG tWarm = activeFans ? 920 : 860;
-        LONG tHot  = activeFans ? 960 : 910;
-        LONG tCrit = activeFans ? 1000 : 950;
-        LONG hWarm = activeFans ? 880 : 820;
-        LONG hHot  = activeFans ? 920 : 870;
-        LONG hCrit = activeFans ? 960 : 910;
+        LONG tWarm = activeFans ? 960 : 860;
+        LONG tHot  = activeFans ? 990 : 910;
+        LONG tCrit = activeFans ? 1030 : 950;
+        LONG hWarm = activeFans ? 910 : 820;
+        LONG hHot  = activeFans ? 950 : 870;
+        LONG hCrit = activeFans ? 990 : 910;
         const ULONG *caps = activeFans ? kCapsActive : kCapsFanless;
 
         hotDc = gpuDc > dieDc ? gpuDc : dieDc;
@@ -1797,7 +1797,7 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[93] = {
+    static const PCWSTR names[95] = {
         L"AgxwIrqCount",        L"AgxwIrqArmed",        L"AgxwIsrEntries",
         L"AgxwIsrClaims",       L"AgxwIsrUnclaimed",    L"AgxwIsrGfxMsgs",
         L"AgxwIsrGfx1Msgs",     L"AgxwIsrWakeDpc",      L"AgxwIsrOverflow",
@@ -1829,9 +1829,10 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwHwOtherCompCount", L"AgxwHwOtherCompTotalMs",
         L"AgxwHwRenderCount",    L"AgxwHwTaTotalMs",    L"AgxwHwFragTotalMs",
         L"AgxwHwOthMaxUs",       L"AgxwHwOthB0",        L"AgxwHwOthB1",
-        L"AgxwHwOthB2",          L"AgxwHwOthB3"};
+        L"AgxwHwOthB2",          L"AgxwHwOthB3",        L"AgxwSmcFanRpm",
+        L"AgxwSmcMaxFanRpm"};
     UNICODE_STRING name;
-    ULONG values[93];
+    ULONG values[95];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, prepTgtCnt, prepTgtUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
@@ -1983,11 +1984,28 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         values[90] = hwOtherB1 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB1;
         values[91] = hwOtherB2 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB2;
         values[92] = hwOtherB3 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB3;
+        values[93] = (ULONG)InterlockedCompareExchange(&St->SmcFanRpm, 0, 0);
+        values[94] = (ULONG)InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0);
     }
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
         (VOID)ZwSetValueKey(Key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
+    }
+    if (St->Boot != NULL && St->Boot->config.is_g15c && St->SharedJob != NULL)
+    {
+        UCHAR kvBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+        PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)kvBuf;
+        ULONG kvLen = 0u;
+        ULONG clusterMode = 0u;
+        RtlInitUnicodeString(&name, L"AgxwG15ClusterTaMode");
+        if (NT_SUCCESS(ZwQueryValueKey(Key, &name, KeyValuePartialInformation, kv,
+                                       (ULONG)sizeof(kvBuf), &kvLen)) &&
+            kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG))
+        {
+            RtlCopyMemory(&clusterMode, kv->Data, sizeof(ULONG));
+        }
+        agxw_g15_job_set_cluster_ta_mode(St->SharedJob, clusterMode);
     }
 }
 
@@ -2117,7 +2135,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
         RtlCopyMemory(&st->JournalCopy, &st->Journal, sizeof(st->JournalCopy));
         KeReleaseSpinLock(&st->JournalLock, irql);
         status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
-                                         KEY_WRITE, &key);
+                                         KEY_READ | KEY_WRITE, &key);
         if (NT_SUCCESS(status))
         {
             RtlInitUnicodeString(&name, L"AgxwDdiJournal");
@@ -6819,7 +6837,7 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
     if (st->Boot->current_effort != 0u)
     {
         ULONG holdMs = st->IdleEffortHoldMs;
-        if (InterlockedCompareExchange(&st->ThermalLevel, 0, 0) >= 1 && holdMs > 32u)
+        if (InterlockedCompareExchange(&st->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
             holdMs = 32u;
         if (now >= lastWork && now - lastWork >= (ULONGLONG)holdMs * 10000ULL)
             return TRUE;
@@ -7131,9 +7149,9 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         if ((wasDraw || wasCompute) && result == AGXW_G17_JOB_SERVICE_PENDING &&
             agxw_g17_job_needs_settle(vm->Job) != 0)
         {
-            for (ULONG settle = 0u; settle < 4u; settle++)
+            for (ULONG settle = 0u; settle < 6u; settle++)
             {
-                KeStallExecutionProcessor(3u);
+                KeStallExecutionProcessor(1u);
                 result = agxw_g17_job_service(vm->Job, &tag);
                 if (result != AGXW_G17_JOB_SERVICE_PENDING)
                 {
@@ -7575,7 +7593,7 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
         if (St->Boot != NULL && St->Boot->current_effort != 0u)
         {
             ULONG holdMs = St->IdleEffortHoldMs;
-            if (InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 1 && holdMs > 32u)
+            if (InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
                 holdMs = 32u;
             if (now >= lastWork && now - lastWork >= (ULONGLONG)holdMs * 10000ULL)
                 (VOID)agxw_g17_boot_set_effort(St->Boot, 0u);

@@ -131,10 +131,13 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
          * writes, not unmapped reads (advertising SOFT_FAULTS makes Mesa speculate
          * unguarded loads from NULL+offset -> UL1C level-0 unmapped read faults). */
         out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+                        AGXW_G17_FEATURE_FEW_PRIMITIVES |
                         AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                         AGXW_G17_FEATURE_RENDER_RAY_QUERY |
                         AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
                         AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                        AGXW_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                        AGXW_G17_FEATURE_RENDER_MESH_OUTPUT |
                         AGXW_G17_FEATURE_VDM_USC_INVALIDATE |
                         AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                         AGXW_G17_FEATURE_ORDERED_PARTIAL_RENDERS |
