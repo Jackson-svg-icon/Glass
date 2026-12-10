@@ -10148,6 +10148,103 @@ AppleBcmWifiHwDownloadClm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     return status;
 }
 
+NTSTATUS
+AppleBcmWifiHwGetCountry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                         struct apple_bcm_wifi_country *Out)
+{
+    UCHAR reply[APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES];
+    uint16_t responseLength = 0;
+    NTSTATUS status;
+
+    if (Context == NULL || Out == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Context->Hardware.HostReady)
+        return STATUS_DEVICE_NOT_READY;
+
+    RtlZeroMemory(reply, sizeof(reply));
+    status = AppleBcmWifiHwIovarGet(Context, "country", reply,
+                                    (uint16_t)sizeof(reply), &responseLength);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!AppleBcmWifiParseCountryReply(reply, (size_t)responseLength, Out))
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleBcmWifiHwSetCountry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                         const char Alpha2[2])
+{
+    struct apple_bcm_wifi_country current;
+    struct apple_bcm_wifi_iovar_op op;
+    NTSTATUS status;
+    int32_t appliedRev = 0;
+
+    if (Context == NULL || !AppleWifiCountryIsValid(Alpha2))
+        return STATUS_INVALID_PARAMETER;
+    if (!Context->Hardware.HostReady)
+        return STATUS_DEVICE_NOT_READY;
+
+    /* Match brcmf_cfg80211_update_country(): GET first and skip redundant SET
+     * when firmware is already operating under this ISO-3166 alpha-2 code. */
+    RtlZeroMemory(&current, sizeof(current));
+    if (NT_SUCCESS(AppleBcmWifiHwGetCountry(Context, &current))) {
+        if (current.country_abbrev[0] == Alpha2[0] &&
+            current.country_abbrev[1] == Alpha2[1] &&
+            current.ccode[0] == Alpha2[0] && current.ccode[1] == Alpha2[1]) {
+            Context->ActiveCountry[0] = Alpha2[0];
+            Context->ActiveCountry[1] = Alpha2[1];
+            Context->ActiveCountryValid = TRUE;
+            Context->ActiveCountryRev = current.rev;
+            HW_LOG(DPFLTR_INFO_LEVEL,
+                   "country %c%c already active in firmware (%.3s rev %ld)\n",
+                   Alpha2[0], Alpha2[1], current.ccode, (long)current.rev);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* Every Apple Silicon DTS sets brcm,ccode-map-trivial (ISO-3166 alpha-2
+     * with rev=0). If a board's CLM blob rejects rev=0 for a specific country,
+     * fall back once to rev=-1 so firmware picks its default table revision. */
+    if (!AppleBcmWifiBuildCountrySetOp(&op, Alpha2, 0))
+        return STATUS_INVALID_PARAMETER;
+    status = AppleBcmWifiHwIoctl(Context, op.command, op.payload,
+                                 op.payload_length, NULL, 0, NULL);
+    if (!NT_SUCCESS(status)) {
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "country %c%c rev=0 rejected (0x%08lx); retrying with rev=-1\n",
+               Alpha2[0], Alpha2[1], (ULONG)status);
+        appliedRev = -1;
+        if (!AppleBcmWifiBuildCountrySetOp(&op, Alpha2, -1))
+            return STATUS_INVALID_PARAMETER;
+        status = AppleBcmWifiHwIoctl(Context, op.command, op.payload,
+                                     op.payload_length, NULL, 0, NULL);
+    }
+    if (!NT_SUCCESS(status)) {
+        HW_LOG(DPFLTR_WARNING_LEVEL,
+               "firmware rejected country %c%c (0x%08lx); keeping existing "
+               "regulatory domain\n",
+               Alpha2[0], Alpha2[1], (ULONG)status);
+        return status;
+    }
+
+    Context->ActiveCountry[0] = Alpha2[0];
+    Context->ActiveCountry[1] = Alpha2[1];
+    Context->ActiveCountryValid = TRUE;
+    Context->ActiveCountryRev = appliedRev;
+    if (NT_SUCCESS(AppleBcmWifiHwGetCountry(Context, &current))) {
+        Context->ActiveCountryRev = current.rev;
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "country %c%c active in firmware (abbrev=%.3s ccode=%.3s rev=%ld)\n",
+               Alpha2[0], Alpha2[1], current.country_abbrev, current.ccode,
+               (long)current.rev);
+    } else {
+        HW_LOG(DPFLTR_INFO_LEVEL, "country %c%c set in firmware (rev=%ld)\n",
+               Alpha2[0], Alpha2[1], (long)appliedRev);
+    }
+    return STATUS_SUCCESS;
+}
+
 /*
  * Activate firmware events at the CORRECT wcc mask length (0.85.0.0 fixed the
  * GET buffer cap; 0.86.0.0 fixes the LENGTH). This Apple part is "wcc": its

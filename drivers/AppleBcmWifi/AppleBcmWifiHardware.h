@@ -1805,6 +1805,16 @@ NTSTATUS AppleBcmWifiHwDownloadClm(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
     uint32_t Length, uint32_t *BytesPushed);
 
+/* Query or apply the Broadcom "country" iovar (struct brcmf_fil_country_le).
+ * Mirrors Linux brcmf_cfg80211_update_country with Apple's trivial ISO-3166
+ * mapping (rev=0, falling back to rev=-1 if firmware requests default rev).
+ * Non-fatal: callers keep firmware's existing regulatory table on refusal. */
+NTSTATUS AppleBcmWifiHwGetCountry(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    struct apple_bcm_wifi_country *Out);
+NTSTATUS AppleBcmWifiHwSetCountry(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const char Alpha2[2]);
+
 BOOLEAN AppleBcmWifiHwHasTxSpace(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
