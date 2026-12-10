@@ -64,7 +64,7 @@
  * silently ignored -- a drop counter that never moves is evidence, and one
  * that does move is a tuning signal.
  */
-#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
+#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 1024u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
 #define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 

@@ -3465,9 +3465,9 @@ AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * which is what a stalled receiver wants; either way the count is what makes
  * the condition visible instead of silent.
  */
-VOID
-AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                            const UCHAR *Frame, ULONG FrameLength)
+BOOLEAN
+AppleBcmWifiIndicateReceiveDeferred(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                    const UCHAR *Frame, ULONG FrameLength)
 {
     KIRQL irql;
     BOOLEAN isEapol = FALSE;
@@ -3475,7 +3475,7 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     if (Context->RxStage == NULL || FrameLength == 0 ||
         FrameLength > APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE)
-        return;
+        return FALSE;
 
     /* v59 EAPOL datapath trace: the mirror of the TX trace. If the AP's M1/M3
      * reach the host, they surface here as ethertype 0x888E with SA = the AP. */
@@ -3518,20 +3518,33 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                     Context->PendingEapolCount;
         }
         KeReleaseSpinLock(&Context->RxStageLock, irql);
-        return;
+        return FALSE;
     }
     AppleBcmWifiStageReceiveLocked(Context, Frame, FrameLength);
     KeReleaseSpinLock(&Context->RxStageLock, irql);
+    return TRUE;
+}
 
-    /*
-     * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
-     * the queue exists AND the framework has enabled notifications: the
-     * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
-     * notifications are disabled is a violation. Frames staged while disabled
-     * are not lost -- they stay in the FIFO and are flushed by the notify that
-     * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
-     */
+/*
+ * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
+ * the queue exists AND the framework has enabled notifications: the
+ * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
+ * notifications are disabled is a violation. Frames staged while disabled
+ * are not lost -- they stay in the FIFO and are flushed by the notify that
+ * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
+ */
+VOID
+AppleBcmWifiFlushRxNotification(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
     AppleBcmWifiNotifyRxAvailable(Context);
+}
+
+VOID
+AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                            const UCHAR *Frame, ULONG FrameLength)
+{
+    if (AppleBcmWifiIndicateReceiveDeferred(Context, Frame, FrameLength))
+        AppleBcmWifiNotifyRxAvailable(Context);
 }
 
 /*
@@ -3838,6 +3851,7 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                   Context->Wdi.ConnectBssid);
     } else {
         Context->LinkUp = FALSE;
+        AppleBcmWifiHwDetachUnicastFlowRing(Context);
         AppleBcmWifiSetOperationalMedia(
             Context, MediaConnectStateDisconnected,
             AppleBcmWifiMediaSetStageDisconnect, FALSE);
@@ -4253,6 +4267,7 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
     ULONG index;
+    ULONG batchSubmitted = 0;
 
     /* v61: proof the OS is polling this queue at all. */
     context->StartTelemetry.dp_tx_advance_calls++;
@@ -4267,11 +4282,17 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
 
         if (!AppleBcmWifiPrepareTxPacket(context, fragmentRing, packet,
                                          &preparedLength) ||
-            !AppleBcmWifiHwSubmitPreparedTransmit(context, preparedLength))
+            !AppleBcmWifiHwSubmitPreparedTransmitEx(context, preparedLength,
+                                                    FALSE))
             InterlockedIncrement(&context->TxDropped);
-        else
+        else {
             InterlockedIncrement(&context->TxSubmitted);
+            batchSubmitted++;
+        }
     }
+
+    if (batchSubmitted != 0)
+        AppleBcmWifiHwRingDoorbell(context);
 
     /* Release every packet and every fragment back to NetAdapterCx. */
     packetRing->BeginIndex = packetRing->EndIndex;
