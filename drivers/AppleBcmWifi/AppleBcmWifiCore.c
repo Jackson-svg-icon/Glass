@@ -2862,6 +2862,8 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
         ToUpperAscii("USI", expected_vendor_name, sizeof(expected_vendor_name));
     } else if (strcmp(Manifest->otp_bluetooth_vendor, "a") == 0) {
         ToUpperAscii("AMKOR", expected_vendor_name, sizeof(expected_vendor_name));
+    } else if (strcmp(Manifest->otp_bluetooth_vendor, "m") == 0) {
+        ToUpperAscii("MUR", expected_vendor_name, sizeof(expected_vendor_name));
     } else {
         ManifestSetError(Error, ErrorSize,
                          "bluetooth OTP vendor has no proven macOS-filename "
