@@ -658,7 +658,6 @@ struct pmgr_sequence_model {
 };
 
 static struct pmgr_sequence_model *sequence_model;
-static int sequence_current_domain;
 
 static uint32_t sequence_read(void *opaque)
 {
@@ -671,7 +670,6 @@ static uint32_t sequence_read(void *opaque)
             break;
     if (i == sequence_model->touch_count)
         sequence_model->touched[sequence_model->touch_count++] = domain;
-    sequence_current_domain = domain;
     return model->value;
 }
 
@@ -680,7 +678,6 @@ static void sequence_write(void *opaque, uint32_t value)
     struct pmgr_model *model = opaque;
     int domain = (int)(model - sequence_model->domains);
 
-    sequence_current_domain = domain;
     model->writes++;
     if (domain == sequence_model->refuse_domain) {
         /* Accept the write but never report ACTUAL=ACTIVE. */
@@ -741,7 +738,6 @@ static void init_sequence_model(struct pmgr_sequence_model *model,
     for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
         model->domains[i].value = value;
     sequence_model = model;
-    sequence_current_domain = -1;
 }
 
 static void test_pmgr_sequence_executes_in_table_order(void)
