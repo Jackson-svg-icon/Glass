@@ -1125,7 +1125,7 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
  * Bluetooth function would be far worse.
  */
 #define APPLE_BCM_WIFI_RX_BUFFER_SIZE 2048u
-#define APPLE_BCM_WIFI_RX_BUFFER_COUNT 512u
+#define APPLE_BCM_WIFI_RX_BUFFER_COUNT 1024u
 #define APPLE_BCM_WIFI_TX_BUFFER_SIZE 2048u
 #define APPLE_BCM_WIFI_TX_BUFFER_COUNT 512u
 #define APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE 4096u
@@ -1796,9 +1796,21 @@ NTSTATUS AppleBcmWifiHwIoctl(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
 
 /* Chunked CLM regulatory-blob download ("clmload"); without it the firmware has
  * no regulatory table and "chanspecs" is empty. BytesPushed may be NULL. */
+NTSTATUS AppleBcmWifiHwDownloadBlob(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const char *LoadVar,
+    const char *StatusVar, const UCHAR *Data, uint32_t Length,
+    uint32_t *BytesPushed, uint32_t *FwStatusOut);
+
 NTSTATUS AppleBcmWifiHwDownloadClm(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
     uint32_t Length, uint32_t *BytesPushed);
+
+BOOLEAN AppleBcmWifiHwHasTxSpace(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+NTSTATUS AppleBcmWifiHwSetIovarU32(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const char *Name,
+    uint32_t Value);
 
 /* Activate firmware events (read-modify-write "event_msgs" at the firmware's own
  * mask length). Without it the chip emits no ESCAN_RESULT/LINK events. */
@@ -1962,6 +1974,9 @@ BOOLEAN AppleBcmWifiIndicateReceiveDeferred(
     ULONG FrameLength);
 
 VOID AppleBcmWifiFlushRxNotification(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+VOID AppleBcmWifiNotifyTxSpaceAvailable(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Called when a firmware event has been decoded; drives link state. */
