@@ -167,7 +167,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
         caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
         caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
+        caps->PointerCaps.Monochrome = 1;
         caps->PointerCaps.Color = 1;
+        caps->PointerCaps.MaskedColor = 1;
     }
 #endif
     caps->MaxOverlays = 1;

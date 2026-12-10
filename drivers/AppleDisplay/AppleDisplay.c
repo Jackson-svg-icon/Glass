@@ -3178,7 +3178,9 @@ static NTSTATUS AppleDisplayQueryAdapterInfo(
                 Cursor->CapabilityReady && Cursor->AdmissionOpen) {
                 Caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
                 Caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
-                Caps->PointerCaps.Color = 1;
+                Caps->PointerCaps.Monochrome = 1;
+        Caps->PointerCaps.Color = 1;
+        Caps->PointerCaps.MaskedColor = 1;
             }
         }
         KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);

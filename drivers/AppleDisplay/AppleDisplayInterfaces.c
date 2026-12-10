@@ -2064,9 +2064,9 @@ NTSTATUS AppleDisplaySetPointerShape(
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return STATUS_NOT_IMPLEMENTED;
 #else
-    /* DCP's blend surface consumes premultiplied 32-bpp ARGB only. Never
-     * claim monochrome or XOR/masked cursors that this path cannot express. */
-    if (pSetPointerShape->Flags.Value != 0x2u)
+    if (pSetPointerShape->Flags.Value != 0x1u &&
+        pSetPointerShape->Flags.Value != 0x2u &&
+        pSetPointerShape->Flags.Value != 0x4u)
         return STATUS_NOT_SUPPORTED;
     if (!Device->Committed)
         return STATUS_SUCCESS;
@@ -2095,12 +2095,28 @@ NTSTATUS AppleDisplaySetPointerShape(
     ShadowAddress = Cursor->Shadows[ShadowIndex].CpuAddress;
     KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
-            pSetPointerShape->pPixels, pSetPointerShape->Width,
-            pSetPointerShape->Height, pSetPointerShape->Pitch,
-            pSetPointerShape->XHot, pSetPointerShape->YHot,
-            ShadowAddress,
-            ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        if (pSetPointerShape->Flags.Value == 0x1u) {
+            CoreStatus = asi_disp_cursor_copy_monochrome(
+                pSetPointerShape->pPixels, pSetPointerShape->Width,
+                pSetPointerShape->Height, pSetPointerShape->Pitch,
+                pSetPointerShape->XHot, pSetPointerShape->YHot,
+                ShadowAddress,
+                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        } else if (pSetPointerShape->Flags.Value == 0x4u) {
+            CoreStatus = asi_disp_cursor_copy_masked_color(
+                pSetPointerShape->pPixels, pSetPointerShape->Width,
+                pSetPointerShape->Height, pSetPointerShape->Pitch,
+                pSetPointerShape->XHot, pSetPointerShape->YHot,
+                ShadowAddress,
+                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        } else {
+            CoreStatus = asi_disp_cursor_copy_argb(
+                pSetPointerShape->pPixels, pSetPointerShape->Width,
+                pSetPointerShape->Height, pSetPointerShape->Pitch,
+                pSetPointerShape->XHot, pSetPointerShape->YHot,
+                ShadowAddress,
+                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
         ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);
