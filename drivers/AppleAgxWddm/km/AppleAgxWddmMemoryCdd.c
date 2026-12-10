@@ -193,6 +193,59 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
     }
 
     KeMemoryBarrier();
+    {
+        const SIZE_T kFastChunkPages = 1024u;
+        const SIZE_T kFastChunkBytes = kFastChunkPages * PAGE_SIZE;
+        SIZE_T mdl_bytes = MmSizeOfMdl(NULL, kFastChunkBytes + PAGE_SIZE);
+        PMDL fast_mdl = (PMDL)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, mdl_bytes, AGXW_POOL_TAG);
+
+        if (fast_mdl != NULL) {
+            while (copied_bytes < Length) {
+                uint64_t source_offset = ApertureOffset + copied_bytes;
+                SIZE_T chunk_first_page = (SIZE_T)(source_offset / PAGE_SIZE);
+                SIZE_T chunk_page_offset =
+                    (SIZE_T)(source_offset & (PAGE_SIZE - 1u));
+                SIZE_T chunk = Length - copied_bytes;
+                SIZE_T chunk_pages;
+                PPFN_NUMBER pfns;
+                PVOID mapping;
+                BOOLEAN mapped_cached = TRUE;
+
+                if (chunk > kFastChunkBytes)
+                    chunk = kFastChunkBytes;
+                chunk_pages =
+                    (chunk_page_offset + chunk + PAGE_SIZE - 1u) / PAGE_SIZE;
+                MmInitializeMdl(fast_mdl, NULL, (ULONG)(chunk_pages * PAGE_SIZE));
+                fast_mdl->MdlFlags |= MDL_PAGES_LOCKED;
+                pfns = MmGetMdlPfnArray(fast_mdl);
+                RtlCopyMemory(
+                    pfns, &Adapter->AperturePagePfns[chunk_first_page],
+                    chunk_pages * sizeof(*pfns));
+                mapping = MmMapLockedPagesSpecifyCache(
+                    fast_mdl, KernelMode, MmCached, NULL, FALSE,
+                    NormalPagePriority | MdlMappingNoExecute);
+                if (mapping == NULL) {
+                    mapped_cached = FALSE;
+                    mapping = MmMapLockedPagesSpecifyCache(
+                        fast_mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                        NormalPagePriority | MdlMappingNoExecute);
+                }
+                if (mapping == NULL)
+                    break;
+                if (mapped_cached && allocation->Plan.cached == 0u)
+                    KeFlushIoBuffers(fast_mdl, TRUE, TRUE);
+                RtlCopyMemory(
+                    (PUCHAR)Destination + copied_bytes,
+                    (PUCHAR)mapping + chunk_page_offset, chunk);
+                if (mapped_cached && allocation->Plan.cached == 0u)
+                    KeFlushIoBuffers(fast_mdl, TRUE, TRUE);
+                MmUnmapLockedPages(mapping, fast_mdl);
+                copied_bytes += chunk;
+            }
+            ExFreePoolWithTag(fast_mdl, AGXW_POOL_TAG);
+        }
+    }
     while (copied_bytes < Length) {
         uint64_t source_offset = ApertureOffset + copied_bytes;
         SIZE_T page_index = (SIZE_T)(source_offset / PAGE_SIZE);

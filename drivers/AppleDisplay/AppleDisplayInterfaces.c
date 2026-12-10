@@ -677,7 +677,10 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV2(
     OutCaps->supports_present_completion = 0;
     OutCaps->supports_vsync = 0;
     OutCaps->requires_quiesce_for_retirement = 1;
-    OutCaps->dva_window_base = APPLE_DISPLAY_DART_IOVA_BASE;
+    OutCaps->dva_window_base =
+        Device->DcpPlatform.DcpDart.Runtime.iova_base != 0u
+            ? Device->DcpPlatform.DcpDart.Runtime.iova_base
+            : APPLE_DISPLAY_DART_IOVA_BASE;
     OutCaps->dva_window_size = APPLE_DISPLAY_DART_IOVA_LENGTH;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
@@ -1166,7 +1169,10 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     OutCaps->max_outstanding_presents = 1;
     OutCaps->frame_period_ns =
         Device->DcpPlatform.Rtkit.Swap.frame_period_ns;
-    OutCaps->dva_window_base = APPLE_DISPLAY_DART_IOVA_BASE;
+    OutCaps->dva_window_base =
+        Device->DcpPlatform.DcpDart.Runtime.iova_base != 0u
+            ? Device->DcpPlatform.DcpDart.Runtime.iova_base
+            : APPLE_DISPLAY_DART_IOVA_BASE;
     OutCaps->dva_window_size = APPLE_DISPLAY_DART_IOVA_LENGTH;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
