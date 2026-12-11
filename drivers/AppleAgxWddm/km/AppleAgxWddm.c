@@ -1846,6 +1846,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (adapter->TopoBlankInit) {
+        (VOID)InterlockedExchange(&adapter->TopoBlankStopping, 0);
+    }
 
     /*
      * FAIL CLOSED ON A LIVE RESTART.

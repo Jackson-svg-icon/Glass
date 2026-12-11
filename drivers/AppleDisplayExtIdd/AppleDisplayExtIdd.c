@@ -1093,7 +1093,12 @@ static VOID StopHotplugThread(_Inout_ PIDD_ADAPTER_CTX ACtx)
         SetEvent(ACtx->HotplugStopEvent);
     }
     if (ACtx->HotplugThread != NULL) {
-        WaitForSingleObject(ACtx->HotplugThread, INFINITE);
+        for (;;) {
+            CancelSynchronousIo(ACtx->HotplugThread);
+            if (WaitForSingleObject(ACtx->HotplugThread, 100) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
         CloseHandle(ACtx->HotplugThread);
         ACtx->HotplugThread = NULL;
     }
