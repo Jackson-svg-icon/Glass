@@ -1194,7 +1194,9 @@ static NTSTATUS AgxwG17OwnSlotChunksAllocate(AGXW_G17_PRIMARY_POOL *pool,
                 status = STATUS_INSUFFICIENT_RESOURCES; break;
             }
             own_raw = (uint64_t)MmGetPhysicalAddress(s->OwnRaw[chunk]).QuadPart;
-            if (own_raw == 0 || own_raw > (UINT64_C(1) << 42) - AGXW_G17_PRIMARY_CHUNK_BYTES) {
+            if (own_raw == 0 ||
+                own_raw > (uint64_t)high.QuadPart ||
+                (uint64_t)high.QuadPart - own_raw < AGXW_G17_PRIMARY_CHUNK_BYTES - 1u) {
                 status = STATUS_INVALID_ADDRESS; break;
             }
             own_aligned = (own_raw + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) &
@@ -1405,20 +1407,26 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     struct agxw_unified_snapshot_slot_v1 *record;
     ULONG requested = 0;
+    const struct agxw_hardware_profile *profile;
+    uint64_t paLimit;
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)) ||
+        !agxw_profile_is_unified(AgxwHardwareProfile(Adapter)) ||
         !Adapter->G17PrimaryWriteContract || Adapter->Started ||
         Adapter->Stopping || Adapter->G17PrimaryPool != NULL)
         return STATUS_INVALID_DEVICE_STATE;
+    profile = AgxwHardwareProfile(Adapter);
+    paLimit = (profile->uat.oas != 0u) ? (UINT64_C(1) << profile->uat.oas) : (UINT64_C(1) << 42);
     pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
     if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     pool->TotalPages =
-        (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
-            ? AGXW_G17_PRIMARY_PAGES_J516C
-            : AGXW_G17_PRIMARY_PAGES_J813;
+        (profile->id == AGXW_PROFILE_J313)
+            ? AGXW_G17_PRIMARY_PAGES_J313
+            : ((profile->id == AGXW_PROFILE_J516C)
+                   ? AGXW_G17_PRIMARY_PAGES_J516C
+                   : AGXW_G17_PRIMARY_PAGES_J813);
     pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
     low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
+    high.QuadPart = (LONGLONG)(paLimit - 1u);
     boundary.QuadPart = 0;
     for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++) {
         uint64_t raw, aligned;
@@ -1427,7 +1435,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
             MmNonCached, MM_ANY_NODE_OK);
         if (pool->Raw[chunk] == NULL) goto Fail;
         raw = (uint64_t)MmGetPhysicalAddress(pool->Raw[chunk]).QuadPart;
-        if (raw == 0 || raw > (UINT64_C(1) << 42) - AGXW_G17_PRIMARY_CHUNK_BYTES) {
+        if (raw == 0 || raw > paLimit - AGXW_G17_PRIMARY_CHUNK_BYTES) {
             status = STATUS_INVALID_ADDRESS; goto Fail;
         }
         aligned = (raw + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) &
@@ -1465,7 +1473,8 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     }
     RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ||
+        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J313)
         AgxwG17StartPrimaryPoolHelpers(pool);
 #endif
     KeMemoryBarrier();

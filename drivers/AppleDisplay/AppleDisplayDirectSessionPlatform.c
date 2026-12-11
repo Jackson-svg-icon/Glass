@@ -620,26 +620,23 @@ static void J813sReleaseTable(void *Opaque, uint64_t *CpuAddress,
      * one page in a one-shot gate is harmless. */
 }
 
-/* Item 6: DCP sid on the DCP DART, scanout and PIODMA sids on disp0's. */
-static int J813sInvalidate(void *Opaque, uint32_t Sid)
+/* Item 6: DCP stream on the DCP DART, scanout and PIODMA streams on disp0's.
+ * Dispatched by stream index (not SID alone) because J313 uses SID 0 on both
+ * dart-dcp and dart-disp0. */
+static int J813sInvalidateStream(void *Opaque, uint32_t Stream, uint32_t Sid)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
     const struct asi_dcp_board_config *Board =
         C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     const struct ntasi_dart_t8110_handoff_mmio_io *Io;
     uint32_t Reads = 0;
-    unsigned Stream;
     int Status;
 
-    if (Sid == Board->sid_dcp) {
+    if (Stream == ASI_DIRECT_STREAM_DCP) {
         Io = &C->DcpDartIo;
-        Stream = ASI_DIRECT_STREAM_DCP;
-    } else if (Sid == Board->sid_piodma) {
+    } else if (Stream == ASI_DIRECT_STREAM_PIODMA ||
+               Stream == ASI_DIRECT_STREAM_SCANOUT) {
         Io = &C->Disp0DartIo;
-        Stream = ASI_DIRECT_STREAM_PIODMA;
-    } else if (Sid == Board->sid_scanout) {
-        Io = &C->Disp0DartIo;
-        Stream = ASI_DIRECT_STREAM_SCANOUT;
     } else {
         return -1;
     }
@@ -648,8 +645,11 @@ static int J813sInvalidate(void *Opaque, uint32_t Sid)
         struct ntasi_dart_t8110_handoff_mmio_io Timed = *Io;
 
         Timed.read32 = J813sDartReadStalled;
-        Status = ntasi_dart_t8110_handoff_invalidate(
-            &Timed, Sid, J813S_RANGE_POLLS, &Reads);
+        Status = Board->dart_t8020
+                     ? ntasi_dart_t8020_handoff_invalidate(
+                           &Timed, Sid, J813S_RANGE_POLLS, &Reads)
+                     : ntasi_dart_t8110_handoff_invalidate(
+                           &Timed, Sid, J813S_RANGE_POLLS, &Reads);
     }
     C->Gate->streams[Stream].invalidations++;
     if (Status != NTASI_DART_T8110_HANDOFF_MMIO_OK) {
@@ -659,6 +659,21 @@ static int J813sInvalidate(void *Opaque, uint32_t Sid)
                    : -1;
     }
     return 0;
+}
+
+static int J813sInvalidate(void *Opaque, uint32_t Sid)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    const struct asi_dcp_board_config *Board =
+        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+
+    if (Sid == Board->sid_dcp)
+        return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_DCP, Sid);
+    if (Sid == Board->sid_piodma)
+        return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_PIODMA, Sid);
+    if (Sid == Board->sid_scanout)
+        return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_SCANOUT, Sid);
+    return -1;
 }
 
 /* Range build, R1/R5/R8: the scanout stream's range form on disp0's DART,
@@ -705,6 +720,49 @@ static int J813sDartErrors(void *Opaque, struct asi_direct_dart_snapshot *Snap)
     const struct asi_dcp_board_config *Board =
         C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     uint32_t Disp0Params3 = 0, DcpParams3 = 0;
+
+    if (Board->dart_t8020) {
+        uint32_t Disp0Err = 0, DcpErr = 0;
+
+        /* T8020 fault registers (+0x40/+0x50/+0x54/+0x60). Never read T8110's
+         * +0x100 here: on T8020 that offset is TCR[0] (TRANSLATE_ENABLE). */
+        if (J813sDartRead32(&C->Disp0Dart, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET,
+                            &Disp0Err) != 0 ||
+            J813sDartRead32(&C->Disp0Dart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_LO_OFFSET,
+                            &Snap->sid0_lo) != 0 ||
+            J813sDartRead32(&C->Disp0Dart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_HI_OFFSET,
+                            &Snap->sid0_hi) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                            &Snap->disp0_diag) != 0 ||
+            J813sDartRead32(&C->DcpDart, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET,
+                            &DcpErr) != 0 ||
+            J813sDartRead32(&C->DcpDart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_LO_OFFSET,
+                            &Snap->sid23_lo) != 0 ||
+            J813sDartRead32(&C->DcpDart,
+                            NTASI_DART_T8020_HANDOFF_ERROR_ADDR_HI_OFFSET,
+                            &Snap->sid23_hi) != 0 ||
+            J813sDartRead32(&C->DcpDart, NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                            &Snap->dcp_diag) != 0)
+            return ASI_DIRECT_ERR_MAP;
+        Snap->disp0_block = Disp0Err;
+        Snap->disp0_bitmap =
+            (Disp0Err & NTASI_DART_T8020_HANDOFF_ERROR_FLAG) != 0u
+                ? (UINT32_C(1) << ((Disp0Err &
+                                    NTASI_DART_T8020_HANDOFF_ERROR_STREAM_MASK) >>
+                                   NTASI_DART_T8020_HANDOFF_ERROR_STREAM_SHIFT))
+                : 0u;
+        Snap->dcp_block = DcpErr;
+        Snap->dcp_bitmap =
+            (DcpErr & NTASI_DART_T8020_HANDOFF_ERROR_FLAG) != 0u
+                ? (UINT32_C(1) << ((DcpErr &
+                                    NTASI_DART_T8020_HANDOFF_ERROR_STREAM_MASK) >>
+                                   NTASI_DART_T8020_HANDOFF_ERROR_STREAM_SHIFT))
+                : 0u;
+        return 0;
+    }
 
     if (J813sDartRead32(&C->Disp0Dart, ASI_DIRECT_DART_PARAMS3, &Disp0Params3) != 0 ||
         J813sDartRead32(&C->DcpDart, ASI_DIRECT_DART_PARAMS3, &DcpParams3) != 0)
@@ -899,6 +957,7 @@ static const struct asi_direct_session_ops J813sOps = {
     .prop_free = J813sPropFree,
     .crashed = J813sCrashed,
     .now_ticks_24mhz = J813sNowTicks24Mhz,
+    .invalidate_stream = J813sInvalidateStream,
 };
 
 /* ---- Mappings ---- */
@@ -974,7 +1033,11 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
             i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
 
         RtlZeroMemory(&Snap, sizeof(Snap));
-        G->attach_status = ntasi_dart_t8110_handoff_attach(&Snap, Io, Sid[i]);
+        G->attach_status = Board->dart_t8020
+                               ? ntasi_dart_t8020_handoff_attach(
+                                     &Snap, Io, Sid[i])
+                               : ntasi_dart_t8110_handoff_attach(
+                                     &Snap, Io, Sid[i]);
         G->tcr = Snap.tcr;
         G->ttbr = Snap.ttbr;
         G->pa_width = Snap.pa_width;
@@ -1216,6 +1279,19 @@ static VOID J813sReadDartErrors(
         Regs = MmMapIoSpaceEx(Pa, MapLen, PAGE_READONLY | PAGE_NOCACHE);
         if (Regs == NULL) {
             Dart[i].status = ASI_DIRECT_ERR_MAP;
+            continue;
+        }
+        if (Board->dart_t8020) {
+            Dart[i].error =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET);
+            Dart[i].streams =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_STREAMS_ENABLE_OFFSET);
+            Dart[i].addr_lo =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_ADDR_LO_OFFSET);
+            Dart[i].addr_hi =
+                J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_ADDR_HI_OFFSET);
+            MmUnmapIoSpace(Regs, MapLen);
+            Dart[i].status = ASI_DIRECT_OK;
             continue;
         }
         Dart[i].params3 = J813sRead(Regs, ASI_DIRECT_DART_PARAMS3);
@@ -3493,7 +3569,8 @@ static BOOLEAN J813sExternalRam(PDIRECT_SESSION_CONTEXT C, uint64_t Pa)
 {
     PPHYSICAL_MEMORY_RANGE R;
     if (C->Ram == NULL || Pa == 0 || (Pa & (J813S_PAGE - 1u)) != 0 ||
-        Pa > MAXULONGLONG - J813S_PAGE)
+        Pa > MAXULONGLONG - J813S_PAGE ||
+        (C->HighestPhysical != 0 && Pa + J813S_PAGE - 1u > C->HighestPhysical))
         return FALSE;
     for (R = C->Ram; R->BaseAddress.QuadPart || R->NumberOfBytes.QuadPart; R++) {
         uint64_t Base = (uint64_t)R->BaseAddress.QuadPart;

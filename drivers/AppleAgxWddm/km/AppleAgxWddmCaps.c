@@ -672,6 +672,7 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     struct agxw_unified_runtime_capabilities *Output)
 {
     BOOLEAN isJ516c;
+    BOOLEAN isJ313;
     BOOLEAN completionOk;
     uint32_t expectedChipId;
     uint32_t expectedGen;
@@ -681,7 +682,8 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_NOT_SUPPORTED;
     isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
-    completionOk = isJ516c
+    isJ313 = AgxwIsJ313UnifiedOwner(Adapter);
+    completionOk = (isJ516c || isJ313)
         ? (Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==
@@ -690,8 +692,8 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
                APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
-    expectedChipId = isJ516c ? 0x6031u : 0x8142u;
-    expectedGen = isJ516c ? 15u : 17u;
+    expectedChipId = isJ313 ? 0x8103u : (isJ516c ? 0x6031u : 0x8142u);
+    expectedGen = isJ313 ? 13u : (isJ516c ? 15u : 17u);
     expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||

@@ -849,7 +849,7 @@ NTSTATUS AgxwSubmitArgumentsValidate(
         if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
             Adapter->Identity.gpu_generation != 13u &&
             (!Adapter->G17PrimaryWriteContract ||
-             !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter))))
+             !agxw_profile_is_unified(AgxwHardwareProfile(Adapter))))
             return STATUS_NOT_SUPPORTED;
         if (Adapter->G17PrimaryWriteContract &&
             p->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) {

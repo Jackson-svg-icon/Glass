@@ -4166,6 +4166,10 @@ struct agxw_va_layout {
 #define AGXW_J516C_DRIVER_END    UINT64_C(0x1080000000)
 #define AGXW_J516C_DRIVER2_START UINT64_C(0x7000000000)
 #define AGXW_J516C_DRIVER2_END   UINT64_C(0x7100000000)
+/* J313 (T8103, M1 G13G, 26B131): 39-bit IAS / 40-bit OAS unified driver range
+ * (1.5 GiB, 32 MiB leaf aligned, inside Mesa's top-of-VA kernel reservation). */
+#define AGXW_J313_DRIVER_START   UINT64_C(0x7f80000000)
+#define AGXW_J313_DRIVER_END     UINT64_C(0x7fe0000000)
 
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);
