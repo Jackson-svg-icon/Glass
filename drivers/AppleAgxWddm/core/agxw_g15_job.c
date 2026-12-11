@@ -3289,6 +3289,93 @@ static int render_unit_in_flight(const struct agxw_g15_job_state *gs, uint32_t u
     return 0;
 }
 
+static int compute_unit_in_flight(const struct agxw_g15_job_state *gs, uint32_t unit)
+{
+    for (uint32_t i = 0; i < gs->cp_inflight_count; i++)
+    {
+        uint32_t idx = (gs->cp_inflight_head + i) % G15_CP_UNITS;
+        if (gs->cp_inflight[idx].unit == unit)
+            return 1;
+    }
+    return 0;
+}
+
+/* Prefer an idle unit already owned by vm_ttb0 (same-VM fast scrub), then an
+ * already-clean unit, falling back to any idle unit (which gets full cross-VM
+ * security scrubbing before use). Avoids constant 28 MiB WC zeroes during
+ * DWM <-> App alternation without relaxing cross-VM isolation. */
+static int g15_pick_render_unit(const struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
+                                uint32_t *out_unit)
+{
+    uint32_t start = gs->next_render_unit % G15_UNITS;
+    uint32_t clean_pick = G15_UNITS;
+    uint32_t any_pick = G15_UNITS;
+
+    for (uint32_t off = 0u; off < G15_UNITS; off++)
+    {
+        uint32_t u = (start + off) % G15_UNITS;
+        const struct g15_render_unit *ru = &gs->render[u];
+        if (render_unit_in_flight(gs, u))
+            continue;
+        if (vm_ttb0 != 0u && ru->last_ttb0 == vm_ttb0)
+        {
+            *out_unit = u;
+            return 1;
+        }
+        if (clean_pick == G15_UNITS && ru->clean != 0u)
+            clean_pick = u;
+        if (any_pick == G15_UNITS)
+            any_pick = u;
+    }
+    if (clean_pick < G15_UNITS)
+    {
+        *out_unit = clean_pick;
+        return 1;
+    }
+    if (any_pick < G15_UNITS)
+    {
+        *out_unit = any_pick;
+        return 1;
+    }
+    return 0;
+}
+
+static int g15_pick_compute_unit(const struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
+                                 uint32_t *out_unit)
+{
+    uint32_t start = gs->next_compute_unit % G15_CP_UNITS;
+    uint32_t unused_pick = G15_CP_UNITS;
+    uint32_t any_pick = G15_CP_UNITS;
+
+    for (uint32_t off = 0u; off < G15_CP_UNITS; off++)
+    {
+        uint32_t u = (start + off) % G15_CP_UNITS;
+        const struct g15_compute_unit *cu = &gs->compute[u];
+        if (compute_unit_in_flight(gs, u))
+            continue;
+        if (vm_ttb0 != 0u && cu->scrubbed != 0u && cu->last_ttb0 == vm_ttb0)
+        {
+            *out_unit = u;
+            return 1;
+        }
+        if (unused_pick == G15_CP_UNITS && cu->last_ttb0 == 0u)
+            unused_pick = u;
+        if (any_pick == G15_CP_UNITS)
+            any_pick = u;
+    }
+    if (unused_pick < G15_CP_UNITS)
+    {
+        *out_unit = unused_pick;
+        return 1;
+    }
+    if (any_pick < G15_CP_UNITS)
+    {
+        *out_unit = any_pick;
+        return 1;
+    }
+    return 0;
+}
+
 int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
@@ -3359,8 +3446,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         gs->has_cached_render = 1u;
     }
 
-    uint32_t k = gs->next_render_unit;
-    if (render_unit_in_flight(gs, k))
+    uint32_t k = 0u;
+    if (!g15_pick_render_unit(gs, job->vm_ttb[0], &k))
         return AGXW_G17_JOB_ERR_BUSY;
     struct g15_render_unit *ru = &gs->render[k];
     struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
@@ -3713,13 +3800,9 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     if (st != 0)
         return st;
 
-    uint32_t k = gs->next_compute_unit;
-    for (uint32_t i = 0; i < gs->cp_inflight_count; i++)
-    {
-        uint32_t idx = (gs->cp_inflight_head + i) % G15_CP_UNITS;
-        if (gs->cp_inflight[idx].unit == k)
-            return AGXW_G17_JOB_ERR_BUSY;
-    }
+    uint32_t k = 0u;
+    if (!g15_pick_compute_unit(gs, job->vm_ttb[0], &k))
+        return AGXW_G17_JOB_ERR_BUSY;
     struct g15_compute_unit *cu = &gs->compute[k];
     struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
 
@@ -4217,7 +4300,9 @@ static void g15_job_on_phase1(void *ctx)
         mem_barrier(job->boot);
 }
 
-static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
+/* Every channel idle and every queue's read pointer at its head: the firmware
+ * has consumed all submitted work and is doing nothing. */
+static int g15_job_queues_idle_consumed(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
 {
     if (!agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_TA) ||
         !agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_FS) ||
@@ -4226,6 +4311,13 @@ static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_
     if (get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_READ) != gs->q_ta.head ||
         get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_READ) != gs->q_fs.head ||
         get32_v(gs->q_cp.qstate.mem.cpu, QSTATE_READ) != gs->q_cp.head)
+        return 0;
+    return 1;
+}
+
+static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
+{
+    if (!g15_job_queues_idle_consumed(job, gs))
         return 0;
     if (gs->draw_ordinal != 0u)
     {
@@ -4249,49 +4341,186 @@ static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_
     return 1;
 }
 
+/* Sample the drain predicate's inputs into the recovery record (diagnostic only). */
+static void g15_recover_diag_sample(struct agxw_g17_job *job, struct agxw_g15_job_state *gs,
+                                    struct agxw_g15_recover_diag *d)
+{
+    const struct g15_queue *q[3] = {&gs->q_ta, &gs->q_fs, &gs->q_cp};
+    static const uint32_t ch[3] = {AGXW_G15_CHANNEL_TA, AGXW_G15_CHANNEL_FS,
+                                   AGXW_G15_CHANNEL_COMPUTE};
+    uint32_t bits = 0u;
+
+    if (d == NULL)
+        return;
+    for (uint32_t i = 0u; i < 3u; i++)
+    {
+        d->qread[i] = get32_v(q[i]->qstate.mem.cpu, QSTATE_READ);
+        d->qhead[i] = q[i]->head;
+        d->fw_stamp[i] = get32_v(q[i]->fw_stamp.mem.cpu, 0u);
+        d->user_stamp[i] = get32_v(q[i]->user_stamp.mem.cpu, 0u);
+        d->target_stamp[i] = q[i]->target_stamp;
+        if (agxw_g15_boot_channel_idle(job->boot, ch[i]))
+            bits |= 1u << i;
+        if (d->qread[i] == d->qhead[i])
+            bits |= 1u << (3u + i);
+        if (d->fw_stamp[i] == d->target_stamp[i] || d->user_stamp[i] == d->target_stamp[i])
+            bits |= 1u << (6u + i);
+    }
+    d->phase_at_end = agxw_g15_boot_phase(job->boot);
+    if (d->phase_at_end != 0u)
+        bits |= 1u << 9;
+    d->drained_bits = bits;
+}
+
+static int g15_recover_end(struct agxw_g17_job *job, struct agxw_g15_job_state *gs,
+                           struct agxw_g15_recover_diag *d, uint64_t start, uint32_t step,
+                           int status, int result)
+{
+    if (d == NULL)
+        return result;
+    d->fail_step = step;
+    d->fail_status = status;
+    if (step == AGXW_G15_RECOVER_OK)
+        d->succeeded++;
+    else
+        d->failed++;
+    if (gs != NULL && job->boot != NULL && !job->boot->powered_off)
+        g15_recover_diag_sample(job, gs, d);
+    {
+        uint64_t now = now_counter(job->boot);
+        uint64_t tpu = job->boot->ticks_per_us != 0u ? job->boot->ticks_per_us : 1u;
+        uint64_t us = now > start ? (now - start) / tpu : 0u;
+        d->elapsed_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+    }
+    (void)agxw_g15_boot_recover_diag(job->boot); /* refresh the boot-side counters */
+    return result;
+}
+
+/* Further phase-1 halts answered while the queues drain. The firmware aborts
+ * one command per halt; with up to G15_TOTAL_INFLIGHT commands pipelined (all
+ * possibly from the faulting context, all touching the same bad VA), each may
+ * fault in turn after resume. Linux g16 runs one serialized flight and admits
+ * 32 recoveries per 10 s; budget the in-flight count plus slack, capped at 32. */
+#define G15_RECOVER_MIN_HALTS 4u
+#define G15_RECOVER_MAX_HALTS 32u
+/* Whole attempt, DeviceLock held: stays under dxgkrnl's 2 s TdrDelay. */
+#define G15_RECOVER_TOTAL_US UINT64_C(1500000)
+/* Commands the firmware aborts never write their completion stamps (Boot 18a,
+ * G15RecoverDiag: all channels idle, every queue read == head, TA/FS one stamp
+ * and CP two stamps short of target until the 500 ms window expired). Once the
+ * queues have stayed idle and fully consumed this long, nothing else will
+ * arrive: accept the drain; step 3 below re-syncs every stamp to its target. */
+#define G15_RECOVER_IDLE_SETTLE_US UINT64_C(20000)
+
 int agxw_g15_job_recover(struct agxw_g17_job *job)
 {
     struct agxw_g15_job_state *gs =
         (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
+    struct agxw_g15_recover_diag *d =
+        (job != NULL && job->boot != NULL) ? agxw_g15_boot_recover_diag(job->boot) : NULL;
+    uint64_t attempt_start;
+    uint32_t halt_budget;
     int st;
 
     if (job == NULL || gs == NULL || !job->published || job->boot == NULL ||
         !job->boot->running || job->boot->faulted || job->boot->powered_off)
+    {
+        if (d != NULL)
+        {
+            d->attempts++;
+            d->fail_step = AGXW_G15_RECOVER_PRECHECK;
+            d->fail_status = AGXW_G17_JOB_ERR_STATE;
+            d->failed++;
+        }
         return AGXW_G17_JOB_ERR_STATE;
+    }
+
+    attempt_start = now_counter(job->boot);
+    halt_budget = gs->order_count + G15_RECOVER_MIN_HALTS;
+    if (halt_budget > G15_RECOVER_MAX_HALTS)
+        halt_budget = G15_RECOVER_MAX_HALTS;
+    if (d != NULL)
+    {
+        d->attempts++;
+        d->further_halts = 0u;
+        d->halt_budget = halt_budget;
+        d->drain_polls = 0u;
+        d->entry_order_count = gs->order_count;
+        d->entry_render_inflight = gs->inflight_count;
+        d->entry_compute_inflight = gs->cp_inflight_count;
+    }
 
     /* 1. Execute 26B123 Phase 1 -> 2 -> 3 -> 0 firmware recovery handshake. */
     st = agxw_g15_boot_recover(job->boot, gs->order_count != 0u ? 1 : 0,
                                g15_job_on_phase1, job);
     if (st != 0)
-        return AGXW_G17_JOB_ERR_FIRMWARE;
+        return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HANDSHAKE, st,
+                               AGXW_G17_JOB_ERR_FIRMWARE);
 
-    /* 2. Wait up to 500 ms for firmware queues/channels to finish aborting and drain,
-     * answering up to 4 further halts (e.g. compute queued behind an aborted FS). */
+    /* 2. Wait up to 500 ms per window for firmware queues/channels to finish
+     * aborting and drain, answering further halts (each opens a new window)
+     * up to the budget above, all within G15_RECOVER_TOTAL_US. */
     uint64_t start = now_counter(job->boot);
     uint32_t polls = 0u;
     uint32_t further_halts = 0u;
+    uint32_t total_polls = 0u;
+    uint64_t idle_since = 0u;
+    uint32_t idle_polls = 0u;
     while (!g15_job_queues_drained(job, gs))
     {
         st = agxw_g15_boot_drain_recovery_rings(job->boot);
         if (st != 0)
-            return AGXW_G17_JOB_ERR_FIRMWARE;
+            return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_RINGS, st,
+                                   AGXW_G17_JOB_ERR_FIRMWARE);
         if (agxw_g15_boot_phase(job->boot) == 1u)
         {
-            if (further_halts >= 4u)
-                return AGXW_G17_JOB_ERR_FIRMWARE;
+            if (further_halts >= halt_budget)
+                return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HALT_BUDGET,
+                                       (int)further_halts, AGXW_G17_JOB_ERR_FIRMWARE);
             further_halts++;
+            if (d != NULL)
+                d->further_halts = further_halts;
             st = agxw_g15_boot_recover(job->boot, 1, g15_job_on_phase1, job);
             if (st != 0)
-                return AGXW_G17_JOB_ERR_FIRMWARE;
+                return g15_recover_end(job, gs, d, attempt_start,
+                                       AGXW_G15_RECOVER_REHANDSHAKE, st,
+                                       AGXW_G17_JOB_ERR_FIRMWARE);
             start = now_counter(job->boot);
             polls = 0u;
+            idle_polls = 0u;
             continue;
         }
+        if (g15_job_queues_idle_consumed(job, gs))
+        {
+            if (idle_polls == 0u)
+                idle_since = now_counter(job->boot);
+            idle_polls++;
+            if (deadline_expired(job->boot, idle_since, G15_RECOVER_IDLE_SETTLE_US, idle_polls,
+                                 200u))
+            {
+                if (d != NULL)
+                    d->abandoned_stamp_drains++;
+                break;
+            }
+        }
+        else
+        {
+            idle_polls = 0u;
+        }
         polls++;
+        total_polls++;
+        if (d != NULL)
+            d->drain_polls = total_polls;
+        if (deadline_expired(job->boot, attempt_start, G15_RECOVER_TOTAL_US, total_polls,
+                             15000u))
+            return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_TOTAL_BUDGET,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
         if (deadline_expired(job->boot, start, UINT64_C(500000), polls, 5000u))
-            return AGXW_G17_JOB_ERR_TIMEOUT;
+            return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_DRAIN_WINDOW,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
         agxw_g17_boot_sleep(job->boot, 100u);
     }
+    (void)g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_OK, 0, 0);
 
     /* 3. Firmware is drained and idle: re-sync service stamps, UMA pools, PB, and units. */
     if (gs->draw_ordinal != 0u)
@@ -4568,6 +4797,41 @@ int agxw_g15_job_needs_settle(const struct agxw_g17_job *job)
     return 0;
 }
 
+int agxw_g15_job_tail_needs_settle(const struct agxw_g17_job *job)
+{
+    const struct agxw_g15_job_state *gs =
+        (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
+    if (job == NULL || gs == NULL || job->boot == NULL || job->faulted ||
+        gs->order_count == 0u || job->inflight_generation == 0u)
+        return 0;
+    if (gs->order_done[gs->order_head] != 0u)
+        return 1;
+    if (gs->last_submitted_is_compute != 0u)
+    {
+        if (gs->cp_inflight_count > 0u)
+        {
+            uint32_t tail = (gs->cp_inflight_head + gs->cp_inflight_count - 1u) % G15_CP_UNITS;
+            const struct g15_inflight_compute *slot = &gs->cp_inflight[tail];
+            if (stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), slot->cp_stamp,
+                              gs->q_cp.target_stamp) ||
+                stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u),
+                              slot->cp_stamp, gs->q_cp.target_stamp))
+                return 1;
+        }
+    }
+    else if (gs->inflight_count > 0u)
+    {
+        uint32_t tail = (gs->inflight_head + gs->inflight_count - 1u) % G15_UNITS;
+        const struct g15_inflight_render *slot = &gs->inflight[tail];
+        if (stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), slot->fs_stamp,
+                          gs->q_fs.target_stamp) ||
+            stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), slot->fs_stamp,
+                          gs->q_fs.target_stamp))
+            return 1;
+    }
+    return 0;
+}
+
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end)
@@ -4732,15 +4996,18 @@ int agxw_g15_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_v
     if (!agxw_g15_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
 
+    agxw_kernel_uat_batch_begin(vm->mapper);
     for (uint32_t i = 0; i < gs->all_object_count; i++)
     {
         st = map_user_obj_into(job, vm->mapper, gs->all_objects[i], allow_aliased);
         if (st != 0)
         {
+            agxw_kernel_uat_batch_end(vm->mapper);
             job->handoff_detail = gs->all_objects[i]->va;
             return st;
         }
     }
+    agxw_kernel_uat_batch_end(vm->mapper);
 
     if (vm->ttb0 != job->vm_ttb[0] || vm->ttb1 != job->vm_ttb[1])
     {

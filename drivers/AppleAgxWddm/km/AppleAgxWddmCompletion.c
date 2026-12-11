@@ -386,7 +386,7 @@ static VOID AgxwCompletionJournalRefusedSilenced(
 
 static VOID AgxwCompletionBuildPageFault(
     DXGKARGCB_NOTIFY_INTERRUPT_DATA *Data, UINT FenceId,
-    enum ntasi_agx_queue_fault Fault)
+    enum ntasi_agx_queue_fault Fault, BOOLEAN ContextOnly, UINT64 FaultVa)
 {
     /* Legacy interrupt type 4 is reserved for dxgkrnl's own use on modern
      * WDDM. Target dxgmms2 bugchecks 0x119/0xD for every type-4
@@ -412,6 +412,14 @@ static VOID AgxwCompletionBuildPageFault(
     Data->DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCodeReservedBit = 1u;
     Data->DmaPageFaulted.FaultErrorCode.DeviceSpecificCode = (UINT)Fault;
     Data->DmaPageFaulted.FaultedProcessHandle = NULL;
+    if (ContextOnly) {
+        /* G15C same-boot recovery already aborted the faulting work and the
+         * firmware keeps running every other context. No reset flag: dxgkrnl
+         * puts only the device that owns FaultedFenceId into the error state
+         * (its process sees DEVICE_REMOVED) and keeps scheduling the node. */
+        Data->DmaPageFaulted.PageFaultFlags = 0u;
+        Data->DmaPageFaulted.FaultedVirtualAddress = (D3DGPU_VIRTUAL_ADDRESS)FaultVa;
+    }
 }
 
 static NTSTATUS AgxwCompletionCoreStatus(int Result)
@@ -815,7 +823,8 @@ NTSTATUS AgxwCompletionNotifySchedulerEx(
     } else {
         AgxwCompletionBuildPageFault(
             &data, Notification->submission_fence_id,
-            Notification->fault);
+            Notification->fault, Notification->context_fault ? TRUE : FALSE,
+            (UINT64)Notification->fault_va);
     }
     {
         NTSTATUS status;
@@ -1296,7 +1305,8 @@ static BOOLEAN AgxwCompletionThreadRunning(PAGXW_ADAPTER Adapter)
 }
 
 static BOOLEAN AgxwCompletionArmHardwarePollInternal(
-    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping, BOOLEAN ForceFast)
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping, BOOLEAN ForceFast,
+    BOOLEAN WatchdogOnly)
 {
     LARGE_INTEGER due;
     PEX_TIMER ex_timer;
@@ -1316,10 +1326,11 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
     if (AgxwUsesAgx3Backend(Adapter)) {
         if (AgxwG17IrqActive(Adapter)) {
             BOOLEAN need_timer_fast =
-                ForceFast || AgxwG17RenderNeedsTimerFastPoll(Adapter) ||
-                (AgxwG17RenderNeedsFastPoll(Adapter) &&
-                 !(AgxwCompletionThreadRunning(Adapter) &&
-                   AgxwG17RenderHasTaWatch(Adapter)));
+                !WatchdogOnly &&
+                (ForceFast || AgxwG17RenderNeedsTimerFastPoll(Adapter) ||
+                 (AgxwG17RenderNeedsFastPoll(Adapter) &&
+                  !(AgxwCompletionThreadRunning(Adapter) &&
+                    AgxwG17RenderHasTaWatch(Adapter))));
             if (need_timer_fast) {
                 delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
                 poll_tier = 2;
@@ -1375,7 +1386,7 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
 
 static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, FALSE);
+    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, FALSE, FALSE);
 }
 
 _Use_decl_annotations_
@@ -1397,7 +1408,7 @@ BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, TRUE);
+    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, TRUE, FALSE);
 }
 
 /* 0.45.0.0 Pillar 1: wake the PASSIVE completion worker directly from G17 IRQ DPC. */
@@ -1663,7 +1674,7 @@ BOOLEAN AgxwCompletionResumeDeferred(PAGXW_ADAPTER Adapter)
         !AgxwCompletionArmDeferredInternal(Adapter, TRUE))
         return FALSE;
     if (hardware_pending &&
-        !AgxwCompletionArmHardwarePollInternal(Adapter, TRUE, FALSE) &&
+        !AgxwCompletionArmHardwarePollInternal(Adapter, TRUE, FALSE, FALSE) &&
         AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
     return TRUE;
@@ -1866,17 +1877,158 @@ static BOOLEAN AgxwCompletionSkipInitialPassForTaWatch(PAGXW_ADAPTER Adapter)
            ReadULongAcquire(&Adapter->PreemptNotificationCount) == 0u;
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwPinCurrentThreadToPerfCores(PGROUP_AFFINITY PreviousAffinity)
+{
+    KAFFINITY perfMask = 0u;
+    ULONG length = 0u;
+    NTSTATUS status;
+
+    if (PreviousAffinity == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    RtlZeroMemory(PreviousAffinity, sizeof(*PreviousAffinity));
+
+    status = KeQueryLogicalProcessorRelationship(
+        NULL, RelationProcessorCore, NULL, &length);
+    if (status == STATUS_INFO_LENGTH_MISMATCH &&
+        length > 0u && length <= 65536u) {
+        PUCHAR buffer = (PUCHAR)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, length, AGXW_COMPLETION_THREAD_TAG);
+        if (buffer != NULL) {
+            status = KeQueryLogicalProcessorRelationship(
+                NULL, RelationProcessorCore,
+                (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buffer, &length);
+            if (NT_SUCCESS(status)) {
+                UCHAR minEff = 0xffu;
+                UCHAR maxEff = 0u;
+                BOOLEAN seen = FALSE;
+                ULONG offset = 0u;
+
+                while (offset + RTL_SIZEOF_THROUGH_FIELD(
+                                    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                                    Size) <= length) {
+                    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entry =
+                        (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buffer + offset);
+                    if (entry->Size == 0u || entry->Size > length - offset)
+                        break;
+                    if (entry->Relationship == RelationProcessorCore &&
+                        entry->Processor.GroupCount > 0u) {
+                        KAFFINITY coreMask = 0u;
+                        USHORT g;
+
+                        for (g = 0u; g < entry->Processor.GroupCount; g++) {
+                            if (entry->Processor.GroupMask[g].Group == 0u)
+                                coreMask |= entry->Processor.GroupMask[g].Mask;
+                        }
+                        if (coreMask != 0u) {
+                            UCHAR eff = entry->Processor.EfficiencyClass;
+                            if (!seen) {
+                                minEff = eff;
+                                maxEff = eff;
+                                perfMask = coreMask;
+                                seen = TRUE;
+                            } else {
+                                if (eff < minEff)
+                                    minEff = eff;
+                                if (eff > maxEff) {
+                                    maxEff = eff;
+                                    perfMask = coreMask;
+                                } else if (eff == maxEff) {
+                                    perfMask |= coreMask;
+                                }
+                            }
+                        }
+                    }
+                    offset += entry->Size;
+                }
+                if (!seen || maxEff <= minEff)
+                    perfMask = 0u;
+            }
+            ExFreePoolWithTag(buffer, AGXW_COMPLETION_THREAD_TAG);
+        }
+    }
+
+#if defined(_M_ARM64)
+    if (perfMask == 0u) {
+        ULONG count = KeQueryActiveProcessorCountEx(0u);
+        if (count > 1u && count <= 64u) {
+            ULONG minPart = 0xffffffffu;
+            ULONG maxPart = 0u;
+            BOOLEAN allApple = TRUE;
+            BOOLEAN seen = FALSE;
+            KAFFINITY partMask = 0u;
+            ULONG i;
+
+            for (i = 0u; i < count; i++) {
+                GROUP_AFFINITY probeAff;
+                GROUP_AFFINITY stepPrev;
+                UINT64 midr;
+                ULONG impl;
+                ULONG part;
+
+                RtlZeroMemory(&probeAff, sizeof(probeAff));
+                RtlZeroMemory(&stepPrev, sizeof(stepPrev));
+                probeAff.Group = 0u;
+                probeAff.Mask = (KAFFINITY)1ULL << i;
+                KeSetSystemGroupAffinityThread(&probeAff, &stepPrev);
+                midr = (UINT64)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
+                KeRevertToUserGroupAffinityThread(&stepPrev);
+
+                impl = (ULONG)((midr >> 24) & 0xffu);
+                part = (ULONG)((midr >> 4) & 0xfffu);
+                if (impl != 0x61u) {
+                    allApple = FALSE;
+                    break;
+                }
+                if (!seen) {
+                    minPart = part;
+                    maxPart = part;
+                    partMask = (KAFFINITY)1ULL << i;
+                    seen = TRUE;
+                } else {
+                    if (part < minPart)
+                        minPart = part;
+                    if (part > maxPart) {
+                        maxPart = part;
+                        partMask = (KAFFINITY)1ULL << i;
+                    } else if (part == maxPart) {
+                        partMask |= (KAFFINITY)1ULL << i;
+                    }
+                }
+            }
+            if (allApple && seen && maxPart > minPart)
+                perfMask = partMask;
+        }
+    }
+#endif
+
+    if (perfMask != 0u) {
+        GROUP_AFFINITY aff;
+
+        RtlZeroMemory(&aff, sizeof(aff));
+        aff.Group = 0u;
+        aff.Mask = perfMask;
+        KeSetSystemGroupAffinityThread(&aff, PreviousAffinity);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
 {
     PAGXW_COMPLETION_THREAD_STATE thread_state =
         (PAGXW_COMPLETION_THREAD_STATE)StartContext;
     PAGXW_ADAPTER adapter = thread_state->Adapter;
     BOOLEAN ta_miss_streak = FALSE;
+    GROUP_AFFINITY prev_affinity;
+    BOOLEAN pinned_perf;
 
-    /* Elevate to LOW_REALTIME_PRIORITY (16) so GPU completion retirement
-     * preempts background normal-priority CPU load instead of stalling in
-     * Windows' shared CriticalWorkQueue (priority 13). */
-    (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    /* Pin onto performance cores (avoiding E-core scheduling/wake stalls) and
+     * elevate above DWM/MMCSS threads (priority 24) so GPU completion
+     * retirement runs immediately after hardware IRQ without preemption lag. */
+    pinned_perf = AgxwPinCurrentThreadToPerfCores(&prev_affinity);
+    (void)KeSetPriorityThread(
+        KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
 
     for (;;) {
         (void)KeWaitForSingleObject(
@@ -1957,7 +2109,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                             ta_miss_streak = TRUE;
                         }
                         (void)AgxwCompletionArmHardwarePollInternal(
-                            adapter, FALSE, TRUE);
+                            adapter, FALSE, TRUE, FALSE);
                     } else {
                         ta_miss_streak = FALSE;
                     }
@@ -1982,6 +2134,8 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
         if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) != 0)
             break;
     }
+    if (pinned_perf)
+        KeRevertToUserGroupAffinityThread(&prev_affinity);
     (void)InterlockedExchange(&thread_state->Running, 0);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -2180,13 +2334,15 @@ static VOID AgxwCompletionHardwarePollTimer(
     _In_opt_ PVOID SystemArgument2)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)DeferredContext;
+    LONG prev_tier;
+    BOOLEAN g17_irq;
 
     AGXW_UNUSED(Dpc);
     AGXW_UNUSED(SystemArgument1);
     AGXW_UNUSED(SystemArgument2);
     if (adapter == NULL)
         return;
-    (void)InterlockedExchange(
+    prev_tier = InterlockedExchange(
         &adapter->HardwareCompletionPollFastArmed, 0);
     (void)InterlockedExchange(
         &adapter->HardwareCompletionPollTimerArmed, 0);
@@ -2199,12 +2355,17 @@ static VOID AgxwCompletionHardwarePollTimer(
          AGXW_MAILBOX_WORK_CLOSED) != 0 ||
         !AgxwCompletionHasHardwareOrFenceWork(adapter))
         return;
-    /* Wave 3: on IRQ-driven G17, avoid waking the completion thread when no
-     * fences are outstanding, no IRQ messages are queued, idle service is not
-     * yet due, and no legacy/fence/G14 work is pending; simply re-arm the
-     * 250 ms idle watchdog timer. */
-    if (AgxwUsesAgx3Backend(adapter) && AgxwG17IrqActive(adapter) &&
-        !AgxwG17RenderFencesOutstanding(adapter) &&
+    g17_irq = AgxwUsesAgx3Backend(adapter) && AgxwG17IrqActive(adapter);
+    /* Wave 3 + Boot 22: on IRQ-driven G17, avoid waking the completion thread
+     * when either (a) no fences are outstanding, or (b) a stale 250 us fast
+     * timer fired whose settle/retry condition was already retired by a
+     * hardware IRQ before the timer expired; simply re-arm the 250 ms
+     * watchdog timer. */
+    if (g17_irq &&
+        (!AgxwG17RenderFencesOutstanding(adapter) ||
+         (prev_tier >= 2 &&
+          !AgxwG17RenderNeedsFastPoll(adapter) &&
+          !AgxwG17RenderNeedsTimerFastPoll(adapter))) &&
         !AgxwG17IrqRingHasPending(adapter) &&
         !AgxwG17RenderIdlePollDue(adapter) &&
         ReadULongAcquire(&adapter->LegacySchedulerCount) == 0u &&
@@ -2215,20 +2376,16 @@ static VOID AgxwCompletionHardwarePollTimer(
          InterlockedCompareExchange(&adapter->ApplicationRingHead, 0, 0) ==
          InterlockedCompareExchange(&adapter->ApplicationRingTail, 0, 0)) &&
         !AgxwCompletionRefusedFencesDue(adapter)) {
-        (void)AgxwCompletionArmHardwarePoll(adapter);
+        (void)AgxwCompletionArmHardwarePollInternal(adapter, FALSE, FALSE, TRUE);
         return;
     }
     (void)AgxwCompletionQueueHardwarePollWorker(adapter);
-    /* Re-arm unconditionally while work is outstanding: the independent
-     * PASSIVE worker can return early (either STATUS_RETRY or drain-owner
-     * contention), and this timer is the sole completion pump when firmware
-     * advances an Event stamp with no RX doorbell.  The work-item queued bit
-     * coalesces timer firings while a drain runs, the timer CAS dedupes arms,
-     * and the work-count check above stops the poll at idle.  The 2-ms poll is
-     * active only while submissions or placement-fence dependencies remain;
-     * it cannot strand an outstanding completion or wedge the serialized
-     * node. */
-    (void)AgxwCompletionArmHardwarePoll(adapter);
+    /* On IRQ-driven G17, re-arm at the 250 ms watchdog tier here instead of
+     * blindly re-arming 250 us before CompletionThread executes: if the
+     * settle/retry condition still persists after AgxwG17RenderService runs,
+     * AgxwG17RenderService promotes the watchdog back to 250 us itself.
+     * Non-IRQ / G14 backends keep unconditional re-arming while work remains. */
+    (void)AgxwCompletionArmHardwarePollInternal(adapter, FALSE, FALSE, g17_irq);
 }
 
 static VOID AgxwCompletionDeferredExTimerCallback(
@@ -4001,7 +4158,7 @@ static NTSTATUS AgxwLegacyNotificationTry(
                 (LONG)NTASI_AGX_QUEUE_FAULT_TRANSPORT);
         }
         AgxwCompletionBuildPageFault(
-            &data, fence_id, NTASI_AGX_QUEUE_FAULT_TRANSPORT);
+            &data, fence_id, NTASI_AGX_QUEUE_FAULT_TRANSPORT, FALSE, 0u);
     }
     {
         return AgxwCompletionSynchronize(Adapter, &data, NULL);

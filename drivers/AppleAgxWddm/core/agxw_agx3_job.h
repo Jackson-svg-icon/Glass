@@ -886,6 +886,7 @@ int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const 
  * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
  * JOB_LIST / outer / inner are still settling. */
 int agxw_g17_job_needs_settle(const struct agxw_g17_job *job);
+int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *job);
 /* Read hardware TA (+0x00/+0x08) and Fragment (+0x10/+0x18) timestamps for
  * `generation`'s pipeline slot. Returns 1 on success, 0 if unavailable. */
 int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,

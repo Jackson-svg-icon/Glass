@@ -862,6 +862,15 @@ typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
     ULONG64 LastUseGeneration;
 } AGXW_DISPLAY_SCANOUT_SURFACE, *PAGXW_DISPLAY_SCANOUT_SURFACE;
 
+typedef struct _AGXW_DISPLAY_SURFACE_COLOR_CACHE {
+    APPLE_DISPLAY_SCANOUT_HANDLE Handle;
+    uint32_t EdrHeadroomX1000;
+    uint8_t Colorspace;
+    uint8_t XferFunc;
+    uint8_t Valid;
+    uint8_t Pad;
+} AGXW_DISPLAY_SURFACE_COLOR_CACHE, *PAGXW_DISPLAY_SURFACE_COLOR_CACHE;
+
 typedef struct _AGXW_DISPLAY_PENDING_PRESENT {
     volatile LONG InUse;
     uint32_t SwapId;
@@ -4299,6 +4308,25 @@ typedef struct _AGXW_ADAPTER {
     /* Non-primary, non-scanout, CPU-visible live shadow page count (DeviceLock). */
     ULONG NonPrimaryCpuVisibleShadowCount;
     ULONG NonPrimaryCpuVisibleShadowPad;
+    /* Boot 15: in-flight hardware flip VSync suppression timestamps and per-surface
+     * DCP color-state cache (appended at 0x5c040; all earlier crash-decoder offsets unchanged). */
+    volatile LONG64 DisplayVsyncLastHwQpc;
+    volatile LONG64 DisplayPendingSubmitQpc;
+    volatile LONG DisplayPresentSubmitting;
+    ULONG DisplayVsyncSuppressionPad;
+    AGXW_DISPLAY_SURFACE_COLOR_CACHE DisplaySurfaceColorCache[
+        AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+    /* G15H (agxw_g15_hang_diag, appended at 0x5c0d8; every earlier offset
+     * unchanged): DxgkDdiCreateDevice admission evidence and DestroyDevice
+     * entry/exit times (KeQueryInterruptTime), all interlocked. */
+    volatile LONG64 DeviceCreateLastFailTime;
+    volatile LONG64 DeviceCreateLastOkTime;
+    volatile LONG64 DeviceDestroyLastEntryTime;
+    volatile LONG64 DeviceDestroyLastExitTime;
+    volatile LONG DeviceCreateCalls;
+    volatile LONG DeviceCreateFailures;
+    volatile LONG DeviceCreateLastFailDetail;
+    volatile LONG DeviceCreateLastFailStatus;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4719,9 +4747,14 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bf10 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
  * -> 0x5c028 (+0x118) for T6000/G13S unified-windows fields (PR #76);
  * -> 0x5c038 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
- * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c040u,
+ * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad;
+ * -> 0x5c0d8 (+0x98) for Boot 15 DisplayVsyncLastHwQpc, DisplayPendingSubmitQpc,
+ *    DisplayPresentSubmitting/Pad, and DisplaySurfaceColorCache[8];
+ * -> 0x5c108 (+0x30) for the G15H CreateDevice/DestroyDevice evidence. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c108u,
                "AGXW_ADAPTER crash snapshot size");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
+               "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
@@ -5233,6 +5266,17 @@ struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+/* G15H teardown evidence (DestroyDevice, PASSIVE). BusyAtEntry: the VM had
+ * G17 work in flight or queued when DestroyDevice began; PredrainMs: how long
+ * the unlocked pre-drain waited; Expired: it ran out of budget still busy. */
+VOID AgxwG17RenderNoteDestroyPredrain(PAGXW_ADAPTER Adapter, BOOLEAN BusyAtEntry,
+                                      ULONG PredrainMs, BOOLEAN Expired);
+/* DeviceLock held, PASSIVE. A departing device's G17 VM that is not on the
+ * firmware: its never-published submits are cancelled and their fences
+ * retired in ring order (dxgkrnl's node fence keeps advancing; nothing of
+ * them ever ran). Returns the number of submits cancelled; 0 when the VM is
+ * in flight (its work must drain or be recovered instead) or has none. */
+ULONG AgxwG17RenderCancelDepartingVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
 BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter);
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
@@ -5289,6 +5333,9 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderFlushJournalDeferred(PAGXW_ADAPTER Adapter);
 /* Makes the next AgxwG17RenderFlushJournal write at once (no rate limit). */
 VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter);
+/* G15H: CreateDevice failure / DestroyDevice exit; PASSIVE or a push-lock
+ * critical region (then deferred to a work item). G15C only, 1 Hz write-through. */
+VOID AgxwG17RenderNoteDeviceDdi(PAGXW_ADAPTER Adapter);
 /* FAILURE-MODES-user-present-path.md: C1 a Present call of a non-GDI context
  * (PASSIVE, no driver lock held; the first 16, the first flushed at once); C2 a
  * present packet the user-present handler took (DeviceLock held; the first 16
@@ -5424,6 +5471,7 @@ BOOLEAN AgxwCompletionQueueG17IrqDpc(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStartThread(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState);
 LONG AgxwCompletionThreadWakeCount(_In_opt_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwPinCurrentThreadToPerfCores(_Out_ PGROUP_AFFINITY PreviousAffinity);
 /* Any IRQL: a CPU-completed fence `Fence` must wait because an older G17
  * fence is still queued or running (journaled once per held fence). */
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
@@ -5448,6 +5496,7 @@ VOID AgxwG17RenderShadowReleasedEx(PAGXW_ADAPTER Adapter,
                                    BOOLEAN Immediate);
 VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter,
                                              BOOLEAN FlushTlbFirst);
+VOID AgxwG17RenderDrainRetiredUmaSlabsBatchedLocked(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter);
 /* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
@@ -5760,6 +5809,12 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
     _In_ uint32_t VmId,
     _In_ uint64_t GpuVa,
     _In_ uint64_t Length);
+NTSTATUS AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ uint64_t GpuVa,
+    _In_ uint64_t Length,
+    _Inout_opt_ struct ntasi_agx_uat_walk_cache *WalkCache);
 NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,

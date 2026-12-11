@@ -606,6 +606,10 @@ NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
 NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
+NTSTATUS AgxwReferenceAllocationShadowRecordForSubmissionLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, SIZE_T PageIndex,
+    uint64_t PhysicalAddress, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
 NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T Length, uint64_t *ResolvedOffset,

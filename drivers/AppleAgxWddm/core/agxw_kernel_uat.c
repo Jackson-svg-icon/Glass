@@ -2,6 +2,14 @@
 
 #include "agxw_kernel_uat.h"
 
+#define AGXW_KERNEL_UAT_BATCH_ACTIVE       0x01u
+#define AGXW_KERNEL_UAT_BATCH_TLBI_PENDING 0x02u
+
+_Static_assert(sizeof(struct agxw_kernel_uat_table) == 32u,
+               "agxw_kernel_uat_table must stay 32 bytes (adapter layout)");
+_Static_assert(AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS == AGXW_KERNEL_UAT_MAX_TABLES,
+               "table lookup slots must match max tables");
+
 static void agxw_kernel_uat_zero(void *value, size_t size)
 {
     unsigned char *bytes = (unsigned char *)value;
@@ -87,14 +95,42 @@ void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
     }
 }
 
+static void agxw_kernel_uat_cache_table_slot(
+    struct agxw_kernel_uat_mapper *mapper,
+    const struct agxw_kernel_uat_table *table)
+{
+    uint32_t slot;
+    uint32_t index;
+
+    if (mapper == NULL || table == NULL || table->in_use == 0u) {
+        return;
+    }
+    index = (uint32_t)(table - &mapper->tables[0]);
+    if (index >= AGXW_KERNEL_UAT_MAX_TABLES) {
+        return;
+    }
+    slot = agxw_kernel_uat_table_lookup_slot(table->page.physical_address);
+    mapper->tables[slot].lookup_hint = (uint8_t)index;
+    mapper->tables[slot].lookup_valid = 1u;
+}
+
 static struct agxw_kernel_uat_table *agxw_kernel_uat_find_table(
     struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address)
 {
+    uint32_t slot;
     uint32_t index;
     uint32_t seen = 0u;
 
     if (mapper == NULL) {
         return NULL;
+    }
+    slot = agxw_kernel_uat_table_lookup_slot(physical_address);
+    if (mapper->tables[slot].lookup_valid != 0u) {
+        struct agxw_kernel_uat_table *hint =
+            &mapper->tables[mapper->tables[slot].lookup_hint];
+        if (agxw_kernel_uat_table_contains(hint, physical_address)) {
+            return hint;
+        }
     }
     for (index = 0;
          index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
@@ -104,8 +140,11 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_find_table(
         if (table->in_use == 0u)
             continue;
         seen++;
-        if (agxw_kernel_uat_table_contains(table, physical_address))
+        if (agxw_kernel_uat_table_contains(table, physical_address)) {
+            mapper->tables[slot].lookup_hint = (uint8_t)index;
+            mapper->tables[slot].lookup_valid = 1u;
             return table;
+        }
     }
     return NULL;
 }
@@ -159,6 +198,7 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_import_table(
     table->in_use = 1u;
     table->owned = 0u;
     mapper->table_count++;
+    agxw_kernel_uat_cache_table_slot(mapper, table);
     return table;
 }
 
@@ -166,10 +206,17 @@ static void agxw_kernel_uat_release_table(
     struct agxw_kernel_uat_mapper *mapper,
     struct agxw_kernel_uat_table *table)
 {
+    uint8_t saved_hint = table->lookup_hint;
+    uint8_t saved_valid = table->lookup_valid;
+    uint8_t saved_batch = table->batch_flags;
+
     if (table->owned != 0u) {
         mapper->ops.free_page(mapper->ops.context, &table->page);
     }
     agxw_kernel_uat_zero(table, sizeof(*table));
+    table->lookup_hint = saved_hint;
+    table->lookup_valid = saved_valid;
+    table->batch_flags = saved_batch;
     if (mapper->table_count != 0u) {
         mapper->table_count--;
     }
@@ -193,6 +240,7 @@ static int agxw_kernel_uat_add_root(
     table->level = 1;
     table->in_use = 1;
     mapper->table_count++;
+    agxw_kernel_uat_cache_table_slot(mapper, table);
     return AGXW_KERNEL_UAT_OK;
 }
 
@@ -260,16 +308,29 @@ static int agxw_kernel_uat_resolve_cpu_span_indexed(
     if (mapper == NULL || cpu_cookie == NULL || size == 0u ||
         (uint64_t)size > UINT64_MAX - physical_address)
         return AGXW_KERNEL_UAT_ERR_ARGUMENT;
-    for (index = 0u;
-         index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
-         index++) {
-        if (mapper->tables[index].in_use == 0u)
-            continue;
-        seen++;
-        if (agxw_kernel_uat_table_contains(
-                &mapper->tables[index], physical_address)) {
-            table = &mapper->tables[index];
-            break;
+    {
+        uint32_t slot = agxw_kernel_uat_table_lookup_slot(physical_address);
+        if (mapper->tables[slot].lookup_valid != 0u) {
+            uint32_t hint_idx = mapper->tables[slot].lookup_hint;
+            if (agxw_kernel_uat_table_contains(
+                    &mapper->tables[hint_idx], physical_address)) {
+                table = &mapper->tables[hint_idx];
+                index = hint_idx;
+            }
+        }
+    }
+    if (table == NULL) {
+        for (index = 0u;
+             index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
+             index++) {
+            if (mapper->tables[index].in_use == 0u)
+                continue;
+            seen++;
+            if (agxw_kernel_uat_table_contains(
+                    &mapper->tables[index], physical_address)) {
+                table = &mapper->tables[index];
+                break;
+            }
         }
     }
     if (table == NULL || table->page.cpu_cookie == 0u)
@@ -445,6 +506,8 @@ static int agxw_kernel_uat_reclaim_orphaned_owned_tables(
      * descendant is unreachable from both live roots but can still contain
      * stale descriptors. One ASID TLBI makes prior walk-cache state harmless;
      * reclaim children before parents without touching any borrowed page. */
+    mapper->tables[0].batch_flags &=
+        (uint8_t)~AGXW_KERNEL_UAT_BATCH_TLBI_PENDING;
     mapper->ops.sync_tlbi(mapper->ops.context);
     for (level = 3u; level >= 2u; level--) {
         for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
@@ -471,7 +534,8 @@ int agxw_kernel_uat_unconfigure(struct agxw_kernel_uat_mapper *mapper)
         return AGXW_KERNEL_UAT_OK;
     }
     if (mapper->mapping_count != 0u || mapper->transaction_active != 0u ||
-        mapper->recovery_required != 0u || mapper->table_count < 2u) {
+        mapper->recovery_required != 0u || mapper->table_count < 2u ||
+        (mapper->tables[0].batch_flags & AGXW_KERNEL_UAT_BATCH_ACTIVE) != 0u) {
         return mapper->recovery_required != 0u
                    ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
                    : AGXW_KERNEL_UAT_ERR_STATE;
@@ -622,6 +686,7 @@ static int agxw_kernel_uat_alloc_page(void *context, unsigned level,
     table->in_use = 1;
     table->owned = 1;
     mapper->table_count++;
+    agxw_kernel_uat_cache_table_slot(mapper, table);
     *out_physical_address = page.physical_address;
     return 0;
 }
@@ -693,8 +758,23 @@ static void agxw_kernel_uat_transaction_commit(
     struct agxw_kernel_uat_mapper *mapper)
 {
     uint32_t index;
+    int has_deferred_free = 0;
 
-    mapper->ops.sync_tlbi(mapper->ops.context);
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        if (mapper->tables[index].in_use != 0u &&
+            mapper->tables[index].transaction_deferred_free != 0u) {
+            has_deferred_free = 1;
+            break;
+        }
+    }
+    if ((mapper->tables[0].batch_flags & AGXW_KERNEL_UAT_BATCH_ACTIVE) != 0u &&
+        has_deferred_free == 0) {
+        mapper->tables[0].batch_flags |= AGXW_KERNEL_UAT_BATCH_TLBI_PENDING;
+    } else {
+        mapper->tables[0].batch_flags &=
+            (uint8_t)~AGXW_KERNEL_UAT_BATCH_TLBI_PENDING;
+        mapper->ops.sync_tlbi(mapper->ops.context);
+    }
     for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
         struct agxw_kernel_uat_table *table = &mapper->tables[index];
 
@@ -718,6 +798,12 @@ static int agxw_kernel_uat_transaction_rollback(
     int restore_failed = 0;
 
     if (mapper->geometry_id == 1u && mapper->recovery_required) {
+        if ((mapper->tables[0].batch_flags &
+             AGXW_KERNEL_UAT_BATCH_TLBI_PENDING) != 0u) {
+            mapper->tables[0].batch_flags &=
+                (uint8_t)~AGXW_KERNEL_UAT_BATCH_TLBI_PENDING;
+            mapper->ops.sync_tlbi(mapper->ops.context);
+        }
         mapper->transaction_active = 0;
         return AGXW_KERNEL_UAT_ERR_ROLLBACK;
     }
@@ -729,6 +815,8 @@ static int agxw_kernel_uat_transaction_rollback(
             restore_failed = 1;
         }
     }
+    mapper->tables[0].batch_flags &=
+        (uint8_t)~AGXW_KERNEL_UAT_BATCH_TLBI_PENDING;
     mapper->ops.sync_tlbi(mapper->ops.context);
     if (restore_failed != 0) {
         mapper->transaction_active = 0;
@@ -1114,6 +1202,29 @@ int agxw_kernel_uat_unmap_pages(
     return agxw_kernel_uat_mutate(
         mapper, device_address, NULL, page_count, NULL, journal,
         journal_count, 0);
+}
+
+void agxw_kernel_uat_batch_begin(struct agxw_kernel_uat_mapper *mapper)
+{
+    if (mapper == NULL || mapper->configured == 0u) {
+        return;
+    }
+    mapper->tables[0].batch_flags |= AGXW_KERNEL_UAT_BATCH_ACTIVE;
+}
+
+void agxw_kernel_uat_batch_end(struct agxw_kernel_uat_mapper *mapper)
+{
+    uint8_t flags;
+
+    if (mapper == NULL) {
+        return;
+    }
+    flags = mapper->tables[0].batch_flags;
+    mapper->tables[0].batch_flags = 0u;
+    if ((flags & AGXW_KERNEL_UAT_BATCH_TLBI_PENDING) != 0u &&
+        mapper->ops.sync_tlbi != NULL) {
+        mapper->ops.sync_tlbi(mapper->ops.context);
+    }
 }
 
 /* Link the L2/L3 tables that cover one lower device page without publishing a
