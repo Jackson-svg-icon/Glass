@@ -1162,6 +1162,56 @@ _Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
 #define AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER 0x15
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
 
+/* Auxiliary WDDM engine node state (Nodes 1..AGXW_NODE_COUNT-1: Video Decode,
+ * Video Encode, Copy, Video Processing). Protected by per-node non-paged
+ * KSPIN_LOCK; zero paged pool at DISPATCH. */
+#define AGXW_VIDEO_NODE_COUNT          (AGXW_NODE_COUNT - 1u)
+#define AGXW_VIDEO_NODE_RING_CAPACITY  32u
+#define AGXW_VIDEO_NODE_MIN_TIMEOUT_MS 50u
+#define AGXW_VIDEO_NODE_MAX_TIMEOUT_MS 1500u
+
+static __forceinline BOOLEAN AgxwNodeIsAuxiliary(UINT NodeOrdinal)
+{
+    return NodeOrdinal >= 1u && NodeOrdinal < AGXW_NODE_COUNT;
+}
+
+typedef struct _AGXW_VIDEO_NODE_SLOT {
+    BOOLEAN Active;
+    BOOLEAN Done;
+    UCHAR Reserved[2];
+    ULONG SubmissionFenceId;
+    PVOID OwnerContext;
+    UINT64 Tag;
+    LONGLONG DeadlineQpc;
+} AGXW_VIDEO_NODE_SLOT, *PAGXW_VIDEO_NODE_SLOT;
+
+typedef struct _AGXW_VIDEO_NODE_STATE {
+    KSPIN_LOCK Lock;
+    AGXW_VIDEO_NODE_SLOT Ring[AGXW_VIDEO_NODE_RING_CAPACITY];
+    ULONG Head;
+    ULONG Count;
+    ULONG LastSubmittedFence;
+    ULONG PendingCompletedFence;
+    volatile LONG LastCompletedFence;
+    ULONG PreemptFenceId;
+    ULONG LastPreemptedFence;
+    ULONG NodeOrdinal;
+    BOOLEAN HasPendingComplete;
+    BOOLEAN HasCompletedFence;
+    BOOLEAN PreemptPending;
+    BOOLEAN HasPreemptedFence;
+    BOOLEAN Initialized;
+    BOOLEAN Active;
+    UCHAR Reserved[2];
+    volatile LONG NotifyWorkState;
+    ULONG ReservedPad;
+    KTIMER WatchdogTimer;
+    KDPC WatchdogDpc;
+    WORK_QUEUE_ITEM NotifyWorkItem;
+    struct _AGXW_ADAPTER *Adapter;
+    LONGLONG QpcFrequency;
+} AGXW_VIDEO_NODE_STATE, *PAGXW_VIDEO_NODE_STATE;
+
 typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
     DEVICE_OBJECT *PhysicalDeviceObject;
@@ -4327,6 +4377,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DeviceCreateFailures;
     volatile LONG DeviceCreateLastFailDetail;
     volatile LONG DeviceCreateLastFailStatus;
+    /* Auxiliary WDDM engine nodes: Video Decode (1), Video Encode (2), Copy (3),
+     * Video Processing (4) at indices 0..3 (appended at 0x5c108; all earlier
+     * crash-forensics offsets unchanged). */
+    AGXW_VIDEO_NODE_STATE VideoNodes[AGXW_VIDEO_NODE_COUNT];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4750,8 +4804,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad;
  * -> 0x5c0d8 (+0x98) for Boot 15 DisplayVsyncLastHwQpc, DisplayPendingSubmitQpc,
  *    DisplayPresentSubmitting/Pad, and DisplaySurfaceColorCache[8];
- * -> 0x5c108 (+0x30) for the G15H CreateDevice/DestroyDevice evidence. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c108u,
+ * -> 0x5c108 (+0x30) for the G15H CreateDevice/DestroyDevice evidence;
+ * -> 0x5d4a8 (+0x13a0) for VideoNodes[4] (Decode / Encode / Copy / VideoProc). */
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c108u,
+               "AGXW_ADAPTER VideoNodes append offset");
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c108u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
@@ -4956,6 +5013,8 @@ typedef struct _AGXW_CONTEXT {
     BOOLEAN SystemContext;
     BOOLEAN InternalContext;
     BOOLEAN GdiContext;
+    BOOLEAN IsVideoNodeContext;
+    UINT NodeOrdinal;
     /* FenceDependencyLock owns these three fields.  They are deliberately on
      * the runtime context rather than in a global hash: the D3D12 queue's WDDM
      * context is already the scheduler ordering domain. */
@@ -7149,6 +7208,32 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     UINT SubmissionFenceId,
     BOOLEAN Fault);
+
+/* Video Decode (Node 1) & Video Encode (Node 2) WDDM engine node helpers
+ * (implemented in AppleAgxWddmCompletion.c). */
+VOID AgxwVideoNodesInitialize(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwVideoNodesStart(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwVideoNodesStop(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwVideoNodeSubmitVirtual(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit);
+NTSTATUS AgxwVideoNodeSubmitLegacy(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST DXGKARG_SUBMITCOMMAND *Submit);
+NTSTATUS AgxwVideoNodePreempt(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST DXGKARG_PREEMPTCOMMAND *Preempt);
+UINT AgxwVideoNodeQueryCurrentFence(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal);
+VOID AgxwVideoNodeCompleteByTag(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    UINT64 Tag);
+VOID AgxwVideoNodeCompleteForContext(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PVOID OwnerContext,
+    UINT NodeOrdinal);
 /* 178-fence (FAILURE-MODES-178-fence.md). At the entry of both submit DDIs:
  * records the fence as the newest that entered and returns the value before
  * it (the fence's predecessor, with AGXW_SUBMIT_FENCE_VALID). */

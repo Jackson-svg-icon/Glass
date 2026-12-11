@@ -158,7 +158,8 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->InternalGpuVirtualAddressRangeStart = 0u;
     caps->InternalGpuVirtualAddressRangeEnd = 0u;
 
-    /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
+    /* --- engine topology: 3D/Compute (0), Video Decode (1), Video Encode (2),
+     *     Copy (3), Video Processing (4) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
 #if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
@@ -4333,8 +4334,9 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
     caps = (DXGK_PHYSICALADAPTERCAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* This is one physical adapter with one execution/paging node.  The
-     * physical-adapter handle is the DeviceHandle dxgkrnl supplied through
+    /* One physical adapter exposing 3D/Compute (0, also the paging node),
+     * Video Decode (1), Video Encode (2), Copy (3), and Video Processing (4).
+     * The physical-adapter handle is the DeviceHandle dxgkrnl supplied through
      * DXGKRNL_INTERFACE at StartDevice; synthesising any other handle would
      * break VidMm's physical-adapter identity. */
     caps->NumExecutionNodes = (WORD)AGXW_NODE_COUNT;
@@ -4392,12 +4394,26 @@ static NTSTATUS AgxwQueryNodePerfData(
 {
     struct agxw_node_perfdata_wire *data;
     struct agxw_g17_perf_snapshot perf;
+    UINT32 nodeOrdinal = AGXW_NODE_3D;
 
+    if (Query->pInputData != NULL) {
+        if (Query->InputDataSize < sizeof(UINT32)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlCopyMemory(&nodeOrdinal, Query->pInputData, sizeof(nodeOrdinal));
+        nodeOrdinal &= 0xFFFFu;
+        if (nodeOrdinal >= AGXW_NODE_COUNT) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     if (Query->OutputDataSize < sizeof(*data)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     data = (struct agxw_node_perfdata_wire *)Query->pOutputData;
     RtlZeroMemory(data, Query->OutputDataSize);
+    if (nodeOrdinal != AGXW_NODE_3D) {
+        return STATUS_SUCCESS;
+    }
     if (AgxwUsesAgx3Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
         data->Frequency = (ULONGLONG)perf.freq_mhz * 1000000ULL;
         data->MaxFrequency = (ULONGLONG)(perf.max_freq_mhz ? perf.max_freq_mhz : 1578u) * 1000000ULL;

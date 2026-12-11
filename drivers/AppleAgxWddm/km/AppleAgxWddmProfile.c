@@ -168,14 +168,14 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
                              const DXGKARG_QUERYADAPTERINFO *Query)
 {
     struct agxw_gpu_version_wire *version;
-    static const WCHAR bios[] = L"m1n1/Mu";
-    static const WCHAR architecture[] = L"Apple T6020 G14S";
-    static const WCHAR unverified[] = L"Unverified";
-    static const WCHAR requested[] = L"Requested J813 G17 (unverified)";
+    static const WCHAR g14_bios[] = L"Aura/Mu";
+    static const WCHAR g14_arch[] = L"Apple M2 Pro G14S";
+    static const WCHAR j813_bios[] = L"Aura/Mu";
+    static const WCHAR j813_arch[] = L"Apple M5 G17G";
     static const WCHAR j516c_bios[] = L"Aura/Mu";
-    static const WCHAR j516c_arch[] = L"Apple T6031 G15C";
+    static const WCHAR j516c_arch[] = L"Apple M3 Max G15C";
     static const WCHAR t6000_bios[] = L"Aura/Mu";
-    static const WCHAR t6000_arch[] = L"Apple T6000 G13S";
+    static const WCHAR t6000_arch[] = L"Apple M1 Pro G13S";
 
     if (Query->OutputDataSize < sizeof(*version))
     {
@@ -190,8 +190,8 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     }
     else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J813)
     {
-        RtlCopyMemory(version->BiosVersion, unverified, sizeof(unverified));
-        RtlCopyMemory(version->GpuArchitecture, requested, sizeof(requested));
+        RtlCopyMemory(version->BiosVersion, j813_bios, sizeof(j813_bios));
+        RtlCopyMemory(version->GpuArchitecture, j813_arch, sizeof(j813_arch));
     }
     else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13)
     {
@@ -200,8 +200,8 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     }
     else
     {
-        RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
-        RtlCopyMemory(version->GpuArchitecture, architecture, sizeof(architecture));
+        RtlCopyMemory(version->BiosVersion, g14_bios, sizeof(g14_bios));
+        RtlCopyMemory(version->GpuArchitecture, g14_arch, sizeof(g14_arch));
     }
     return STATUS_SUCCESS;
 }
