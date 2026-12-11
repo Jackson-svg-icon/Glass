@@ -28,8 +28,8 @@
 
 Active Windows-on-Apple-Silicon development across Aurora Silicon lives on the
 **`unified-windows`** branch. Legacy per-board branches (`j813-windows`,
-`j516c-windows`, `j804-windows`) have been merged and retired; `aura`'s `main`
-and `mesa`'s `aurora-wip` track the Linux stack.
+`j516c-windows`, `j804-windows`) have been merged and retired; `aura`'s `main`,
+`mesa`'s `aurora-wip`, and `speakerguardd`'s `main` track the Linux stack.
 
 | Repository | Branch | Role |
 | :--- | :--- | :--- |
@@ -76,7 +76,7 @@ git clone -b main            https://github.com/aurora-silicon/aurora-installer.
 | **MacBook Air 13" / 15" (M5)** | `j813` / `j815` | `T8142` / G17G | Primary | Native D3D12/D3D11/Vulkan GPU, Hyper-V/WSL2, NVMe, Force Touch, N1 Wi-Fi 6/7 & BT, USB4/eGPU, Camera, NPU, Sensors, DVFS |
 | **MacBook Pro 16" (M3 Max)** | `j516c` | `T6031` / G15C | Primary | 120 Hz ProMotion HDR GPU (Mesh/Ray Query), Hyper-V/WSL2, NVMe, Force Touch, 350–400+ Mbps Wi-Fi & BT, 40 Gbps USB4Net/eGPU, Dual Fans, DVFS & TSO |
 | **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18G | Carrier desktop | 120 Hz VRR/HDR10 GPU, Hyper-V/WSL2, carrier AHCI, Force Touch, N1 Wi-Fi/BT, Camera, Audio, AOP Sensors, Touch ID, CPPC v3 DVFS ([`targets/j804/`](targets/j804/windows/README.md)) |
-| **MacBook Air 13" (M1)** | `j313` | `T8103` / G13G | Active bring-up | Windows 11 desktop, native AIC1 + `SW-vEL2` Hyper-V/WSL2, NVMe, SPI3 keyboard/trackpad, BCM4378 Wi-Fi, USB-C xHCI, SMC/Battery, DVFS & TSO |
+| **MacBook Air 13" (M1)** | `j313` | `T8103` / G13G | Active bring-up | Windows 11 desktop, native AIC1 + `SW-vEL2` Hyper-V/WSL2, NVMe, SPI3 keyboard/trackpad, BCM4378 Wi-Fi, USB-C xHCI, Audio (`AppleMcaAudio` + `speakerguardd`), SMC/Battery, DVFS & TSO |
 | **MacBook Pro 14" (M3 Pro)** | `j514s` | `T6030` / G15S | Working desktop | GOP framebuffer, `AicHal`, NVMe, MTP input, USB-C host, Broadcom Wi-Fi/BT, SMC/Battery/Sensors, DVFS & TSO ([`targets/j514s/`](targets/j514s/README.md)) |
 | **MacBook Pro 16" (M1 Pro)** | `j316s` | `T6000` / G13S | Driver bring-up | `AicHal`, `AppleNvme`, `AppleCpuFreqPep`, and 120 Hz ProMotion `AppleAgxWddm`/`AppleDisplay` merged in Glass; companion `aura`/`mu`/`mesa` PRs WIP |
 | **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Bring-up profile | WinPE / bring-up profile ([`targets/j714s/`](targets/j714s/windows/README.md)) |
@@ -98,7 +98,7 @@ git clone -b main            https://github.com/aurora-silicon/aurora-installer.
 ## Architecture
 
 Apple Silicon Macs do not expose standard PC/SBSA ACPI, PCIe, or GPU interfaces.
-Glass sits at the Windows 11 ARM64 OS boundary on top of `aura`, `mu`, and `mesa`:
+Glass sits at the Windows 11 ARM64 OS boundary alongside `aura`, `mu`, `mesa`, and `speakerguardd`:
 
 ```mermaid
 flowchart TB
