@@ -48,10 +48,10 @@ static BOOLEAN AgxwBackingPoolCacheClass(
     return FALSE;
 }
 
-static NTSTATUS AgxwBackingPoolLeaseLocked(
+static NTSTATUS AgxwBackingPoolLeaseRangeLocked(
     PAGXW_ADAPTER Adapter, ULONG PageCount,
     MEMORY_CACHING_TYPE CacheType, BOOLEAN AllowCachedSpill,
-    ULONG *FirstPage, PVOID *CpuAddress)
+    BOOLEAN ZeroUnderLock, ULONG *FirstPage, PVOID *CpuAddress)
 {
     ULONG first;
     ULONG zone_first;
@@ -155,11 +155,13 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
      * store elimination of secrets that are never read again, and this range
      * is published to an allocation immediately afterwards, so the compiler
      * could not have elided it in the first place. */
-    RtlZeroMemory(
-        zone_data + (SIZE_T)(first - zone_first) *
-                        NTASI_AGX_BO_UAT_PAGE_SIZE,
-        (SIZE_T)PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
-    KeMemoryBarrier();
+    if (ZeroUnderLock) {
+        RtlZeroMemory(
+            zone_data + (SIZE_T)(first - zone_first) *
+                            NTASI_AGX_BO_UAT_PAGE_SIZE,
+            (SIZE_T)PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        KeMemoryBarrier();
+    }
     leased = InterlockedExchangeAdd(
                  &Adapter->BackingPoolLeasedPages, (LONG)PageCount) +
              (LONG)PageCount;
@@ -176,6 +178,16 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
     *CpuAddress = zone_data +
         (SIZE_T)(first - zone_first) * NTASI_AGX_BO_UAT_PAGE_SIZE;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwBackingPoolLeaseLocked(
+    PAGXW_ADAPTER Adapter, ULONG PageCount,
+    MEMORY_CACHING_TYPE CacheType, BOOLEAN AllowCachedSpill,
+    ULONG *FirstPage, PVOID *CpuAddress)
+{
+    return AgxwBackingPoolLeaseRangeLocked(
+        Adapter, PageCount, CacheType, AllowCachedSpill, TRUE,
+        FirstPage, CpuAddress);
 }
 
 /* Direct scanout deliberately advertises NonCpuVisiblePrimary.  Its DCP
@@ -256,10 +268,18 @@ static NTSTATUS AgxwBackingPoolLease(
     NTSTATUS status;
 
     AgxwMemoryLock(Adapter);
-    status = AgxwBackingPoolLeaseLocked(
-        Adapter, PageCount, CacheType, AllowCachedSpill,
+    status = AgxwBackingPoolLeaseRangeLocked(
+        Adapter, PageCount, CacheType, AllowCachedSpill, FALSE,
         FirstPage, CpuAddress);
     AgxwMemoryUnlock(Adapter);
+    if (NT_SUCCESS(status)) {
+        /* Bits are already reserved exclusively in BackingPoolBitmap; zero
+         * outside DeviceLock so multi-MiB noncached leases never stall DWM
+         * submits or destroys. */
+        RtlZeroMemory(
+            *CpuAddress, (SIZE_T)PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        KeMemoryBarrier();
+    }
     return status;
 }
 
@@ -351,9 +371,63 @@ static VOID AgxwBackingPoolRelease(
     PAGXW_ADAPTER Adapter, ULONG FirstPage, ULONG PageCount,
     MEMORY_CACHING_TYPE CacheType)
 {
+    ULONG clear;
+    ULONG zone_first;
+    ULONG zone_pages;
+    PUCHAR zone_data;
+    PVOID zero_va;
+
+    AGXW_UNUSED(CacheType);
     AgxwMemoryLock(Adapter);
-    AgxwBackingPoolReleaseLocked(
-        Adapter, FirstPage, PageCount, CacheType);
+    if (Adapter == NULL || PageCount == 0u ||
+        PageCount > Adapter->BackingPoolPageCount ||
+        FirstPage > Adapter->BackingPoolPageCount - PageCount ||
+        Adapter->BackingPoolBitmapBuffer == NULL ||
+        !AgxwBackingPoolZoneForPage(
+            Adapter, FirstPage, &zone_first, &zone_pages, &zone_data) ||
+        FirstPage < zone_first ||
+        FirstPage > zone_first + zone_pages - PageCount) {
+        AgxwMemoryUnlock(Adapter);
+        KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+                     0x41575835u, (ULONG_PTR)Adapter,
+                     FirstPage, PageCount);
+    }
+    clear = RtlNumberOfSetBitsInRange(
+        &Adapter->BackingPoolBitmap, FirstPage, PageCount);
+    if (clear != PageCount) {
+        AgxwMemoryUnlock(Adapter);
+        KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+                     0x41575835u, (ULONG_PTR)Adapter,
+                     FirstPage, clear);
+    }
+    zero_va = zone_data + (SIZE_T)(FirstPage - zone_first) *
+                              NTASI_AGX_BO_UAT_PAGE_SIZE;
+    AgxwMemoryUnlock(Adapter);
+
+    /* Bits remain set in BackingPoolBitmap while zeroing, so no concurrent
+     * lease can observe or claim this range until RtlClearBits runs below. */
+    RtlZeroMemory(zero_va, (SIZE_T)PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
+    KeMemoryBarrier();
+
+    AgxwMemoryLock(Adapter);
+    clear = RtlNumberOfSetBitsInRange(
+        &Adapter->BackingPoolBitmap, FirstPage, PageCount);
+    if (clear != PageCount) {
+        AgxwMemoryUnlock(Adapter);
+        KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+                     0x41575835u, (ULONG_PTR)Adapter,
+                     FirstPage, clear);
+    }
+    RtlClearBits(&Adapter->BackingPoolBitmap, FirstPage, PageCount);
+    if (InterlockedExchangeAdd(
+            &Adapter->BackingPoolLeasedPages, -(LONG)PageCount) <
+            (LONG)PageCount ||
+        InterlockedDecrement(&Adapter->BackingPoolLeaseCount) < 0) {
+        AgxwMemoryUnlock(Adapter);
+        KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+                     0x41575835u, (ULONG_PTR)Adapter,
+                     FirstPage, 4u);
+    }
     AgxwMemoryUnlock(Adapter);
 }
 
@@ -1433,12 +1507,16 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
     for (ULONG i = 0; i < Pages; i++) {
         Physical[i] = pool->Physical[first + i];
         Cpu[i] = pool->Cpu[first + i];
-        RtlZeroMemory(Cpu[i], NTASI_AGX_BO_UAT_PAGE_SIZE);
     }
-    KeMemoryBarrier();
     pool->Leased += Pages;
     *First = first;
     AgxwMemoryUnlock(Adapter);
+    /* Pages are exclusively reserved in pool->Used; zero MmNonCached backing
+     * outside DeviceLock so primary creation never stalls DWM submits. */
+    for (ULONG i = 0; i < Pages; i++) {
+        RtlZeroMemory(Cpu[i], NTASI_AGX_BO_UAT_PAGE_SIZE);
+    }
+    KeMemoryBarrier();
     return STATUS_SUCCESS;
 }
 

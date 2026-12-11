@@ -3112,6 +3112,13 @@ int agxw_g17_job_needs_settle(const struct agxw_g17_job *j)
            get32(j->signals.cpu, slot_stamp_b_off(slot, 1u)) == want;
 }
 
+int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *j)
+{
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_tail_needs_settle(j);
+    return agxw_g17_job_needs_settle(j);
+}
+
 int agxw_g17_job_read_timestamps(const struct agxw_g17_job *j, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end)

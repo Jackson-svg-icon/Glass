@@ -1683,6 +1683,12 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
             if (prev_ts == 0u || prev_ts > now_ts ||
                 now_ts - prev_ts > UINT64_C(24000000)) {
                 prev_ts = now_ts;
+            } else if (now_ts - prev_ts > UINT64_C(192000)) {
+                /* Clamp the reported submit interval to <= 8.0 ms (192,000
+                 * ticks at 24 MHz) so DCP v27.2 ProMotion does not downshift
+                 * to 80 Hz (12.5 ms) and trap DWM in an 80 Hz feedback loop
+                 * after a single >8.33 ms frame. */
+                prev_ts = now_ts - UINT64_C(192000);
             }
             swap.timestamp = now_ts;
             swap.previous_submit_timestamp = prev_ts;

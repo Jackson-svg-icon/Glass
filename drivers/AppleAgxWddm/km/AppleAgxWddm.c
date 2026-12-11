@@ -786,12 +786,38 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     profileId = (Adapter->HardwareProfile != NULL)
         ? Adapter->HardwareProfile->id
         : AGXW_PROFILE_G14;
-    if (profileId == AGXW_PROFILE_J813) {
-        adapterString = L"Apple M5 GPU";
-        chipType = L"Apple M5 (G17G)";
-    } else if (profileId == AGXW_PROFILE_J516C) {
-        adapterString = L"Apple M3 Max GPU";
-        chipType = L"Apple M3 Max (G15C)";
+    switch (profileId) {
+    case AGXW_PROFILE_J516C:
+        adapterString = L"Apple M3 Max G15C";
+        chipType = L"Apple M3 Max G15C";
+        break;
+    case AGXW_PROFILE_J813:
+        adapterString = L"Apple M5 G17G";
+        chipType = L"Apple M5 G17G";
+        break;
+    case AGXW_PROFILE_T6000_G13:
+        adapterString = L"Apple M1 Pro G13S";
+        chipType = L"Apple M1 Pro G13S";
+        break;
+    case AGXW_PROFILE_G14:
+    default:
+        if (Adapter->Identity.chip_id == 0x6031u ||
+            Adapter->Identity.gpu_generation == 15u) {
+            adapterString = L"Apple M3 Max G15C";
+            chipType = L"Apple M3 Max G15C";
+        } else if (Adapter->Identity.chip_id == 0x8142u ||
+                   Adapter->Identity.gpu_generation == 17u) {
+            adapterString = L"Apple M5 G17G";
+            chipType = L"Apple M5 G17G";
+        } else if (Adapter->Identity.chip_id == 0x6000u ||
+                   Adapter->Identity.gpu_generation == 13u) {
+            adapterString = L"Apple M1 Pro G13S";
+            chipType = L"Apple M1 Pro G13S";
+        } else {
+            adapterString = L"Apple M2 Pro G14S";
+            chipType = L"Apple M2 Pro G14S";
+        }
+        break;
     }
 
     if (AgxwG17LocalPoolReady(Adapter)) {
@@ -910,6 +936,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->DxgkInterruptSynchronizeOwner = 0;
     ExInitializeFastMutex(&adapter->DxgkInterruptSynchronizeMutex);
     AgxwCompletionInitializeDeferred(adapter);
+    AgxwVideoNodesInitialize(adapter);
     AgxwSubmitFenceDependencyInitialize(adapter);
     agxw_completion_store_init(&adapter->CompletionStore);
     agxw_hardware_state_init(&adapter->HardwareState);
@@ -1820,6 +1847,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * the lift the first JOB_OPEN can happen, so the prewarm runs. */
     if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
+    AgxwVideoNodesStart(adapter);
     AgxwPublishHardwareInformation(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;
@@ -2390,6 +2418,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         }
         *NumberOfVideoPresentSources = displaySources;
         *NumberOfChildren = displayChildren;
+        AgxwVideoNodesStart(adapter);
         AgxwPublishHardwareInformation(adapter);
         adapter->Probe.start_completed = 1;
         agxw_full_start_result_capture(
@@ -2913,6 +2942,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     }
     status = AgxwCloseAndDrainSubmissions(Adapter);
     if (!NT_SUCCESS(status)) goto Done;
+    AgxwVideoNodesStop(Adapter);
     if (Adapter->J813UnifiedStopStage == 0u) {
         /* Keep the normal service pump alive while accepted work retires.
          * Stage B 3a: 10 s on the interrupt clock, 5 ms steps, DeviceLock
@@ -3143,6 +3173,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
+    AgxwVideoNodesStop(adapter);
     if (adapter != NULL && adapter->DisplayStarted) {
         status = AppleDisplayLibraryStopDevice(&adapter->Display);
         if (!NT_SUCCESS(status)) {
@@ -5051,16 +5082,19 @@ static NTSTATUS AgxwQueryDependentEngineGroup(
     const HANDLE hAdapter,
     DXGKARG_QUERYDEPENDENTENGINEGROUP *pQueryDependentEngineGroup)
 {
-    /* The current WDDM contract includes the node being reset in this mask.
-     * This adapter has exactly one node, so every valid query returns bit 0.
-     * Keep the DDI's mandatory-success boundary even for a defensive malformed
-     * query; dxgkrnl owns the input and a stale sample's zero mask is not a
-     * safer fallback than the complete one-node reset group. */
+    /* The WDDM contract includes the node being reset in this mask. Each of
+     * the three nodes (3D/Compute, Video Decode, Video Encode) resets
+     * independently, so a valid query returns (1 << NodeOrdinal). */
     AGXW_UNUSED(hAdapter);
-    if (pQueryDependentEngineGroup != NULL) {
-        pQueryDependentEngineGroup->DependentNodeOrdinalMask =
-            UINT32_C(1) << AGXW_NODE_3D;
+    if (pQueryDependentEngineGroup == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
+    if (pQueryDependentEngineGroup->NodeOrdinal >= AGXW_NODE_COUNT ||
+        pQueryDependentEngineGroup->EngineOrdinal != 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pQueryDependentEngineGroup->DependentNodeOrdinalMask =
+        UINT64_C(1) << pQueryDependentEngineGroup->NodeOrdinal;
     return STATUS_SUCCESS;
 }
 
@@ -5203,22 +5237,40 @@ static NTSTATUS AgxwGetNodeMetadata(const PVOID hAdapter, UINT NodeOrdinal,
     }
     AGXW_UNUSED(hAdapter);
 
-    /* One node, ordinal 0, 3D and compute together -- because AGX sequences
-     * VDM and CDM as sub-queues inside a single command queue via
-     * drm_asahi_cmd_header's vdm_barrier/cdm_barrier. Splitting them into two
-     * WDDM nodes would hand the OS scheduler an ordering the AGX firmware
-     * already owns. See CONTRACT.md SS5.3. */
-    if (NodeOrdinal != AGXW_NODE_3D) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    NodeOrdinal &= 0xFFFFu;
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     pGetNodeMetadata->IoMmuSupported = FALSE;
-    RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"AGX 3D/Compute",
-                  sizeof(L"AGX 3D/Compute"));
-    return STATUS_SUCCESS;
+
+    switch (NodeOrdinal) {
+    case AGXW_NODE_3D:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"AGX 3D/Compute",
+                      sizeof(L"AGX 3D/Compute"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_VIDEO_DECODE:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_DECODE;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Video Decode",
+                      sizeof(L"Video Decode"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_VIDEO_ENCODE:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_ENCODE;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Video Encode",
+                      sizeof(L"Video Encode"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_COPY:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_COPY;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Copy",
+                      sizeof(L"Copy"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_VIDEO_PROCESSING:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_PROCESSING;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Video Processing",
+                      sizeof(L"Video Processing"));
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
 }
 
 _Use_decl_annotations_
@@ -5228,7 +5280,11 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     BOOLEAN responsive = FALSE;
 
-    if (adapter != NULL && adapter->Started && !adapter->Stopping &&
+    if (adapter != NULL && pQueryEngineStatus != NULL &&
+        AgxwNodeIsAuxiliary(pQueryEngineStatus->NodeOrdinal)) {
+        responsive = adapter->Started && !adapter->Stopping &&
+                     adapter->VideoNodes[pQueryEngineStatus->NodeOrdinal - 1u].Active;
+    } else if (adapter != NULL && adapter->Started && !adapter->Stopping &&
         adapter->HardwarePrepared && adapter->FirmwareBooted &&
         adapter->RtkitInitialized && adapter->AscCpuStarted &&
         adapter->FirmwareState.recovery_required == 0u &&
@@ -5614,6 +5670,7 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
+    AgxwVideoNodesStop(adapter);
     status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
         &adapter->Display, TargetId, DisplayInfo);
     if (NT_SUCCESS(status)) {

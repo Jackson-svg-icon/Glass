@@ -3484,8 +3484,8 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max GPU"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max G15C"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max G15C"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
@@ -3507,8 +3507,8 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 G17G"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 G17G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
@@ -3726,9 +3726,9 @@ HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,
 ProviderString                = "Aurora Silicon"
 StdMfg                        = "Aurora Silicon"
 DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc       = "Apple M1 Pro / M2 Pro GPU"
-AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max display and GPU"
-AppleAgxWddm.T8142DeviceDesc  = "Apple M5 display and GPU"
+AppleAgxWddm.DeviceDesc       = "Apple M1 Pro G13S / M2 Pro G14S"
+AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max G15C"
+AppleAgxWddm.T8142DeviceDesc  = "Apple M5 G17G"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 

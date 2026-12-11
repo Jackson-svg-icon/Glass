@@ -3329,6 +3329,9 @@ NTSTATUS AgxwSubmitCommandVirtual(
 
     if (adapter == NULL || pSubmitCommand == NULL)
         return STATUS_INVALID_PARAMETER;
+    if (AgxwNodeIsAuxiliary(pSubmitCommand->NodeOrdinal)) {
+        return AgxwVideoNodeSubmitVirtual(adapter, pSubmitCommand);
+    }
     /* 178-fence: the fence's predecessor, taken before any exit. */
     predecessor = AgxwCompletionNoteSubmitFence(
         adapter, pSubmitCommand->SubmissionFenceId);

@@ -355,6 +355,12 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
                 {
                     ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].Low = low;
                     ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].High = high;
+                    /* Stamp G17LastIrqQpc BEFORE advancing ring->Tail so any
+                     * consumer that pops this entry sees the stamp and clears
+                     * it if drained within an already-running service pass. */
+                    if (!in_boot && Role == AGXW_G17_ROLE_GFX)
+                        (VOID)InterlockedCompareExchange64(
+                            &Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
                     __dsb(_ARM64_BARRIER_SY);
                     (VOID)InterlockedExchange(&ring->Tail, (LONG)next);
                 }
@@ -547,8 +553,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
             (VOID)InterlockedExchange(
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (4u << 8) | ((ULONG)depth & 0xffu)));
-        if (gfx_claimed)
-            (VOID)InterlockedCompareExchange64(&Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
+        AGXW_UNUSED(gfx_claimed);
         (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
         if (diag)
             (VOID)InterlockedExchange(
