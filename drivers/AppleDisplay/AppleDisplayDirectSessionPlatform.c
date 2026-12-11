@@ -1816,7 +1816,8 @@ NTSTATUS AppleDisplayDirectCursorSetPosition(
 }
 
 NTSTATUS AppleDisplayDirectCursorSetShape(
-    _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
+    _In_ ULONG Flags,
+    _In_ const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
     _In_ ULONG XHot, _In_ ULONG YHot)
 {
@@ -1830,6 +1831,10 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
     NTSTATUS Status = STATUS_SUCCESS;
     int CoreStatus = ASI_DISP_CURSOR_OK;
 
+    if (Flags != ASI_DISP_CURSOR_FLAG_MONOCHROME &&
+        Flags != ASI_DISP_CURSOR_FLAG_COLOR &&
+        Flags != ASI_DISP_CURSOR_FLAG_MASKED_COLOR)
+        return STATUS_NOT_SUPPORTED;
     if (Run == NULL || Run->Stopped || !Run->Cursor.Ready)
         return STATUS_DEVICE_NOT_READY;
     Cur = &Run->Cursor;
@@ -1853,8 +1858,8 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
     KeReleaseSpinLock(&Cur->Lock, OldIrql);
 
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
-            Pixels, Width, Height, Pitch, XHot, YHot,
+        CoreStatus = asi_disp_cursor_copy_shape(
+            Flags, Pixels, Width, Height, Pitch, XHot, YHot,
             ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
