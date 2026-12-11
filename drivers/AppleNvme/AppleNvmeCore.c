@@ -209,6 +209,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
         },
         {"APCIE_ST", "ANS", "APCIE_SYS_ST", "(absent)"},
+        {0},
     },
     {
         "T6031/T6034", NTASI_ANS_T6031_ASC_BASE, NTASI_ANS_PMGR_T6031_BASE,
