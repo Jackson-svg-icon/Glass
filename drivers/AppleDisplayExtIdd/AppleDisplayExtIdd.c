@@ -735,6 +735,21 @@ static DWORD WINAPI HotplugThreadProc(LPVOID Param)
     return 0;
 }
 
+static VOID StartHotplugThread(_Inout_ PIDD_ADAPTER_CTX ACtx)
+{
+    if (ACtx == NULL || ACtx->HotplugThread != NULL) {
+        return;
+    }
+    if (ACtx->HotplugStopEvent == NULL) {
+        ACtx->HotplugStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    } else {
+        ResetEvent(ACtx->HotplugStopEvent);
+    }
+    if (ACtx->HotplugStopEvent != NULL) {
+        ACtx->HotplugThread = CreateThread(NULL, 0, HotplugThreadProc, ACtx, 0, NULL);
+    }
+}
+
 static NTSTATUS IddEvtAdapterInitFinished(
     _In_ IDDCX_ADAPTER AdapterObject,
     _In_ const IDARG_IN_ADAPTER_INIT_FINISHED *pInArgs)
@@ -761,10 +776,7 @@ static NTSTATUS IddEvtAdapterInitFinished(
         (VOID)CreateAndArriveMonitor(ACtx);
     }
 
-    ACtx->HotplugStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (ACtx->HotplugStopEvent != NULL) {
-        ACtx->HotplugThread = CreateThread(NULL, 0, HotplugThreadProc, ACtx, 0, NULL);
-    }
+    StartHotplugThread(ACtx);
     return STATUS_SUCCESS;
 }
 
@@ -1081,7 +1093,7 @@ static VOID StopHotplugThread(_Inout_ PIDD_ADAPTER_CTX ACtx)
         SetEvent(ACtx->HotplugStopEvent);
     }
     if (ACtx->HotplugThread != NULL) {
-        WaitForSingleObject(ACtx->HotplugThread, 3000);
+        WaitForSingleObject(ACtx->HotplugThread, INFINITE);
         CloseHandle(ACtx->HotplugThread);
         ACtx->HotplugThread = NULL;
     }
@@ -1132,6 +1144,10 @@ static NTSTATUS IddEvtDeviceD0Entry(
 
     IddTrace("D0Entry: enter");
     if (ACtx->Adapter != NULL) {
+        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
+        if (AdapterObjCtx != NULL) {
+            StartHotplugThread(AdapterObjCtx);
+        }
         return STATUS_SUCCESS;
     }
 

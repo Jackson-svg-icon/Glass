@@ -835,6 +835,9 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
 }
 
 _Use_decl_annotations_
+static VOID AgxwTopoBlankInit(_Inout_ PAGXW_ADAPTER adapter);
+static VOID AgxwTopoBlankCancel(_In_opt_ PAGXW_ADAPTER adapter, _In_ BOOLEAN PermanentStop);
+
 static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
                               PVOID *MiniportDeviceContext)
 {
@@ -866,6 +869,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     }
     adapter->DisplayInitialized = TRUE;
     AgxwInitializeDisplayFlip(adapter);
+    AgxwTopoBlankInit(adapter);
     /* Publish a dynamic unified GPU memory aperture scaled to 50% of OS RAM
      * (clamped [1 GiB, 32 GiB]) from the first capability query. */
     adapter->ApertureSegmentSize =
@@ -3070,6 +3074,7 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
     /* Producer S1 (I1.11): the park ends with the keep; its DPC, if queued,
      * reaches only the gated wake (which now sees Stopping) and is flushed by
      * AgxwCompletionCancelDeferred below. */
+    AgxwTopoBlankCancel(Adapter, TRUE);
     AgxwDisplayCancelPark(Adapter);
     AgxwMailboxClose(Adapter);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
@@ -3119,6 +3124,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
+    AgxwTopoBlankCancel(adapter, TRUE);
     /* M1 (ruling 4): a kept context is stopped by software only. */
     if (adapter != NULL && AgxwUnifiedKeepContext(adapter)) {
         AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);
@@ -3339,6 +3345,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * arm is gone, claim released: the next start runs on a fresh context. */
     if (adapter->J813UnifiedResourcesReady && !adapter->J813UnifiedArmConsumed)
         AgxwUnifiedWriteRemoveRecord(adapter);
+    AgxwTopoBlankCancel(adapter, TRUE);
     ExFreePoolWithTag(adapter->ApplicationRing, AGXW_APPLICATION_RING_TAG);
     ExFreePoolWithTag(adapter->MailboxRing, AGXW_MAILBOX_RING_TAG);
     ExFreePoolWithTag(adapter, AGXW_POOL_TAG);
@@ -3850,33 +3857,33 @@ static VOID AgxwUnifiedNoteShown(PAGXW_ADAPTER Adapter)
     }
 }
 
-static KTIMER gAgxwTopoBlankTimer;
-static KDPC gAgxwTopoBlankDpc;
-static WORK_QUEUE_ITEM gAgxwTopoBlankWork;
-static BOOLEAN gAgxwTopoBlankInit = FALSE;
-static volatile LONG gAgxwTopoBlankSeq = 0;
-static volatile LONG gAgxwTopoBlankWorkQueued = 0;
-static volatile LONG gAgxwTopoBlankExpectedSeq = 0;
-static PAGXW_ADAPTER gAgxwTopoBlankAdapter = NULL;
-
 static VOID AgxwTopoBlankWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
-    LONG expectedSeq = InterlockedCompareExchange(&gAgxwTopoBlankExpectedSeq, 0, 0);
+    LONG expectedSeq;
 
-    if (adapter != NULL && !adapter->Stopping && adapter->DisplayStarted &&
-        InterlockedCompareExchange(&gAgxwTopoBlankSeq, 0, 0) == expectedSeq &&
+    if (adapter == NULL)
+        return;
+
+    expectedSeq = InterlockedCompareExchange(&adapter->TopoBlankExpectedSeq, 0, 0);
+    if (!adapter->Stopping &&
+        InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+        adapter->DisplayStarted &&
+        InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0) == expectedSeq &&
         !AppleDisplayLibraryIsCommitted(&adapter->Display) &&
         AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
         if (NT_SUCCESS(AgxwBeginDisplayPowerWakeTransition(adapter))) {
-            if (InterlockedCompareExchange(&gAgxwTopoBlankSeq, 0, 0) == expectedSeq &&
+            if (!adapter->Stopping &&
+                InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+                InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0) == expectedSeq &&
                 !AppleDisplayLibraryIsCommitted(&adapter->Display)) {
                 AppleDisplayLibraryBlankForTopologyRelease(&adapter->Display);
             }
             (VOID)AgxwEndDisplayPowerWakeTransition(adapter, FALSE);
         }
     }
-    (VOID)InterlockedExchange(&gAgxwTopoBlankWorkQueued, 0);
+    (VOID)InterlockedExchange(&adapter->TopoBlankWorkQueued, 0);
+    KeSetEvent(&adapter->TopoBlankIdleEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID AgxwTopoBlankDpcRoutine(
@@ -3888,29 +3895,45 @@ static VOID AgxwTopoBlankDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    if (adapter == NULL || adapter->Stopping)
+    if (adapter == NULL || adapter->Stopping ||
+        InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) != 0)
         return;
-    if (InterlockedCompareExchange(&gAgxwTopoBlankWorkQueued, 1, 0) == 0) {
-        ExInitializeWorkItem(&gAgxwTopoBlankWork, AgxwTopoBlankWorker, adapter);
-        ExQueueWorkItem(&gAgxwTopoBlankWork, DelayedWorkQueue);
+    if (InterlockedCompareExchange(&adapter->TopoBlankWorkQueued, 1, 0) == 0) {
+        KeClearEvent(&adapter->TopoBlankIdleEvent);
+        ExInitializeWorkItem(&adapter->TopoBlankWork, AgxwTopoBlankWorker, adapter);
+        ExQueueWorkItem(&adapter->TopoBlankWork, DelayedWorkQueue);
     }
 }
 
-static VOID AgxwTopoBlankCancel(_In_opt_ PAGXW_ADAPTER adapter)
+static VOID AgxwTopoBlankInit(_Inout_ PAGXW_ADAPTER adapter)
 {
-    ULONG tries;
-    UNREFERENCED_PARAMETER(adapter);
-    (VOID)InterlockedIncrement(&gAgxwTopoBlankSeq);
-    if (gAgxwTopoBlankInit) {
-        (VOID)KeCancelTimer(&gAgxwTopoBlankTimer);
+    if (adapter == NULL || adapter->TopoBlankInit)
+        return;
+    KeInitializeTimer(&adapter->TopoBlankTimer);
+    KeInitializeDpc(&adapter->TopoBlankDpc, AgxwTopoBlankDpcRoutine, adapter);
+    KeInitializeEvent(&adapter->TopoBlankIdleEvent, NotificationEvent, TRUE);
+    adapter->TopoBlankStopping = 0;
+    adapter->TopoBlankSeq = 0;
+    adapter->TopoBlankExpectedSeq = 0;
+    adapter->TopoBlankWorkQueued = 0;
+    adapter->TopoBlankInit = TRUE;
+}
+
+static VOID AgxwTopoBlankCancel(_In_opt_ PAGXW_ADAPTER adapter, _In_ BOOLEAN PermanentStop)
+{
+    if (adapter == NULL || !adapter->TopoBlankInit)
+        return;
+    if (PermanentStop) {
+        (VOID)InterlockedExchange(&adapter->TopoBlankStopping, 1);
     }
+    (VOID)InterlockedIncrement(&adapter->TopoBlankSeq);
+    (VOID)KeCancelTimer(&adapter->TopoBlankTimer);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        for (tries = 0; tries < 200u &&
-             InterlockedCompareExchange(&gAgxwTopoBlankWorkQueued, 0, 0) != 0; tries++) {
-            LARGE_INTEGER delay;
-            delay.QuadPart = -10000LL; /* 1 ms */
-            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (PermanentStop) {
+            KeFlushQueuedDpcs();
         }
+        (VOID)KeWaitForSingleObject(
+            &adapter->TopoBlankIdleEvent, Executive, KernelMode, FALSE, NULL);
     }
 }
 
@@ -3925,7 +3948,7 @@ static NTSTATUS AgxwCommitVidPn(
     if (adapter == NULL || !adapter->DisplayStarted) {
         return STATUS_INVALID_PARAMETER;
     }
-    AgxwTopoBlankCancel(adapter);
+    AgxwTopoBlankCancel(adapter, FALSE);
     wasPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
     if (!wasPowered) {
         if (NT_SUCCESS(AgxwBeginDisplayPowerWakeTransition(adapter))) {
@@ -3940,20 +3963,16 @@ static NTSTATUS AgxwCommitVidPn(
     }
     if (NT_SUCCESS(status)) {
         AgxwUnifiedNoteShown(adapter);
-        if (!AppleDisplayLibraryIsCommitted(&adapter->Display) &&
+        if (adapter->TopoBlankInit && !adapter->Stopping &&
+            InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+            !AppleDisplayLibraryIsCommitted(&adapter->Display) &&
             AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
             LARGE_INTEGER due;
-            if (!gAgxwTopoBlankInit) {
-                KeInitializeTimer(&gAgxwTopoBlankTimer);
-                KeInitializeDpc(&gAgxwTopoBlankDpc, AgxwTopoBlankDpcRoutine, adapter);
-                gAgxwTopoBlankInit = TRUE;
-            }
-            gAgxwTopoBlankAdapter = adapter;
             (VOID)InterlockedExchange(
-                &gAgxwTopoBlankExpectedSeq,
-                InterlockedCompareExchange(&gAgxwTopoBlankSeq, 0, 0));
+                &adapter->TopoBlankExpectedSeq,
+                InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0));
             due.QuadPart = -7000000LL; /* 700 ms debounce: skip transient Win+P switches */
-            KeSetTimer(&gAgxwTopoBlankTimer, due, &gAgxwTopoBlankDpc);
+            KeSetTimer(&adapter->TopoBlankTimer, due, &adapter->TopoBlankDpc);
         }
     }
     return status;
