@@ -38,6 +38,7 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaSgv2Core.h"
 #include "AppleAtspCore.h"
 #include "AppleNcoCore.h"
 #include "AppleSpeakerSafetyCore.h"
@@ -370,10 +371,23 @@ typedef struct _NTASI_MCA_ADAPTER {
 
     ULONG               ClusterCount;
     BOOLEAN             IsT8103;
+    ULONG               AcpiSocId;
+    ULONG               AdtChipId;
+    CHAR                Board[NTASI_SGV2_BOARD_MAX];
+    BOOLEAN             BoardValid;
+    UCHAR               UnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
+    BOOLEAN             UnitIdValid;
+    ULONG               SpeakerId;
+    BOOLEAN             SpeakerIdValid;
     PVOID               T8103GpioAp; /* direct map of 0x23c100000 + 0x1000 to avoid SPI3 Code 12 */
     PVOID               T8103Pmgr;   /* direct map of 0x23b700000 + 0x1000 to avoid KBBL Code 12 */
     struct ntasi_nco_tables NcoTables;
     struct ntasi_atsp_state Atsp;
+    struct ntasi_sgv2_interlock Sgv2;
+    BOOLEAN             SpeakerAudibleOptIn;
+    BOOLEAN             SpeakerguardRequired;
+    BOOLEAN             AmpGroupOff;
+    ULONG64             LastAtspIdle100ns;
 
     /*
      * Safety gate, part one.  RenderPermitted is the AND of the ACPI _DSD
@@ -591,6 +605,8 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
  */
 NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
                                       struct ntasi_mca_render_auth Auth);
+NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Takes no token.  Silencing must never depend on being allowed to drive. */
 VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
 /* Give the IOVA window and the TX SRAM carveout back.  PASSIVE_LEVEL. */
@@ -603,6 +619,8 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
+/* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
+NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */
 VOID     AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter);
 

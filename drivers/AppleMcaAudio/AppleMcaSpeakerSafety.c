@@ -164,12 +164,16 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
 
     if (Adapter->IsT8103) {
         /*
-         * J313 (T8103) uses ATSP inline thermal limiting + hardware -20 dB DVC
-         * clamp while output is active.  Only push locked DVC when tripped or
-         * idle; never overwrite the active -20 dB clamp with -100 dB while
-         * healthy playback is running.
+         * J313 (T8103) uses speakerguardd v2 lease interlock + ATSP thermal
+         * limiting + hardware -20 dB DVC clamp while output is active.
+         * Push locked DVC whenever tripped, lease-expired, or not audible.
          */
-        if (Adapter->Safety.tripped || !Adapter->Telemetry.AmpsOutputActive) {
+        BOOLEAN audible_now = Adapter->SpeakerguardRequired
+                                  ? (BOOLEAN)ntasi_sgv2_audible_permitted(
+                                        &Adapter->Sgv2, AppleMcaSafetyNow())
+                                  : Adapter->SpeakerAudibleOptIn;
+        if (Adapter->Safety.tripped || !Adapter->Telemetry.AmpsOutputActive ||
+            !audible_now) {
             for (i = 0; i < count; i++) {
                 UCHAR want = NTASI_TAS5770_DVC_LOCKED;
 
@@ -181,14 +185,20 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
                 }
                 if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
                     Adapter->SafetyProgrammedDvc[i] = want;
+                    Adapter->Telemetry.AmpDvcReadback[i] = want;
                 } else {
                     Adapter->SafetyProgrammedDvc[i] = 0xFF;
                     ntasi_spksafe_supervisor_trip(&Adapter->Safety,
                                                   NTASI_SPKSAFE_TRIP_INTERNAL, i);
+                    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
+                    Adapter->AmpGroupOff = TRUE;
                     (VOID)AppleMcaGpioSetOutput(Adapter,
                                                 AppleMcaSafetyResetPin(Adapter),
                                                 FALSE);
                 }
+            }
+            if (!audible_now && Adapter->Telemetry.AmpsOutputActive) {
+                Adapter->Telemetry.AmpsOutputActive = FALSE;
             }
         }
         Adapter->Telemetry.RenderPermitted =
@@ -308,7 +318,26 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
     was_tripped = adapter->Safety.tripped;
 
     AppleMcaSafetyPollAmps(adapter);
-    if (!adapter->IsT8103) {
+    if (adapter->IsT8103) {
+        ULONG64 now = AppleMcaSafetyNow();
+
+        if (ntasi_sgv2_tick(&adapter->Sgv2, now)) {
+            /* Lease expired: disconnect pins immediately and clamp DVC below. */
+            AppleMcaDmaDisconnectRenderPortT8103(adapter);
+            adapter->Telemetry.AmpsOutputActive = FALSE;
+        }
+        if (adapter->Atsp.initialised && !adapter->AcxRenderStreamRunning) {
+            if (adapter->LastAtspIdle100ns != 0u && now > adapter->LastAtspIdle100ns) {
+                ULONG64 elapsed_us = (now - adapter->LastAtspIdle100ns) / 10ull;
+                if (elapsed_us > 0u) {
+                    ntasi_atsp_idle(&adapter->Atsp, elapsed_us);
+                }
+            }
+            adapter->LastAtspIdle100ns = now;
+        } else {
+            adapter->LastAtspIdle100ns = now;
+        }
+    } else {
         (VOID)ntasi_spksafe_supervisor_tick(&adapter->Safety, AppleMcaSafetyNow());
     }
     AppleMcaSafetyApplyLocked(adapter);
@@ -319,6 +348,9 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
          * clamped by AppleMcaSafetyApplyLocked(); take the shutdown line down
          * as well so the outcome does not depend on I2C having worked.
          */
+        ntasi_sgv2_on_hard_fault(&adapter->Sgv2);
+        adapter->AmpGroupOff = TRUE;
+        AppleMcaDmaDisconnectRenderPortT8103(adapter);
         (VOID)AppleMcaGpioSetOutput(adapter, AppleMcaSafetyResetPin(adapter), FALSE);
         adapter->RenderPermitted = FALSE;
         adapter->Telemetry.RenderPermitted = FALSE;
@@ -448,6 +480,9 @@ VOID AppleMcaSafetyPanic(PNTASI_MCA_ADAPTER Adapter, ULONG Reason)
 {
     WdfSpinLockAcquire(Adapter->HwLock);
     ntasi_spksafe_supervisor_trip(&Adapter->Safety, Reason, ~0u);
+    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
+    Adapter->AmpGroupOff = TRUE;
+    AppleMcaDmaDisconnectRenderPortT8103(Adapter);
     AppleMcaSafetyApplyLocked(Adapter);
     (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
     Adapter->RenderPermitted = FALSE;

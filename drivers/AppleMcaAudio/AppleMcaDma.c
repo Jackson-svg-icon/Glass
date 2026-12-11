@@ -41,6 +41,7 @@
  */
 
 #include "AppleMcaAudio.h"
+#include "AppleMcaSpeakerSafety.h"
 
 /* ------------------------------------------------------------- helpers -- */
 
@@ -1268,28 +1269,76 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
  * but absent from the binary -- so the phase-1 driver has no code path to the
  * pin path at all.
  */
-NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
-                                      struct ntasi_mca_render_auth Auth)
+NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
 {
 #if defined(NTASI_J313_ATSP_AUDIBLE)
     if (Adapter->IsT8103 && Adapter->Atsp.initialised && !Adapter->Safety.tripped) {
         PNTASI_MCA_RENDER ren = &Adapter->Render;
         PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
         ntasi_mca_render_write port_bit;
+        BOOLEAN permitted;
 
-        UNREFERENCED_PARAMETER(Auth);
         if (!ren->Running || clusters == NULL) {
             return STATUS_DEVICE_NOT_READY;
         }
+        WdfSpinLockAcquire(Adapter->HwLock);
+        permitted = Adapter->SpeakerguardRequired
+                        ? (BOOLEAN)ntasi_sgv2_audible_permitted(&Adapter->Sgv2,
+                                                                AppleMcaSafetyNow())
+                        : Adapter->SpeakerAudibleOptIn;
+        WdfSpinLockRelease(Adapter->HwLock);
+        if (!permitted) {
+            return STATUS_ACCESS_DENIED;
+        }
         ntasi_mca_render_build_port_disable(ren->Desc, &port_bit);
         AppleMcaModify32(clusters,
-                         ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) + port_bit.offset,
+                         ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) +
+                             port_bit.offset,
                          port_bit.mask, port_bit.mask);
         AppleMcaModify32(clusters,
-                         ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_RIGHT) + port_bit.offset,
+                         ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_RIGHT) +
+                             port_bit.offset,
                          port_bit.mask, port_bit.mask);
         Adapter->Telemetry.RenderPortConnected = TRUE;
         return STATUS_SUCCESS;
+    }
+    return STATUS_ACCESS_DENIED;
+#else
+    UNREFERENCED_PARAMETER(Adapter);
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+VOID AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    ntasi_mca_render_write port_bit;
+
+    if (!Adapter->IsT8103 || !Adapter->Telemetry.RenderPortConnected || clusters == NULL ||
+        ren->Desc == NULL) {
+        Adapter->Telemetry.RenderPortConnected = FALSE;
+        return;
+    }
+    ntasi_mca_render_build_port_disable(ren->Desc, &port_bit);
+    AppleMcaModify32(clusters,
+                     ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) +
+                         port_bit.offset,
+                     port_bit.mask, 0u);
+    AppleMcaModify32(clusters,
+                     ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_RIGHT) +
+                         port_bit.offset,
+                     port_bit.mask, 0u);
+    Adapter->Telemetry.RenderPortConnected = FALSE;
+}
+
+NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
+                                      struct ntasi_mca_render_auth Auth)
+{
+#if defined(NTASI_J313_ATSP_AUDIBLE)
+    if (Adapter->IsT8103) {
+        UNREFERENCED_PARAMETER(Auth);
+        return AppleMcaDmaConnectRenderPortT8103(Adapter);
     }
 #endif
 #if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE

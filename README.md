@@ -37,6 +37,7 @@ and `mesa`'s `aurora-wip` track the Linux stack.
 | [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader and Windows hypervisor (`FEAT_NV2`, M1 `SW-vEL2`, vGIC / GICv2m, hardware handoff, USB proxy) |
 | [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware, AuroraBios setup/NVRAM/USB boot, AuroraCSM (x86/x86_64 CSM), and per-Mac ACPI tables |
 | [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Borealis user-mode GPU drivers: Vulkan 1.4 (`vulkan_asahi.dll`), ARM64X D3D12 (`AuroraD3D12.dll`), D3D11, and OpenGL |
+| [`aurora-silicon/speakerguardd`](https://github.com/aurora-silicon/speakerguardd/tree/unified-windows) | **`unified-windows`** | Speaker protection & voicing engine (`sgv2-core`, `aurora-speaker-tuning`, Windows Audio APO `sgv2_apo.dll`, and `speakerguardd.exe` lease supervisor) |
 | [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows and Linux |
 
 ```sh
@@ -44,6 +45,7 @@ git clone -b unified-windows https://github.com/aurora-silicon/Glass.git
 git clone -b unified-windows https://github.com/aurora-silicon/aura.git
 git clone -b unified-windows https://github.com/aurora-silicon/mu.git
 git clone -b unified-windows https://github.com/aurora-silicon/mesa.git
+git clone -b unified-windows https://github.com/aurora-silicon/speakerguardd.git
 git clone -b main            https://github.com/aurora-silicon/aurora-installer.git
 ```
 
@@ -114,6 +116,7 @@ flowchart TB
     end
 
     mesa["mesa — Borealis UMDs (ARM64X D3D12, D3D11, Vulkan 1.4, OpenGL)"]
+    sgv2["speakerguardd — Speaker Protection Supervisor & Windows APO (sgv2-core)"]
 
     iboot --> aura --> mu --> win
     win --- hal
@@ -122,6 +125,7 @@ flowchart TB
     win --- net
     win --- um
     gfx <--> mesa
+    io <--> sgv2
 ```
 
 ---
@@ -148,6 +152,7 @@ powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
 | `AppleMesaBio` | `aurora-firmware\apple\mesacal-j804.bin` · `msrk-j804.bin` |
 | `AppleBcmWifi` / `AppleBcmBluetooth` | `C:\NTASI\wireless\manifest.json` *(or `FirmwarePackagePath` registry value)* |
 | `AppleMtpHid` | User-extracted `tpmtfw.bin` *(via device `FirmwarePath`)* |
+| `AppleMcaAudio` / `speakerguardd` | `aurora-firmware\apple\audio-tuning\` *(per-Mac tuning bundle compiled at runtime by `speakerguardd`)* |
 
 See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.
 
@@ -215,12 +220,12 @@ with `pnputil /add-driver <driver>.inf /install`.
 ## Contributing
 
 Pull requests are welcome — target **`unified-windows`** on `Glass` (and on
-`aura`, `mu`, and `mesa` for cross-repo changes).
+`aura`, `mu`, `mesa`, and `speakerguardd` for cross-repo changes).
 
 | Area | Entry Points | Current Focus |
 | :--- | :--- | :--- |
 | **Driver Unification** | [`docs/driver-unification.md`](docs/driver-unification.md) | Retiring carrier/board-specific paths (`j804` NVMe/AIC/GPU/MTP, AOP brokering, USB4 parity) |
-| **Audio** | [`drivers/AppleMcaAudio/`](drivers/AppleMcaAudio/), [`drivers/AppleAopAudio/`](drivers/AppleAopAudio/) | Protected speaker bring-up on `j813` (`#57`), `j313` (`#85`), `j414s`, and `j516c` |
+| **Audio** | [`drivers/AppleMcaAudio/`](drivers/AppleMcaAudio/), [`drivers/AppleAopAudio/`](drivers/AppleAopAudio/), [`speakerguardd`](https://github.com/aurora-silicon/speakerguardd/tree/unified-windows) | `speakerguardd` v2 Windows APO & kernel lease interlock on `j313` (`#85`+), `j813` (`#57`), `j414s`, and `j516c` |
 | **USB-C / USB4 & DP Alt-Mode** | [`drivers/AppleTypeC/`](drivers/AppleTypeC/), [`drivers/AppleUsb4/`](drivers/AppleUsb4/), [`drivers/AppleUsb4Net/`](drivers/AppleUsb4Net/) | Hot-plug hardening, DP Alt-Mode, and bringing `AppleTypeC`/`AppleUsb4` to `j804`/`j313`/`j514s` |
 | **Hardware Video (MFT / DXVA)** | [`drivers/AppleAvd/`](drivers/AppleAvd/), [`drivers/AppleAve/`](drivers/AppleAve/) | Media Foundation & DXVA decode/encode integration |
 | **Modern Standby (Sleep)** | `AppleCpuFreqPep`, `AuroraPlatformPower`, `aura` / `mu` | S0ix power transitions across EL2, ACPI, and KMDs (`#91` / `mu#60`) |

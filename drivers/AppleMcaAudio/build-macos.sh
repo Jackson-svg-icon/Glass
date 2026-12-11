@@ -33,7 +33,7 @@ typeset -a includes flags sources objects
 includes=(
     /I "$shim" /I "$wdf_include" /I "$acx_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
-    /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver"
+    /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver" /I "$driver/../../common/adt"
 )
 flags=(
     --target=aarch64-pc-windows-msvc /nologo /c /W4 /WX /kernel /GS-
@@ -70,6 +70,7 @@ sources=(
     "$driver/AppleMcaDmaCore.c"
     "$driver/AppleMcaCaptureCore.c"
     "$driver/AppleMcaRenderCore.c"
+    "$driver/AppleMcaSgv2Core.c"
     "$driver/AppleMcaHw.c"
     "$driver/AppleMcaSpeakerSafety.c"
     "$driver/AppleMcaAmp.c"

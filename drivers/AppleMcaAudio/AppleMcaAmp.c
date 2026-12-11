@@ -536,9 +536,20 @@ NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter)
     unsigned int i;
     NTSTATUS first_error = STATUS_SUCCESS;
     BOOLEAN any = FALSE;
+    BOOLEAN permitted;
 
     if (!Adapter->IsT8103 || !Adapter->Atsp.initialised ||
         !Adapter->Telemetry.AmpsSenseArmed || Adapter->Safety.tripped) {
+        return STATUS_ACCESS_DENIED;
+    }
+
+    WdfSpinLockAcquire(Adapter->HwLock);
+    permitted = Adapter->SpeakerguardRequired
+                    ? (BOOLEAN)ntasi_sgv2_audible_permitted(&Adapter->Sgv2,
+                                                            AppleMcaSafetyNow())
+                    : Adapter->SpeakerAudibleOptIn;
+    WdfSpinLockRelease(Adapter->HwLock);
+    if (!permitted) {
         return STATUS_ACCESS_DENIED;
     }
 
@@ -611,6 +622,8 @@ VOID AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
                                                 RTL_NUMBER_OF(s5770), &count) ==
                 NTASI_TAS5770_OK) {
                 (VOID)AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, count);
+                Adapter->SafetyProgrammedDvc[i] = NTASI_TAS5770_DVC_LOCKED;
+                Adapter->Telemetry.AmpDvcReadback[i] = NTASI_TAS5770_DVC_LOCKED;
             }
         }
         KeStallExecutionProcessor(7000);
