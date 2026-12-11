@@ -548,8 +548,8 @@ NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter)
                     ? (BOOLEAN)ntasi_sgv2_audible_permitted(&Adapter->Sgv2,
                                                             AppleMcaSafetyNow())
                     : Adapter->SpeakerAudibleOptIn;
-    WdfSpinLockRelease(Adapter->HwLock);
-    if (!permitted) {
+    if (!permitted || Adapter->Safety.tripped) {
+        WdfSpinLockRelease(Adapter->HwLock);
         return STATUS_ACCESS_DENIED;
     }
 
@@ -579,8 +579,13 @@ NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter)
         any = TRUE;
     }
     if (any) {
-        KeStallExecutionProcessor(7000);
         Adapter->Telemetry.AmpsOutputActive = TRUE;
+    }
+    WdfSpinLockRelease(Adapter->HwLock);
+
+    if (any) {
+        KeStallExecutionProcessor(7000);
+        WdfSpinLockAcquire(Adapter->HwLock);
         for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
             const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
             PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
@@ -593,6 +598,7 @@ NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter)
             (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_INT_LTCH0,
                                      &Adapter->Telemetry.AmpLatchedFault[i]);
         }
+        WdfSpinLockRelease(Adapter->HwLock);
     }
     return first_error;
 #else
@@ -611,6 +617,7 @@ VOID AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
 
     if (Adapter->IsT8103) {
         struct ntasi_tas5770_write s5770[4];
+        WdfSpinLockAcquire(Adapter->HwLock);
         for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
             const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
             PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
@@ -626,8 +633,9 @@ VOID AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
                 Adapter->Telemetry.AmpDvcReadback[i] = NTASI_TAS5770_DVC_LOCKED;
             }
         }
-        KeStallExecutionProcessor(7000);
         Adapter->Telemetry.AmpsOutputActive = FALSE;
+        WdfSpinLockRelease(Adapter->HwLock);
+        KeStallExecutionProcessor(7000);
         return;
     }
 
