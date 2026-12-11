@@ -39,6 +39,8 @@ DRIVERS = {
     "dart": "AppleDart",
     "dcp": "AppleDcp",
     "display": "AppleDisplay",
+    "display-ext": "AppleDisplayExt",
+    "display-ext-idd": "AppleDisplayExtIdd",
     "efuse": "AppleEfuse",
     "gpio": "AppleGpio",
     "gpu": "AppleGpu",
