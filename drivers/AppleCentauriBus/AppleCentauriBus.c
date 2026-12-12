@@ -18,6 +18,10 @@ typedef struct _BUS_CONTEXT {
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
     volatile LONG RecoveryRequested; /* one owner restart per start */
+    WDFINTERRUPT Interrupts[16];
+    ULONG InterruptCount;
+    volatile LONG MsiIrqHits;
+    volatile LONG MsiDpcHits;
 } BUS_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUS_CONTEXT,BusContext)
 typedef struct _CHILD_CONTEXT {
@@ -34,6 +38,8 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE BusRelease;
 EVT_WDF_DEVICE_D0_ENTRY BusD0Entry;
 EVT_WDF_DEVICE_D0_EXIT BusD0Exit;
 EVT_WDF_DEVICE_QUERY_STOP BusQueryStop;
+EVT_WDF_INTERRUPT_ISR BusMsiIsr;
+EVT_WDF_INTERRUPT_DPC BusMsiDpc;
 EVT_WDF_DEVICE_QUERY_REMOVE BusQueryRemove;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL BusSurpriseRemoval;
 EVT_WDF_DEVICE_PROCESS_QUERY_INTERFACE_REQUEST ChildQuery;
@@ -178,7 +184,12 @@ static int MapBar(BUS_CONTEXT *b,unsigned Function) {
 static int PrepareRadio(void *Context,unsigned Function,uint64_t Msi) {
     BUS_CONTEXT *b=Context;if(cen_pcie_prepare(&b->Pcie,Function,Msi))return -1;return MapBar(b,Function);
 }
-static int Cycle(void *Context){return cen_pcie_cycle(&((BUS_CONTEXT *)Context)->Pcie);}
+static int Cycle(void *Context){
+    BUS_CONTEXT *b=(BUS_CONTEXT *)Context;
+    if(cen_pcie_cycle(&b->Pcie))return -1;
+    if(b->InterruptCount>0 && cen_pcie_enable_msi_doorbell(&b->Pcie,b->InterruptCount,0))return -1;
+    return 0;
+}
 static int Quiet(void *Context,int Function) {
     BUS_CONTEXT *b=Context;
     /* The first drain also returns the cold endpoint to ROM with BME clear. */
@@ -492,6 +503,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
     if(b->Closing){BusMark(b,0x30,STATUS_SUCCESS);b->Closing=FALSE;}
+    b->InterruptCount=0;
     count=WdfCmResourceListGetCount(Translated);
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
     for(i=0;i<count;i++) {
@@ -500,6 +512,17 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         if(!raw || !r || raw->Type!=r->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
         /* ACPI private metadata is opaque, not another owned address range. */
         if(r->Type==CmResourceTypeDevicePrivate)continue;
+        if(r->Type==CmResourceTypeInterrupt) {
+            if(b->InterruptCount<RTL_NUMBER_OF(b->Interrupts)) {
+                WDF_INTERRUPT_CONFIG icfg;
+                WDF_INTERRUPT_CONFIG_INIT(&icfg,BusMsiIsr,BusMsiDpc);
+                icfg.InterruptRaw=raw;
+                icfg.InterruptTranslated=r;
+                if(NT_SUCCESS(WdfInterruptCreate(Device,&icfg,WDF_NO_OBJECT_ATTRIBUTES,&b->Interrupts[b->InterruptCount])))
+                    b->InterruptCount++;
+            }
+            continue;
+        }
         if(r->Type!=CmResourceTypeMemory ||
            raw->u.Memory.Start.QuadPart!=r->u.Memory.Start.QuadPart || raw->u.Memory.Length!=r->u.Memory.Length ||
            raw->Flags!=CM_RESOURCE_MEMORY_READ_WRITE || r->Flags!=CM_RESOURCE_MEMORY_READ_WRITE ||
@@ -530,6 +553,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     /* Pin all transport resources before the first hardware mutation. */
     WdfObjectReference(Device);
     if(cen_pcie_init(&b->Pcie,&io)){phase=1;status=STATUS_DEVICE_HARDWARE_ERROR;}
+    else if(b->InterruptCount>0 && cen_pcie_enable_msi_doorbell(&b->Pcie,b->InterruptCount,0)){phase=1;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else if(MapBar(b,0)){phase=2;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else {
         uint32_t stage;
@@ -570,6 +594,18 @@ NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
      * the device is not re-entered without a new prepare. */
     if(Target!=WdfPowerDeviceD3Final)b->Closing=TRUE;
     return STATUS_SUCCESS;
+}
+BOOLEAN BusMsiIsr(WDFINTERRUPT Interrupt,ULONG MessageID) {
+    BUS_CONTEXT *b=BusContext(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(MessageID);
+    InterlockedIncrement(&b->MsiIrqHits);
+    WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+}
+VOID BusMsiDpc(WDFINTERRUPT Interrupt,WDFOBJECT AssociatedObject) {
+    BUS_CONTEXT *b=BusContext(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(AssociatedObject);
+    InterlockedIncrement(&b->MsiDpcHits);
 }
 NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
     WDF_OBJECT_ATTRIBUTES a;WDF_PNPPOWER_EVENT_CALLBACKS pnp;WDFDEVICE device;BUS_CONTEXT *b;NTSTATUS status;
