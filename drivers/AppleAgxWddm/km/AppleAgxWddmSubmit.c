@@ -3407,6 +3407,7 @@ NTSTATUS AgxwSubmitCommandVirtual(
         adapter, submit, admission_epoch);
     if (status == STATUS_INVALID_PARAMETER &&
         adapter->Identity.gpu_generation == 13u &&
+        !AgxwUsesAgx3Backend(adapter) &&
         !submit->Flags.Paging && !submit->Flags.ContextSwitch &&
         AgxwCompletionEnqueueImmediateFence(
             adapter, submit->SubmissionFenceId, FALSE))

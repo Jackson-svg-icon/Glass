@@ -787,6 +787,10 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
         ? Adapter->HardwareProfile->id
         : AGXW_PROFILE_G14;
     switch (profileId) {
+    case AGXW_PROFILE_J313:
+        adapterString = L"Apple M1 G13G";
+        chipType = L"Apple M1 G13G";
+        break;
     case AGXW_PROFILE_J516C:
         adapterString = L"Apple M3 Max G15C";
         chipType = L"Apple M3 Max G15C";
@@ -809,6 +813,9 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
                    Adapter->Identity.gpu_generation == 17u) {
             adapterString = L"Apple M5 G17G";
             chipType = L"Apple M5 G17G";
+        } else if (Adapter->Identity.chip_id == 0x8103u) {
+            adapterString = L"Apple M1 G13G";
+            chipType = L"Apple M1 G13G";
         } else if (Adapter->Identity.chip_id == 0x6000u ||
                    Adapter->Identity.gpu_generation == 13u) {
             adapterString = L"Apple M1 Pro G13S";
@@ -1586,7 +1593,7 @@ static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
 {
     if (Adapter == NULL)
         return FALSE;
-    return AgxwIsJ516cUnifiedOwner(Adapter)
+    return AgxwIsSingleAscUnifiedOwner(Adapter)
         ? (Adapter->J813InterruptCount >= 2u)
         : (Adapter->J813InterruptCount >= 3u);
 }
@@ -1595,7 +1602,7 @@ static ULONG AgxwDcpSyncMsg(const AGXW_ADAPTER *Adapter)
 {
     if (Adapter == NULL)
         return 0u;
-    if (AgxwIsJ516cUnifiedOwner(Adapter))
+    if (AgxwIsSingleAscUnifiedOwner(Adapter))
         return Adapter->J813InterruptCount >= 2u ? 1u : 0u;
     return Adapter->J813InterruptCount >= 3u ? 2u : 0u;
 }
@@ -1710,9 +1717,11 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
         if (AgxwHasDcpInterrupt(adapter)) {
             const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ516cUnifiedOwner(adapter)
-                    ? &asi_dcp_board_j516c
-                    : &asi_dcp_board_j813;
+                AgxwIsJ313UnifiedOwner(adapter)
+                    ? &asi_dcp_board_j313
+                    : (AgxwIsJ516cUnifiedOwner(adapter)
+                           ? &asi_dcp_board_j516c
+                           : &asi_dcp_board_j813);
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {

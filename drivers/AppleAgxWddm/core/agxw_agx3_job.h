@@ -715,6 +715,9 @@ struct agxw_g17_job {
     /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
      * when boot->config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) job/PB/unit runtime state
+     * (allocated via ops->allocate when boot->config.is_g14_v27_2 != 0). */
+    void *g14;
     /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
      * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
     struct agxw_g17_job_c26 c26;

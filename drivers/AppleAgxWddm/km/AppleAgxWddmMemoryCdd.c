@@ -3513,7 +3513,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     *Set = NULL;
     if (Adapter == NULL || Private == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)) ||
+        !agxw_profile_is_unified(AgxwHardwareProfile(Adapter)) ||
         agxw_profile_submit_private_validate(AgxwHardwareProfile(Adapter),
             Private, Bytes) != 0) {
         if (Adapter != NULL)
