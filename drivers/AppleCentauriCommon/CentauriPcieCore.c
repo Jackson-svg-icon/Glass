@@ -94,7 +94,7 @@ static void snapshot(struct cen_pcie *p,uint16_t exp,uint32_t endpoint) {
 int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     uint32_t id,link;uint16_t exp;
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
-    p->io=*io;p->step=1;p->msi_multi=0;
+    p->io=*io;p->step=1;p->msi_multi=0;p->msi_doorbell_enabled=0;p->msi_doorbell_vectors=0;p->msi_doorbell_base=0;
     if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;
     if(p->t8152 ? ((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff) : id!=0x100c106b)return -1;
     p->step=2;if(rd(p,CEN_PAD,0,0,4,&p->pad) || (p->pad&(1u<<21)))return -1;
@@ -244,18 +244,39 @@ int cen_pcie_cold(struct cen_pcie *p) {
     }
     return 0;
 }
+int cen_pcie_enable_msi_doorbell(struct cen_pcie *p,uint32_t vector_count,uint32_t vector_base) {
+    uint32_t i,val,cfg;
+    if(!p || !p->ready || p->failed || p->clamped)return -1;
+    if(vector_count==0 || vector_count>32u || vector_base>256u || vector_base+vector_count>256u)return -1;
+    DO(wr(p,CEN_PORT,0,CEN_PCIE_PORT_MSICFG,4,0));
+    DO(wr(p,CEN_PORT,0,CEN_PCIE_PORT_MSIBASE,4,vector_base));
+    DO(wr(p,CEN_PORT,0,CEN_PCIE_PORT_MSIADDR,4,(uint32_t)CEN_PCIE_MSI_DOORBELL_IOVA));
+    DO(wr(p,CEN_PORT,0,CEN_PCIE_PORT_MSIADDR_HI,4,0));
+    for(i=0;i<vector_count;i++)
+        DO(wr(p,CEN_PORT,0,CEN_PCIE_PORT_MSIMAP+4u*i,4,CEN_PCIE_PORT_MSIMAP_ENABLE|(vector_base+i)));
+    cfg=(5u<<CEN_PCIE_PORT_MSICFG_L2_SHIFT)|CEN_PCIE_PORT_MSICFG_EN;
+    DO(wr(p,CEN_PORT,0,CEN_PCIE_PORT_MSICFG,4,cfg));
+    DO(rd(p,CEN_PORT,0,CEN_PCIE_PORT_MSIADDR,4,&val));
+    if(val!=(uint32_t)CEN_PCIE_MSI_DOORBELL_IOVA)return -1;
+    DO(rd(p,CEN_PORT,0,CEN_PCIE_PORT_MSICFG,4,&val));
+    if((val&CEN_PCIE_PORT_MSICFG_EN)==0)return -1;
+    DO(rd(p,CEN_PORT,0,CEN_PCIE_PORT_MSIMAP,4,&val));
+    if(val!=(CEN_PCIE_PORT_MSIMAP_ENABLE|vector_base))return -1;
+    p->msi_doorbell_enabled=1;p->msi_doorbell_vectors=vector_count;p->msi_doorbell_base=vector_base;
+    return 0;
+}
 int cen_pcie_prepare(struct cen_pcie *p,unsigned f,uint64_t address) {
-    uint32_t flags,command;uint16_t m;
+    uint32_t flags,command,msi_addr,msi_data;uint16_t m;
     if(!p || !p->ready || p->failed || p->clamped || f>2 || address>UINT64_C(0xffffffff))return -1;
     DO(assign(p,f));m=p->msi[f];DO(rd(p,CEN_ECAM,f,m+2,2,&flags));
     if(!(flags&0x80))return -1;
     DO(checked_write(p,f,m+2,2,flags&~0x71u,0x71));
-    DO(checked_write(p,f,m+4,4,(uint32_t)address,UINT32_MAX));DO(checked_write(p,f,m+8,4,0,UINT32_MAX));
-    /* Linux: data 0xa5a0 + 0x100 * f. After the port cycle MME is 5 regardless
-     * of the advertised count (only enable must read back; MME may clamp). The
-     * Alpha firmware raises data-path vectors (data-tx 3, data-rx 8), so a
-     * single vector with data 0 diverged exactly where Windows aborted. */
-    DO(checked_write(p,f,m+12,2,0xa5a0u+0x100u*f,0xffff));
+    msi_addr=p->msi_doorbell_enabled?(uint32_t)CEN_PCIE_MSI_DOORBELL_IOVA:(uint32_t)address;
+    msi_data=p->msi_doorbell_enabled?0u:(0xa5a0u+0x100u*f);
+    DO(checked_write(p,f,m+4,4,msi_addr,UINT32_MAX));DO(checked_write(p,f,m+8,4,0,UINT32_MAX));
+    /* When hardware MSI doorbell is enabled, route endpoint vectors 0..N-1 into
+     * MSIMAP[0..N-1] -> AIC; otherwise keep the legacy RAM mailbox data. */
+    DO(checked_write(p,f,m+12,2,msi_data,0xffff));
     DO(checked_write(p,f,m+2,2,(flags&~0x70u)|(p->msi_multi?0x50u:0u)|1u,p->msi_multi?1u:0x71u));
     DO(rd(p,CEN_ECAM,f,m+2,2,&flags));p->msi_flags[f]=(uint16_t)flags;
     if(p->pm[f]){DO(wr(p,CEN_ECAM,f,p->pm[f]+4,2,0));p->io.delay_us(p->io.context,10000);}

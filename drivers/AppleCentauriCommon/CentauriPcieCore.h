@@ -54,10 +54,28 @@ struct cen_pcie {
     /* Nonzero on T8152 (J804): selects T8152 port+0x130 tunable (0x208) and
      * T8152 Apple root port ID range. Zero preserves J813 (T8142) verbatim. */
     unsigned t8152;
+    /* Nonzero once cen_pcie_enable_msi_doorbell() programs the root port's
+     * hardware MSI doorbell (0xfffff000) and MSIMAP table. */
+    unsigned msi_doorbell_enabled;
+    uint32_t msi_doorbell_vectors;
+    uint32_t msi_doorbell_base;
 };
+
+#define CEN_PCIE_MSI_DOORBELL_IOVA      UINT64_C(0xfffff000)
+#define CEN_PCIE_PORT_MSICFG            0x124u
+#define CEN_PCIE_PORT_MSICFG_EN         0x1u
+#define CEN_PCIE_PORT_MSICFG_L2_SHIFT   4u
+#define CEN_PCIE_PORT_MSIBASE           0x128u
+#define CEN_PCIE_PORT_MSIADDR           0x16cu
+#define CEN_PCIE_PORT_MSIADDR_HI        0x170u
+#define CEN_PCIE_PORT_MSIMAP            0x3800u
+#define CEN_PCIE_PORT_MSIMAP_ENABLE     0x80000000u
+
 /* Function 3 means the root bridge. Caller exclusively owns the controller. */
 int cen_pcie_init(struct cen_pcie *, const struct cen_pcie_io *);
 int cen_pcie_cycle(struct cen_pcie *);
+int cen_pcie_enable_msi_doorbell(struct cen_pcie *, uint32_t vector_count,
+                                 uint32_t vector_base);
 int cen_pcie_prepare(struct cen_pcie *, unsigned function, uint64_t msi_address);
 int cen_pcie_quiet(struct cen_pcie *, int function);
 /* 0 when the endpoint is in the cold handoff state (see CentauriPcieCore.c). */
